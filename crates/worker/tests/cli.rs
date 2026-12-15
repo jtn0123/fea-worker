@@ -76,6 +76,8 @@ fn box_job(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
         bodies: Vec::new(),
         ties: Vec::new(),
         contacts: Vec::new(),
+        fatigue: None,
+        shell: None,
     }
 }
 
@@ -148,6 +150,55 @@ fn run_streams_progress_and_writes_honest_summary() {
     assert!(jump.max_jump_rel < 1e-3, "{jump:?}");
     assert_eq!(summary.volume_vtu_file, None);
     assert!(!dir.join("results/mesh.vtu").exists());
+    // Phase 5C: the section-cut volume field, one corner tetrahedron per element.
+    assert_eq!(summary.volume_field_file.as_deref(), Some("volume_field.bin"));
+    let volume = WireVolumeField::from_bytes(&std::fs::read(dir.join("results/volume_field.bin")).expect("fxvf")).expect("FXVF decodes");
+    assert_eq!(volume.tet_corners.len(), summary.element_count);
+    assert!(volume.field("von_mises_avg").is_some());
+}
+
+#[test]
+fn fatigue_run_writes_fatigue_summary_and_fields() {
+    let dir = job_dir("fatigue");
+    let mut job = box_job("cli-fatigue", vec![WireConstraint::Fixed { name: "Clamp".into(), face_refs: Vec::new(), face_names: vec!["X_MIN".into()] }]);
+    // 1000 N on 10 × 10 mm: 10 MPa, far below the 200 MPa endurance limit.
+    job.fatigue = Some(WireFatigueConfig {
+        load_ratio: -1.0,
+        ultimate_pa: 500e6,
+        endurance_pa: 200e6,
+        endurance_cycles: 1e6,
+        design_cycles: 1e6,
+        mean_stress: WireMeanStressCorrection::Goodman,
+    });
+    let out = run_job(&dir, &serde_json::to_value(&job).expect("job"));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let summary: WireResultSummary =
+        serde_json::from_slice(&std::fs::read(dir.join("results/summary.json")).expect("summary")).expect("summary json");
+    let fatigue = summary.fatigue.expect("fatigue summary");
+    assert!(fatigue.infinite_life);
+    assert_eq!(fatigue.min_life_cycles, 1e9);
+    let field = WireSurfaceField::from_bytes(&std::fs::read(dir.join("results/surface_field.bin")).expect("fxsf")).expect("fxsf");
+    for name in [FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_SF] {
+        assert!(field.field(0, name).is_some(), "{name}");
+    }
+    let volume = WireVolumeField::from_bytes(&std::fs::read(dir.join("results/volume_field.bin")).expect("fxvf")).expect("fxvf");
+    assert!(volume.field(FIELD_FATIGUE_SF).is_some());
+}
+
+#[test]
+fn modal_run_removes_a_stale_volume_field() {
+    let dir = job_dir("modal-volume");
+    std::fs::create_dir_all(dir.join("results")).expect("results dir");
+    std::fs::write(dir.join("results/volume_field.bin"), b"stale").expect("stale file");
+    let mut job = box_job("cli-modal", vec![WireConstraint::Fixed { name: "Clamp".into(), face_refs: Vec::new(), face_names: vec!["X_MIN".into()] }]);
+    job.analysis = WireAnalysisType::Modal { modes: 2, min_hz: None, max_hz: None };
+    job.loads.clear();
+    let out = run_job(&dir, &serde_json::to_value(&job).expect("job"));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let summary: WireResultSummary =
+        serde_json::from_slice(&std::fs::read(dir.join("results/summary.json")).expect("summary")).expect("summary json");
+    assert_eq!(summary.volume_field_file, None);
+    assert!(!dir.join("results/volume_field.bin").exists());
 }
 
 #[test]
@@ -335,6 +386,7 @@ fn cube_body(id: &str, x0: f64, s: f64) -> WireBody {
             specific_heat_j_kg_k: None,
         },
         mesh: None,
+        shell: None,
     }
 }
 

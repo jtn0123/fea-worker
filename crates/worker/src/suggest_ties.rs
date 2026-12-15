@@ -560,6 +560,7 @@ mod tests {
             geometry: translate_geometry(build_box_geometry_mm(20.0, 20.0, 20.0), mm_to_m([10.0, 5.0, 0.0])),
             material: steel(),
             mesh: None,
+            shell: None,
         };
         let req = WireSuggestTiesRequest {
             protocol_version: PROTOCOL_VERSION,
@@ -579,7 +580,7 @@ mod tests {
     #[test]
     fn a_shaft_in_a_bore_is_an_exact_cylinder_pair() {
         use crate::oracles::{ring_mm, solid_cylinder_mm};
-        let body = |id: &str, geometry| WireBody { id: id.into(), geometry, material: steel(), mesh: None };
+        let body = |id: &str, geometry| WireBody { id: id.into(), geometry, material: steel(), mesh: None, shell: None };
         let req = WireSuggestTiesRequest {
             protocol_version: PROTOCOL_VERSION,
             bodies: vec![

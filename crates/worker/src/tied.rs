@@ -68,6 +68,7 @@ pub fn box_body(id: &str, size_mm: [f64; 3], offset_mm: [f64; 3], material: Wire
         geometry: translate_geometry(build_box_geometry_mm(size_mm[0], size_mm[1], size_mm[2]), mm_to_m(offset_mm)),
         material,
         mesh: mesh_m.map(oracles::mesh),
+        shell: None,
     }
 }
 

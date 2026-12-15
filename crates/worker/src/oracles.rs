@@ -106,6 +106,8 @@ pub fn job(id: &str, geometry: WireGeometry, mesh: WireMeshSettings, constraints
         bodies: Vec::new(),
         ties: Vec::new(),
         contacts: Vec::new(),
+        fatigue: None,
+        shell: None,
     }
 }
 

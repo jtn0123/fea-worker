@@ -176,8 +176,10 @@ pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSin
         nonlinear: None,
         transient_thermal: None,
         harmonic: None,
+        fatigue: None,
+        volume_field_file: None,
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu })
+    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field: None })
 }
 
 /// Solve the buckling step, turning a part the loads only stiffen into a result with no

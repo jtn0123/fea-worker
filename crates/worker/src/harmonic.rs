@@ -403,8 +403,10 @@ pub fn solve_harmonic_job(
             peak_amplitude_m,
             sweep,
         }),
+        fatigue: None,
+        volume_field_file: None,
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu })
+    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field: None })
 }
 
 // ---------------------------------------------------------------- oracles (self-test Gate 11)

@@ -40,7 +40,7 @@ use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult, face_vertices, mean};
 use crate::{
     Prepared, ProgressSink, SolveOutput, SurfaceMesh, Timing, build_box_geometry_mm, held_motions, label_index,
-    scalar_field, solver_limits, static_results, steel_no_poisson, tied, unheld_groups, validate_job, vec3_norm, vtu,
+    scalar_field, solver_limits, static_results, steel_no_poisson, tied, unheld_groups, validate_job, vec3_norm, volume_field, vtu,
 };
 
 /// Name of the FieldCraft step of a nonlinear static study.
@@ -442,7 +442,9 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
     } else {
         None
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu })
+    let plastic_field: Vec<(&str, &[f64])> = if plastic { vec![(FIELD_PLASTIC_STRAIN, &peeq)] } else { Vec::new() };
+    let volume_field = volume_field::from_static(&qmesh, &res, &plastic_field, &mut summary.warnings);
+    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
 }
 
 /// `λ = 0.25`: the label of a frame at load factor `lf`.

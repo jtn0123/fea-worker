@@ -66,6 +66,14 @@ pub struct WireJob {
     /// (Phase 4A, nonlinear static only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contacts: Vec<WireContact>,
+    /// S–N fatigue post-processing of a static, thermal-stress or nonlinear static solve
+    /// (Phase 5C); absent for every other study.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fatigue: Option<WireFatigueConfig>,
+    /// Thin-wall shell idealization of a single-body static or modal study (Phase 5C): the
+    /// part's faces become `Tri3` shell elements of this thickness instead of a solid mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<WireShellSection>,
 }
 
 /// The kind of analysis a [`WireJob`] asks for.
@@ -651,6 +659,9 @@ pub struct WireBody {
     pub material: WireMaterial,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<WireMeshSettings>,
+    /// Thin-wall shell idealization of this body (Phase 5C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<WireShellSection>,
 }
 
 /// Body-qualified face reference in a multi-body `WireJob`.
@@ -887,6 +898,87 @@ pub struct WireResultSummary {
     /// Harmonic frequency response results (Phase 4C); absent for every other analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harmonic: Option<WireHarmonicSummary>,
+    /// S–N fatigue results (Phase 5C); absent unless [`WireJob::fatigue`] asked for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fatigue: Option<WireFatigueSummary>,
+    /// Optional relative path to the volumetric section-cut field (`volume_field.bin`, `FXVF`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_field_file: Option<String>,
+}
+
+/// Mean-stress correction of an S–N fatigue evaluation (Phase 5C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireMeanStressCorrection {
+    None,
+    #[default]
+    Goodman,
+    Gerber,
+    Soderberg,
+}
+
+/// Default load ratio `R = σ_min / σ_max` of a fatigue evaluation (fully reversed).
+pub fn default_load_ratio() -> f64 {
+    -1.0
+}
+
+/// Default knee of the S–N curve: cycles at the endurance limit.
+pub fn default_endurance_cycles() -> f64 {
+    1e6
+}
+
+/// Default number of design load cycles.
+pub fn default_design_cycles() -> f64 {
+    1e6
+}
+
+/// S–N (Basquin) fatigue post-processing settings (Phase 5C, SI units).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireFatigueConfig {
+    /// Load ratio `R = σ_min / σ_max` (`-1` fully reversed, `0` pulsating).
+    #[serde(default = "default_load_ratio")]
+    pub load_ratio: f64,
+    /// Ultimate tensile strength `S_ut` in pascals.
+    pub ultimate_pa: f64,
+    /// Endurance limit `S_e` in pascals (fully reversed amplitude at `endurance_cycles`).
+    pub endurance_pa: f64,
+    /// Cycles at the endurance limit `N_e` (the knee of the S–N curve).
+    #[serde(default = "default_endurance_cycles")]
+    pub endurance_cycles: f64,
+    /// Number of load cycles the part must survive (damage = design cycles / life).
+    #[serde(default = "default_design_cycles")]
+    pub design_cycles: f64,
+    /// Mean-stress correction.
+    #[serde(default)]
+    pub mean_stress: WireMeanStressCorrection,
+}
+
+/// Fatigue results block of [`WireResultSummary`] (Phase 5C).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireFatigueSummary {
+    pub load_ratio: f64,
+    pub mean_stress: WireMeanStressCorrection,
+    /// Shortest life over the part in cycles (`1e9` = infinite life).
+    pub min_life_cycles: f64,
+    /// Largest Miner damage `design_cycles / life`.
+    pub max_damage: f64,
+    /// Smallest fatigue safety factor `S_e / σ_eq`.
+    pub min_fatigue_sf: f64,
+    pub design_cycles: f64,
+    /// True when every node is below the endurance limit.
+    pub infinite_life: bool,
+}
+
+/// Thin-wall shell idealization (Phase 5C): the named faces (all faces when empty) become
+/// `Tri3` shell elements of `thickness_m`, with the reference surface `offset` (a fraction of
+/// the thickness in `-0.5..=0.5`) from the mid-surface.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireShellSection {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub face_names: Vec<String>,
+    pub thickness_m: f64,
+    #[serde(default)]
+    pub offset: f64,
 }
 
 /// The temperature range at one solved time of a transient thermal study (Phase 4C).
@@ -1128,6 +1220,11 @@ pub const FIELD_HEAT_FLUX_Z: &str = "heat_flux_z";
 /// and contact pressure (`"Pa"`), both [`FieldLocation::Node`].
 pub const FIELD_PLASTIC_STRAIN: &str = "plastic_strain";
 pub const FIELD_CONTACT_PRESSURE: &str = "contact_pressure";
+/// Phase 5C fatigue fields ([`FieldLocation::Node`]): `log10` of the life in cycles
+/// (`"log10(N)"`, `9` = infinite life), Miner damage (`""`) and fatigue safety factor (`""`).
+pub const FIELD_FATIGUE_LOG_LIFE: &str = "fatigue_log_life";
+pub const FIELD_FATIGUE_DAMAGE: &str = "fatigue_damage";
+pub const FIELD_FATIGUE_SF: &str = "fatigue_sf";
 
 /// Byte length of the fixed `FXSF` header.
 const SURFACE_HEADER_BYTES: usize = 28;
@@ -1226,6 +1323,8 @@ fn put_str(out: &mut Vec<u8>, what: &str, s: &str) -> Result<(), String> {
 struct Reader<'a> {
     bytes: &'a [u8],
     off: usize,
+    /// What the blob is, for messages (`"surface field"`, `"volume field"`).
+    kind: &'static str,
 }
 
 impl<'a> Reader<'a> {
@@ -1234,11 +1333,11 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, n: usize, what: &str) -> Result<&'a [u8], String> {
-        let end = self.off.checked_add(n).ok_or_else(|| format!("surface field offset overflow reading {what}"))?;
+        let end = self.off.checked_add(n).ok_or_else(|| format!("{} offset overflow reading {what}", self.kind))?;
         let slice = self
             .bytes
             .get(self.off..end)
-            .ok_or_else(|| format!("surface field truncated reading {what} at byte {}", self.off))?;
+            .ok_or_else(|| format!("{} truncated reading {what} at byte {}", self.kind, self.off))?;
         self.off = end;
         Ok(slice)
     }
@@ -1265,7 +1364,7 @@ impl<'a> Reader<'a> {
     fn count(&mut self, what: &str, max: usize) -> Result<usize, String> {
         let n = self.u32(what)? as usize;
         if n > max {
-            return Err(format!("surface field {what} {n} exceeds limit {max}"));
+            return Err(format!("{} {what} {n} exceeds limit {max}", self.kind));
         }
         Ok(n)
     }
@@ -1273,10 +1372,11 @@ impl<'a> Reader<'a> {
     /// Refuses a declared array of `n` items of `item_bytes` each when fewer bytes remain, so a
     /// hostile header cannot make the reader allocate gigabytes before hitting EOF.
     fn ensure(&self, n: usize, item_bytes: usize, what: &str) -> Result<(), String> {
-        let need = n.checked_mul(item_bytes).ok_or_else(|| format!("surface field {what} size overflow"))?;
+        let need = n.checked_mul(item_bytes).ok_or_else(|| format!("{} {what} size overflow", self.kind))?;
         if need > self.remaining() {
             return Err(format!(
-                "surface field truncated: {what} needs {need} bytes, {} remain",
+                "{} truncated: {what} needs {need} bytes, {} remain",
+                self.kind,
                 self.remaining()
             ));
         }
@@ -1306,7 +1406,7 @@ impl<'a> Reader<'a> {
         let raw = self.take(len, what)?;
         std::str::from_utf8(raw)
             .map(str::to_owned)
-            .map_err(|_| format!("surface field {what} is not valid UTF-8"))
+            .map_err(|_| format!("{} {what} is not valid UTF-8", self.kind))
     }
 }
 
@@ -1433,7 +1533,7 @@ impl WireSurfaceField {
         if bytes.len() < SURFACE_HEADER_BYTES {
             return Err("surface field too short".into());
         }
-        let mut r = Reader { bytes, off: 0 };
+        let mut r = Reader { bytes, off: 0, kind: "surface field" };
         if r.take(4, "magic")? != SURFACE_FIELD_MAGIC.as_slice() {
             return Err("invalid surface field magic".into());
         }
@@ -1519,5 +1619,131 @@ impl WireSurfaceField {
             return Err(format!("surface field has {} unread trailing bytes", r.remaining()));
         }
         Ok(Self { positions_m, tri_indices, tri_face, face_names, element_edges, frames })
+    }
+}
+
+pub const VOLUME_FIELD_MAGIC: [u8; 4] = *b"FXVF";
+/// `FXVF` v1: corner-node tetrahedra with nodal displacements and named nodal scalar fields.
+pub const VOLUME_FIELD_VERSION: u32 = 1;
+pub const MAX_VOLUME_NODES: usize = 500_000;
+pub const MAX_VOLUME_TETS: usize = 2_000_000;
+/// Most named scalar fields one `FXVF` blob carries.
+pub const MAX_VOLUME_FIELDS: usize = MAX_SURFACE_FIELDS;
+
+/// Byte length of the fixed `FXVF` header.
+const VOLUME_HEADER_BYTES: usize = 20;
+
+/// One named nodal scalar field of a [`WireVolumeField`] (SI units).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireVolumeScalar {
+    pub name: String,
+    /// One value per node (`values.len() == positions_m.len()`).
+    pub values: Vec<f32>,
+}
+
+/// Volumetric section-cut field (`volume_field.bin`, Phase 5C): the linear (corner-node)
+/// tetrahedra of the volume mesh with nodal results, for cutting planes through the part.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireVolumeField {
+    /// Undeformed node positions in SI metres.
+    pub positions_m: Vec<[f32; 3]>,
+    /// Nodal displacements in SI metres (zero for a pure thermal study).
+    pub displacements_m: Vec<[f32; 3]>,
+    /// Four corner node indices per tetrahedron.
+    pub tet_corners: Vec<[u32; 4]>,
+    pub fields: Vec<WireVolumeScalar>,
+}
+
+fn volume_count_u32(what: &str, n: usize, max: usize) -> Result<u32, String> {
+    if n > max {
+        return Err(format!("volume field {what} count {n} exceeds limit {max}"));
+    }
+    u32::try_from(n).map_err(|_| format!("volume field {what} count {n} does not fit in u32"))
+}
+
+impl WireVolumeField {
+    /// The field called `name`, when present.
+    pub fn field(&self, name: &str) -> Option<&WireVolumeScalar> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Serialize to a deterministic little-endian binary blob (`FXVF` v1).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let n = self.positions_m.len();
+        let n32 = volume_count_u32("node", n, MAX_VOLUME_NODES)?;
+        let nt32 = volume_count_u32("tetrahedron", self.tet_corners.len(), MAX_VOLUME_TETS)?;
+        let nf32 = volume_count_u32("field", self.fields.len(), MAX_VOLUME_FIELDS)?;
+        if self.displacements_m.len() != n {
+            return Err(format!("volume field has {} displacements for {n} nodes", self.displacements_m.len()));
+        }
+        if self.tet_corners.iter().flatten().any(|&i| i >= n32) {
+            return Err("volume field tetrahedron corner index out of bounds".into());
+        }
+        let mut out = Vec::with_capacity(VOLUME_HEADER_BYTES + n * 24 + self.tet_corners.len() * 16 + self.fields.len() * (n * 4 + 8));
+        out.extend_from_slice(&VOLUME_FIELD_MAGIC);
+        for v in [VOLUME_FIELD_VERSION, n32, nt32, nf32] {
+            put_u32(&mut out, v);
+        }
+        for p in &self.positions_m {
+            p.iter().for_each(|&c| put_f32(&mut out, c));
+        }
+        for u in &self.displacements_m {
+            u.iter().for_each(|&c| put_f32(&mut out, c));
+        }
+        for t in &self.tet_corners {
+            t.iter().for_each(|&i| put_u32(&mut out, i));
+        }
+        for field in &self.fields {
+            if field.values.len() != n {
+                return Err(format!("volume field '{}' has {} values for {n} nodes", field.name, field.values.len()));
+            }
+            let len = volume_count_u32("field name byte", field.name.len(), MAX_SURFACE_STRING_BYTES)?;
+            put_u32(&mut out, len);
+            out.extend_from_slice(field.name.as_bytes());
+            field.values.iter().for_each(|&v| put_f32(&mut out, v));
+        }
+        Ok(out)
+    }
+
+    /// Deserialize and validate a little-endian `FXVF` v1 binary blob (hostile input safe).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < VOLUME_HEADER_BYTES {
+            return Err("volume field too short".into());
+        }
+        let mut r = Reader { bytes, off: 0, kind: "volume field" };
+        if r.take(4, "magic")? != VOLUME_FIELD_MAGIC.as_slice() {
+            return Err("invalid volume field magic".into());
+        }
+        let version = r.u32("version")?;
+        if version != VOLUME_FIELD_VERSION {
+            return Err(format!("unsupported volume field version {version} (expected {VOLUME_FIELD_VERSION})"));
+        }
+        let n = r.count("node count", MAX_VOLUME_NODES)?;
+        let nt = r.count("tetrahedron count", MAX_VOLUME_TETS)?;
+        let nf = r.count("field count", MAX_VOLUME_FIELDS)?;
+
+        let positions_m = r.vec3s(n, "positions")?;
+        let displacements_m = r.vec3s(n, "displacements")?;
+        r.ensure(nt, 16, "tetrahedra")?;
+        let mut tet_corners = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            let t = [r.u32("tetrahedron")?, r.u32("tetrahedron")?, r.u32("tetrahedron")?, r.u32("tetrahedron")?];
+            if t.iter().any(|&i| i as usize >= n) {
+                return Err("volume field tetrahedron corner index out of bounds".into());
+            }
+            tet_corners.push(t);
+        }
+        // Each field costs at least its 4-byte name length prefix.
+        r.ensure(nf, 4, "fields")?;
+        let mut fields = Vec::with_capacity(nf);
+        for _ in 0..nf {
+            let name = r.string("field name")?;
+            let values = r.f32s(n, "field values")?;
+            fields.push(WireVolumeScalar { name, values });
+        }
+        if r.remaining() != 0 {
+            return Err(format!("volume field has {} unread trailing bytes", r.remaining()));
+        }
+        Ok(Self { positions_m, displacements_m, tet_corners, fields })
     }
 }

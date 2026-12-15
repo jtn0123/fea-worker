@@ -92,6 +92,8 @@ fn golden_bundle() -> GoldenBundle {
         bodies: Vec::new(),
         ties: Vec::new(),
         contacts: Vec::new(),
+        fatigue: None,
+        shell: None,
     };
     let progress = WireProgress { stage: WireStage::Solving, message: "Solving".into(), fraction: Some(0.55) };
     let summary = WireResultSummary {
@@ -135,6 +137,8 @@ fn golden_bundle() -> GoldenBundle {
         nonlinear: None,
         transient_thermal: None,
         harmonic: None,
+        fatigue: None,
+        volume_field_file: None,
     };
     let error = WireError {
         protocol_version: PROTOCOL_VERSION,
@@ -618,13 +622,14 @@ fn phase_3c_bodies_ties_face_refs_and_suggestions_round_trip() {
     // A two-body job with a tie, body-qualified supports, loads and a local size, round-trips
     // byte for byte.
     let mut job = base.job.clone();
-    let mut second = WireBody { id: "Lid".into(), geometry: job.geometry.clone(), material: job.material.clone(), mesh: None };
+    let mut second = WireBody { id: "Lid".into(), geometry: job.geometry.clone(), material: job.material.clone(), mesh: None, shell: None };
     second.material.name = "Aluminium".into();
     let first = WireBody {
         id: "Base".into(),
         geometry: job.geometry.clone(),
         material: job.material.clone(),
         mesh: Some(job.mesh.clone()),
+        shell: None,
     };
     job.bodies = vec![first, second];
     job.ties = vec![
@@ -812,4 +817,99 @@ fn phase_4c_transient_thermal_and_harmonic_round_trip() {
     assert_eq!(v["transient_thermal"]["history"][1]["time_s"], 2.0);
     assert_eq!(v["harmonic"]["peak_frequency_hz"], 204.0);
     assert_eq!(v["harmonic"]["sweep"][1]["phase_deg"], -90.0);
+}
+
+/// Phase 5C additions: the fatigue settings and summary, and the shell section on a job and on a
+/// body, round-trip, take their defaults, and stay out of older requests and summaries.
+#[test]
+fn phase_5c_fatigue_and_shell_round_trip() {
+    let base = golden_bundle();
+    // Absent blocks are left out entirely, so older requests and summaries stay byte-identical.
+    let v = serde_json::to_value(&base.job).expect("job");
+    let obj = v.as_object().expect("job object");
+    assert!(!obj.contains_key("fatigue") && !obj.contains_key("shell"));
+    let v = serde_json::to_value(&base.summary).expect("summary");
+    let obj = v.as_object().expect("summary object");
+    assert!(!obj.contains_key("fatigue") && !obj.contains_key("volume_field_file"));
+
+    // The fatigue settings and the job-level shell round-trip byte for byte.
+    let mut job = base.job.clone();
+    job.fatigue = Some(WireFatigueConfig {
+        load_ratio: 0.0,
+        ultimate_pa: 500e6,
+        endurance_pa: 200e6,
+        endurance_cycles: 1e6,
+        design_cycles: 2e5,
+        mean_stress: WireMeanStressCorrection::Gerber,
+    });
+    job.shell = Some(WireShellSection { face_names: vec!["F1:+z".into()], thickness_m: 0.001, offset: 0.25 });
+    let text = serde_json::to_string_pretty(&job).expect("job");
+    let parsed: WireJob = serde_json::from_str(&text).expect("job parses");
+    assert_eq!(parsed, job);
+    assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(v["fatigue"]["mean_stress"], "gerber");
+    assert_eq!(v["shell"]["face_names"][0], "F1:+z");
+
+    // Defaults: R = -1, N_e = N_design = 1e6, Goodman; a shell on every face at the mid-surface.
+    let bare: WireFatigueConfig =
+        serde_json::from_value(serde_json::json!({ "ultimate_pa": 500e6, "endurance_pa": 200e6 })).expect("bare fatigue");
+    assert_eq!(
+        bare,
+        WireFatigueConfig {
+            load_ratio: -1.0,
+            ultimate_pa: 500e6,
+            endurance_pa: 200e6,
+            endurance_cycles: 1e6,
+            design_cycles: 1e6,
+            mean_stress: WireMeanStressCorrection::Goodman,
+        }
+    );
+    assert!(serde_json::from_value::<WireFatigueConfig>(serde_json::json!({ "ultimate_pa": 1.0 })).is_err());
+    let bare: WireShellSection = serde_json::from_value(serde_json::json!({ "thickness_m": 0.002 })).expect("bare shell");
+    assert_eq!(bare, WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
+    let v = serde_json::to_value(&bare).expect("shell");
+    assert_eq!(v, serde_json::json!({ "thickness_m": 0.002, "offset": 0.0 }));
+    for (m, tag) in [
+        (WireMeanStressCorrection::None, "none"),
+        (WireMeanStressCorrection::Goodman, "goodman"),
+        (WireMeanStressCorrection::Gerber, "gerber"),
+        (WireMeanStressCorrection::Soderberg, "soderberg"),
+    ] {
+        assert_eq!(serde_json::to_value(m).expect("tag"), serde_json::json!(tag));
+    }
+
+    // A body's shell round-trips, and a body without one leaves it out.
+    let body = WireBody {
+        id: "Sheet".into(),
+        geometry: base.job.geometry.clone(),
+        material: base.job.material.clone(),
+        mesh: None,
+        shell: Some(WireShellSection { face_names: Vec::new(), thickness_m: 0.0015, offset: -0.5 }),
+    };
+    let text = serde_json::to_string(&body).expect("body");
+    assert_eq!(serde_json::from_str::<WireBody>(&text).expect("body parses"), body);
+    let plain = WireBody { shell: None, ..body };
+    assert!(!serde_json::to_value(&plain).expect("plain body").as_object().expect("object").contains_key("shell"));
+
+    // The summary blocks round-trip byte for byte.
+    let mut summary = base.summary;
+    summary.fatigue = Some(WireFatigueSummary {
+        load_ratio: -1.0,
+        mean_stress: WireMeanStressCorrection::Goodman,
+        min_life_cycles: 84_506.0,
+        max_damage: 11.83,
+        min_fatigue_sf: 0.6667,
+        design_cycles: 1e6,
+        infinite_life: false,
+    });
+    summary.volume_field_file = Some("volume_field.bin".into());
+    let text = serde_json::to_string_pretty(&summary).expect("summary");
+    let parsed: WireResultSummary = serde_json::from_str(&text).expect("summary parses");
+    assert_eq!(parsed, summary);
+    assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(v["volume_field_file"], "volume_field.bin");
+    assert_eq!(v["fatigue"]["infinite_life"], false);
+    assert_eq!((FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_SF), ("fatigue_log_life", "fatigue_damage", "fatigue_sf"));
 }

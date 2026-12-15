@@ -370,8 +370,8 @@ mod tests {
         let a = crate::build_box_geometry_mm(10.0, 10.0, 10.0);
         let b = crate::translate_geometry(crate::build_box_geometry_mm(10.0, 10.0, 10.0), [0.01, 0.0, 0.0]);
         job.bodies = vec![
-            WireBody { id: "A".into(), geometry: a, material: crate::steel(), mesh: None },
-            WireBody { id: "B".into(), geometry: b, material: crate::steel(), mesh: None },
+            WireBody { id: "A".into(), geometry: a, material: crate::steel(), mesh: None, shell: None },
+            WireBody { id: "B".into(), geometry: b, material: crate::steel(), mesh: None, shell: None },
         ];
         job
     }

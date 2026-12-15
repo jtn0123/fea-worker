@@ -172,8 +172,10 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
         nonlinear: None,
         transient_thermal: None,
         harmonic: None,
+        fatigue: None,
+        volume_field_file: None,
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu })
+    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field: None })
 }
 
 /// The normalized mode shapes of an eigen solve (modal or buckling), ready to write.
@@ -227,7 +229,7 @@ pub fn mode_shapes(
 
 /// One `FXSF` frame of a mode: its surface shape times `scale` (unit peak amplitude), with
 /// dimensionless `disp_mag`, `disp_x`, `disp_y`, `disp_z` node fields.
-fn mode_frame(label: String, shape: &[[f64; 3]], scale: f64, nonzero: bool) -> SurfaceFrame {
+pub fn mode_frame(label: String, shape: &[[f64; 3]], scale: f64, nonzero: bool) -> SurfaceFrame {
     let scaled: Vec<[f64; 3]> = shape.iter().map(|u| u.map(|c| c * scale)).collect();
     let displacements_m: Vec<[f32; 3]> = scaled.iter().map(|u| u.map(|c| c as f32)).collect();
     let magnitude: Vec<f32> = scaled.iter().map(|u| vec3_norm(*u) as f32).collect();

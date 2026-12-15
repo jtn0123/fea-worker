@@ -3,15 +3,18 @@ mod buckle;
 mod diagnostics;
 mod errors;
 mod face_area;
+mod fatigue;
 mod harmonic;
 mod modal;
 mod nonlinear;
 mod oracles;
 mod rigid;
+mod shell;
 mod suggest_ties;
 mod supports;
 mod thermal;
 mod tied;
+mod volume_field;
 mod vtu;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,6 +64,9 @@ struct SolveOutput {
     surface_field: WireSurfaceField,
     /// The volumetric VTK XML document, when [`WireJob::export_volume_vtu`] asked for it.
     volume_vtu: Option<String>,
+    /// The `FXVF` section-cut field of a solid static, thermal, thermal-stress or nonlinear
+    /// static solve (Phase 5C); `None` for every other study or a mesh past the `FXVF` limits.
+    volume_field: Option<fx_sim_wire::WireVolumeField>,
 }
 
 trait SimBackend {
@@ -642,6 +648,29 @@ struct Prepared {
 
 impl SimBackend for FieldCraftBackend {
     fn solve(&self, job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
+        // Phase 5C: the fatigue settings are checked before any meshing, and a thin-wall shell
+        // study takes its own (surface) pipeline.
+        if let Some(cfg) = &job.fatigue {
+            fatigue::validate(cfg)?;
+        }
+        let mut out = if shell::is_shell_job(job) { shell::solve_shell_job(job, progress)? } else { self.solve_solid(job, progress)? };
+        if let Some(cfg) = &job.fatigue {
+            if fatigue::applies(&job.analysis) {
+                fatigue::apply(job, cfg, &mut out)?;
+            } else {
+                out.summary.warnings.push(format!(
+                    "Fatigue settings do not act in a {} study and are ignored",
+                    analysis_name(&job.analysis)
+                ));
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl FieldCraftBackend {
+    /// Solve a solid (volume mesh) study.
+    fn solve_solid(&self, job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
         let prepared = prepare_model(job, progress)?;
         match job.analysis {
             WireAnalysisType::Static => solve_static_job(job, prepared, progress),
@@ -1212,10 +1241,11 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
 
     progress(WireStage::RecoveringStress, "Recovering stresses", 0.85);
     let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
-    let (summary, surface_field) = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
+    let (mut summary, surface_field) = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
     let volume_vtu =
         if job.export_volume_vtu { Some(vtu::volume_vtu(&qmesh, &res, &layout.cell_body_ids())?) } else { None };
-    Ok(SolveOutput { summary, surface_field, volume_vtu })
+    let volume_field = volume_field::from_static(&qmesh, &res, &[], &mut summary.warnings);
+    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
 }
 
 /// How long meshing and solving took, and how far the mesh volume is from the CAD volume.
@@ -1334,6 +1364,8 @@ fn static_results(
         nonlinear: None,
         transient_thermal: None,
         harmonic: None,
+        fatigue: None,
+        volume_field_file: None,
     };
 
     (summary, surface_field)
@@ -1914,6 +1946,8 @@ fn axial_bar_job() -> WireJob {
         bodies: Vec::new(),
         ties: Vec::new(),
         contacts: Vec::new(),
+        fatigue: None,
+        shell: None,
     }
 }
 
@@ -1944,6 +1978,8 @@ fn quarter_cylinder_job(job_id: &str, loads: Vec<WireLoad>) -> WireJob {
         bodies: Vec::new(),
         ties: Vec::new(),
         contacts: Vec::new(),
+        fatigue: None,
+        shell: None,
     }
 }
 
@@ -2280,6 +2316,25 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // --- Gate 12: Phase 5C fatigue life, section-cut volume field and thin-wall shells ---
+    println!("=== Gate 12: Phase 5C Fatigue (S–N), Section-Cut Volume Field & Shells vs Analytical Oracles ===");
+    let gate_12: [(&str, oracles::Oracle); 3] = [
+        ("Fatigue bar: Basquin S–N life, Goodman mean stress, endurance limit", fatigue::fatigue_oracle),
+        ("Section-cut volume field (FXVF v1) of the axial bar", volume_field::volume_field_oracle),
+        ("Shell cantilever 100×20×1 mm: tip deflection FL³/3EI and root stress 6FL/bt²", shell::shell_cantilever_oracle),
+    ];
+    for (title, oracle) in gate_12 {
+        let t0 = Instant::now();
+        let checks = oracle()?;
+        println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
+        for c in &checks {
+            println!("{}", c.line());
+        }
+        if let Some(bad) = checks.iter().find(|c| !c.passes()) {
+            return Err(format!("self-test failed: {title}: {}", bad.line().trim()).into());
+        }
+    }
+
     println!("\nALL WORKER SELF-TESTS PASSED.");
     Ok(())
 }
@@ -2533,7 +2588,7 @@ fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(),
         job.limits.max_threads = Some(t);
     }
     let backend = FieldCraftBackend;
-    let SolveOutput { mut summary, surface_field, volume_vtu } = backend.solve(&job, &mut emit_progress)?;
+    let SolveOutput { mut summary, surface_field, volume_vtu, volume_field } = backend.solve(&job, &mut emit_progress)?;
 
     emit_progress(WireStage::WritingResults, "Writing results", 0.95);
     let results_dir = dir.join("results");
@@ -2548,6 +2603,18 @@ fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(),
         }
         // A rerun without the export must not leave an older run's volume behind.
         None => match std::fs::remove_file(&vtu_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        },
+    }
+    let volume_field_path = results_dir.join(volume_field::VOLUME_FIELD_FILE);
+    match volume_field {
+        Some(field) => {
+            write_atomic(&volume_field_path, &field.to_bytes().map_err(WorkerError::Internal)?)?;
+            summary.volume_field_file = Some(volume_field::VOLUME_FIELD_FILE.into());
+        }
+        // A rerun of another study must not leave an older run's section-cut field behind.
+        None => match std::fs::remove_file(&volume_field_path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         },

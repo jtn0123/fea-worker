@@ -67,7 +67,7 @@ use crate::{
     Prepared, ProgressSink, SolveOutput, SurfaceMesh, THERMAL_STEP, THERMAL_STRESS_STEP, TRANSIENT_THERMAL_STEP, Timing,
     build_box_geometry_mm,
     check_rigid_body_restraint, count_body_summaries, diagnostics, label_index, rigid, scalar_field, solver_limits,
-    static_results, steel, surface_tie_warnings, tied, validate_common, vec3_norm, vtu,
+    static_results, steel, surface_tie_warnings, tied, validate_common, vec3_norm, volume_field, vtu,
     worker_info,
 };
 
@@ -444,6 +444,11 @@ fn thermal_fields(surface: &SurfaceMesh, nodal: &NodalHeat) -> Vec<NamedScalarFi
     ]
 }
 
+/// The heat-flux magnitude per mesh node (W/m²).
+fn flux_magnitude(nodal: &NodalHeat) -> Vec<f64> {
+    nodal.flux.iter().map(|q| vec3_norm(*q)).collect()
+}
+
 /// Fills each body summary's temperature range from that body's own nodes.
 fn add_body_temperatures(summaries: &mut [WireBodySummary], layout: &BodyLayout, nodal: &NodalHeat) {
     for (b, summary) in summaries.iter_mut().enumerate() {
@@ -489,7 +494,7 @@ pub fn solve_thermal_job(job: &WireJob, prepared: Prepared, progress: ProgressSi
     let mut body_summaries = count_body_summaries(&layout);
     add_body_temperatures(&mut body_summaries, &layout, &nodal);
 
-    let summary = WireResultSummary {
+    let mut summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
         job_id: job.job_id.clone(),
         study_id: job.study_id.clone(),
@@ -528,8 +533,18 @@ pub fn solve_thermal_job(job: &WireJob, prepared: Prepared, progress: ProgressSi
         nonlinear: None,
         transient_thermal: None,
         harmonic: None,
+        fatigue: None,
+        volume_field_file: None,
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu })
+    let volume_field = volume_field::or_warn(
+        volume_field::build(
+            &qmesh,
+            &[],
+            &[(FIELD_TEMPERATURE, &nodal.temperature_c), (FIELD_HEAT_FLUX_MAG, &flux_magnitude(&nodal))],
+        ),
+        &mut summary.warnings,
+    );
+    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
 }
 
 /// Solve a prepared thermal stress study: the steady heat step, then the coupled stress step.
@@ -578,7 +593,13 @@ pub fn solve_thermal_stress_job(
     } else {
         None
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu })
+    let volume_field = volume_field::from_static(
+        &qmesh,
+        &res,
+        &[(FIELD_TEMPERATURE, &nodal.temperature_c), (FIELD_HEAT_FLUX_MAG, &flux_magnitude(&nodal))],
+        &mut summary.warnings,
+    );
+    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
 }
 
 // ---------------------------------------------------------------- transient thermal (Phase 4C)
@@ -785,8 +806,10 @@ pub fn solve_transient_thermal_job(
             history,
         }),
         harmonic: None,
+        fatigue: None,
+        volume_field_file: None,
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu })
+    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field: None })
 }
 
 // ---------------------------------------------------------------- oracles (self-test Gate 9)
