@@ -1,0 +1,170 @@
+//! End-to-end checks of the `fea-worker` binary: `version --json`, and `run` writing either
+//! results or a structured `results/error.json` with only progress JSON on stdout.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use fx_sim_wire::*;
+
+fn worker() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_fea-worker"))
+}
+
+fn job_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-tests").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create job dir");
+    dir
+}
+
+/// A 100 x 10 x 10 mm box (faces X_MIN, X_MAX, Y_MIN, Y_MAX, Z_MIN, Z_MAX) in metres.
+fn box_job(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
+    let (lx, ly, lz) = (0.1, 0.01, 0.01);
+    let positions_m = vec![
+        [0.0, 0.0, 0.0],
+        [lx, 0.0, 0.0],
+        [lx, ly, 0.0],
+        [0.0, ly, 0.0],
+        [0.0, 0.0, lz],
+        [lx, 0.0, lz],
+        [lx, ly, lz],
+        [0.0, ly, lz],
+    ];
+    let triangles = vec![
+        [0, 4, 7], [0, 7, 3],
+        [1, 2, 6], [1, 6, 5],
+        [0, 1, 5], [0, 5, 4],
+        [3, 7, 6], [3, 6, 2],
+        [0, 3, 2], [0, 2, 1],
+        [4, 5, 6], [4, 6, 7],
+    ];
+    let face = |name: &str| WireFace { persistent_name: name.into(), inferred: false, cad_area_m2: None, analytic: None };
+    WireJob {
+        protocol_version: PROTOCOL_VERSION,
+        job_id: job_id.into(),
+        study_id: "cli".into(),
+        geometry: WireGeometry {
+            positions_m,
+            triangles,
+            tri_face: vec![0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
+            faces: ["X_MIN", "X_MAX", "Y_MIN", "Y_MAX", "Z_MIN", "Z_MAX"].map(face).to_vec(),
+            cad_volume_m3: Some(lx * ly * lz),
+            weld_distance_m: 1e-9,
+        },
+        material: WireMaterial {
+            name: "Steel".into(),
+            young_pa: 200e9,
+            poisson: 0.0,
+            density_kg_m3: Some(7850.0),
+            yield_pa: Some(250e6),
+        },
+        mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000 },
+        constraints,
+        loads: vec![WireLoad::ForceOnFaces {
+            name: "Pull".into(),
+            face_names: vec!["X_MAX".into()],
+            force_n: [1000.0, 0.0, 0.0],
+        }],
+        limits: WireLimits::default(),
+    }
+}
+
+fn run_job(dir: &Path, request: &serde_json::Value) -> Output {
+    std::fs::write(dir.join("request.json"), serde_json::to_vec_pretty(request).expect("request"))
+        .expect("write request");
+    worker().arg("run").arg(dir).stdin(Stdio::null()).output().expect("run worker")
+}
+
+fn progress_lines(out: &Output) -> Vec<WireProgress> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<WireProgress>(l).unwrap_or_else(|e| panic!("stdout line {l:?} is not progress: {e}")))
+        .collect()
+}
+
+fn read_error(dir: &Path) -> WireError {
+    let bytes = std::fs::read(dir.join("results/error.json")).expect("error.json written");
+    serde_json::from_slice(&bytes).expect("error.json is a WireError")
+}
+
+#[test]
+fn version_json_is_worker_info() {
+    let out = worker().args(["version", "--json"]).output().expect("run version");
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).expect("utf8");
+    assert_eq!(text.lines().count(), 1, "single line: {text:?}");
+    let info: WireWorkerInfo = serde_json::from_str(text.trim()).expect("WireWorkerInfo");
+    assert_eq!(info.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(info.worker_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(info.fieldcraft_rev, "cd61ee70");
+    assert!(!info.worker_git_rev.is_empty());
+
+    let plain = worker().arg("version").output().expect("run version");
+    assert!(plain.status.success());
+    assert!(String::from_utf8_lossy(&plain.stdout).contains(&info.cache_fingerprint()));
+}
+
+#[test]
+fn run_streams_progress_and_writes_honest_summary() {
+    let dir = job_dir("solves");
+    let job = box_job("cli-ok", vec![WireConstraint::Fixed { name: "Clamp".into(), face_names: vec!["X_MIN".into()] }]);
+    let out = run_job(&dir, &serde_json::to_value(&job).expect("job"));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stages: Vec<WireStage> = progress_lines(&out).iter().map(|p| p.stage).collect();
+    assert_eq!(
+        stages,
+        vec![
+            WireStage::Validating,
+            WireStage::Meshing,
+            WireStage::Assembling,
+            WireStage::Solving,
+            WireStage::RecoveringStress,
+            WireStage::WritingResults
+        ]
+    );
+    let summary: WireResultSummary =
+        serde_json::from_slice(&std::fs::read(dir.join("results/summary.json")).expect("summary")).expect("summary json");
+    let info_out = worker().args(["version", "--json"]).output().expect("version");
+    let info: WireWorkerInfo = serde_json::from_slice(&info_out.stdout).expect("info");
+    assert_eq!(summary.worker_fingerprint, info.cache_fingerprint());
+    assert!(summary.stress_is_nodal_averaged);
+    assert!((summary.surface_max_von_mises_pa - 10e6).abs() / 10e6 < 1e-4);
+    assert!(dir.join("results/surface_field.bin").exists());
+    assert!(!dir.join("results/error.json").exists());
+}
+
+#[test]
+fn unsupported_part_writes_under_constrained_error() {
+    let dir = job_dir("unsupported");
+    let out = run_job(&dir, &serde_json::to_value(box_job("cli-free", Vec::new())).expect("job"));
+    assert_eq!(out.status.code(), Some(1));
+    let stages: Vec<WireStage> = progress_lines(&out).iter().map(|p| p.stage).collect();
+    assert_eq!(stages, vec![WireStage::Validating]);
+    let err = read_error(&dir);
+    assert_eq!(err.code, WireErrorCode::UnderConstrained);
+    assert_eq!(err.free_motions.len(), 6);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("under_constrained"));
+    assert!(!dir.join("results/summary.json").exists());
+}
+
+#[test]
+fn old_protocol_request_is_a_protocol_mismatch() {
+    let dir = job_dir("v1");
+    let mut request = serde_json::to_value(box_job("cli-v1", Vec::new())).expect("job");
+    request["protocol_version"] = 1.into();
+    let out = run_job(&dir, &request);
+    assert_eq!(out.status.code(), Some(1));
+    let err = read_error(&dir);
+    assert_eq!(err.code, WireErrorCode::ProtocolMismatch);
+    assert!(err.hint.is_some());
+}
+
+#[test]
+fn garbage_request_is_invalid_input() {
+    let dir = job_dir("garbage");
+    std::fs::write(dir.join("request.json"), b"{ not json").expect("write");
+    let out = worker().arg("run").arg(&dir).stdin(Stdio::null()).output().expect("run");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(read_error(&dir).code, WireErrorCode::InvalidInput);
+}

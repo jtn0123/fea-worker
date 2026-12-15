@@ -1,5 +1,10 @@
+mod errors;
+mod face_area;
+mod rigid;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use fieldcraft_mesh::cdt::{self, CdtOptions};
@@ -12,35 +17,32 @@ use fieldcraft_model::{
 };
 use fieldcraft_solver::{Limits, solve_static};
 use fx_sim_wire::{
-    PROTOCOL_VERSION, WireAnalyticSurface, WireConstraint, WireFace, WireGeometry, WireJob,
-    WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary, WireSurfaceField,
-    mm_to_m, mm2_to_m2, mm3_to_m3,
+    FIELDCRAFT_REV, PROTOCOL_VERSION, WireAnalyticSurface, WireConstraint, WireErrorCode, WireFace,
+    WireGeometry, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireProgress,
+    WireResultSummary, WireStage, WireSurfaceField, WireWorkerInfo, mm_to_m, mm2_to_m2, mm3_to_m3,
 };
 
-#[derive(Debug, thiserror::Error)]
-enum WorkerError {
-    #[error("protocol mismatch: expected {PROTOCOL_VERSION}, got {0}")]
-    ProtocolMismatch(u32),
-    #[error("missing or unknown face referenced by {owner}: {face}")]
-    UnknownFace { owner: String, face: String },
-    #[error("boundary face {face} has zero mesh faces after volume meshing")]
-    EmptyBoundaryFace { face: String },
-    #[error("mesh parity check failed: {0}")]
-    Parity(String),
-    #[error("mesh error: {0}")]
-    Mesh(#[from] fieldcraft_mesh::Error),
-    #[error("model error: {0}")]
-    Model(#[from] fieldcraft_model::Error),
-    #[error("solver error: {0}")]
-    Solver(#[from] fieldcraft_solver::Error),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
+use errors::WorkerError;
+
+/// Identity of this worker build.
+fn worker_info() -> WireWorkerInfo {
+    WireWorkerInfo {
+        protocol_version: PROTOCOL_VERSION,
+        worker_version: env!("CARGO_PKG_VERSION").to_string(),
+        worker_git_rev: env!("FX_WORKER_GIT_REV").to_string(),
+        fieldcraft_rev: FIELDCRAFT_REV.to_string(),
+    }
 }
 
+/// Receives `(stage, message, overall fraction)` as a job advances.
+type ProgressSink<'a> = &'a mut dyn FnMut(WireStage, &str, f32);
+
 trait SimBackend {
-    fn run_static(&self, job: &WireJob) -> Result<(WireResultSummary, WireSurfaceField), WorkerError>;
+    fn run_static(
+        &self,
+        job: &WireJob,
+        progress: ProgressSink<'_>,
+    ) -> Result<(WireResultSummary, WireSurfaceField), WorkerError>;
 }
 
 struct FieldCraftBackend;
@@ -63,15 +65,6 @@ fn to_analytic(s: WireAnalyticSurface) -> AnalyticSurface {
             AnalyticSurface::Torus { center: center_m, axis, major: major_m, minor: minor_m }
         }
     }
-}
-
-fn tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
-    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    let cx = ab[1] * ac[2] - ab[2] * ac[1];
-    let cy = ab[2] * ac[0] - ab[0] * ac[2];
-    let cz = ab[0] * ac[1] - ab[1] * ac[0];
-    0.5 * (cx * cx + cy * cy + cz * cz).sqrt()
 }
 
 fn vec3_norm(v: [f64; 3]) -> f64 {
@@ -99,12 +92,143 @@ fn sanitize_fc_name(prefix: &str, raw: &str) -> String {
     out
 }
 
-impl SimBackend for FieldCraftBackend {
-    fn run_static(&self, job: &WireJob) -> Result<(WireResultSummary, WireSurfaceField), WorkerError> {
-        if job.protocol_version != PROTOCOL_VERSION {
-            return Err(WorkerError::ProtocolMismatch(job.protocol_version));
+/// Names of the faces a job's constraints and loads refer to, in the order given.
+fn job_face_refs(job: &WireJob) -> Vec<(&str, &str)> {
+    let mut refs = Vec::new();
+    for c in &job.constraints {
+        let (name, faces) = match c {
+            WireConstraint::Fixed { name, face_names } => (name, face_names),
+            WireConstraint::Displacement { name, face_names, .. } => (name, face_names),
+        };
+        refs.extend(faces.iter().map(|f| (name.as_str(), f.as_str())));
+    }
+    for l in &job.loads {
+        match l {
+            WireLoad::ForceOnFaces { name, face_names, .. } | WireLoad::Pressure { name, face_names, .. } => {
+                refs.extend(face_names.iter().map(|f| (name.as_str(), f.as_str())));
+            }
+            WireLoad::Gravity { .. } => {}
         }
+    }
+    refs
+}
 
+/// Cheap checks before meshing: protocol, finite inputs, material, face references and whether
+/// the supports hold all six rigid-body motions.
+fn validate_job(job: &WireJob, name_to_face: &BTreeMap<&str, u32>) -> Result<(), WorkerError> {
+    if job.protocol_version != PROTOCOL_VERSION {
+        return Err(WorkerError::ProtocolMismatch(job.protocol_version));
+    }
+    let g = &job.geometry;
+    if g.positions_m.is_empty() || g.triangles.is_empty() {
+        return Err(WorkerError::invalid(Some("geometry"), "the geometry has no triangles"));
+    }
+    if g.positions_m.iter().flatten().any(|c| !c.is_finite()) {
+        return Err(WorkerError::invalid(Some("geometry"), "vertex positions must be finite"));
+    }
+    if g.tri_face.len() != g.triangles.len() {
+        return Err(WorkerError::invalid(Some("geometry"), "tri_face must tag every triangle"));
+    }
+    let nv = g.positions_m.len();
+    if g.triangles.iter().flatten().any(|&i| i as usize >= nv) {
+        return Err(WorkerError::invalid(Some("geometry"), "a triangle indexes a missing vertex"));
+    }
+    if g.tri_face.iter().any(|&f| f as usize >= g.faces.len()) {
+        return Err(WorkerError::invalid(Some("geometry"), "a triangle is tagged with a missing face"));
+    }
+    let m = &job.material;
+    if !(m.young_pa.is_finite() && m.young_pa > 0.0) {
+        return Err(WorkerError::invalid(Some(&m.name), "Young's modulus must be positive"));
+    }
+    if !(m.poisson.is_finite() && m.poisson > -1.0 && m.poisson < 0.5) {
+        return Err(WorkerError::invalid(Some(&m.name), "Poisson's ratio must lie between -1 and 0.5"));
+    }
+    for l in &job.loads {
+        let (name, ok) = match l {
+            WireLoad::ForceOnFaces { name, force_n, .. } => (name, force_n.iter().all(|c| c.is_finite())),
+            WireLoad::Pressure { name, pressure_pa, .. } => (name, pressure_pa.is_finite()),
+            WireLoad::Gravity { name, acceleration_m_s2 } => (name, acceleration_m_s2.iter().all(|c| c.is_finite())),
+        };
+        if !ok {
+            return Err(WorkerError::invalid(Some(name), "load values must be finite"));
+        }
+    }
+    for c in &job.constraints {
+        if let WireConstraint::Displacement { name, values_m, .. } = c
+            && values_m.iter().flatten().any(|v| !v.is_finite())
+        {
+            return Err(WorkerError::invalid(Some(name), "prescribed displacements must be finite"));
+        }
+    }
+    for (owner, face) in job_face_refs(job) {
+        if !name_to_face.contains_key(face) {
+            return Err(WorkerError::UnknownFace { owner: owner.to_string(), face: face.to_string() });
+        }
+    }
+    check_rigid_body_restraint(job, name_to_face)
+}
+
+/// Fails with [`WorkerError::UnderConstrained`] when the supports leave a rigid-body motion free.
+/// Uses the CAD triangulation's vertices on each supported face, so it runs before meshing.
+fn check_rigid_body_restraint(job: &WireJob, name_to_face: &BTreeMap<&str, u32>) -> Result<(), WorkerError> {
+    let g = &job.geometry;
+    let mut face_verts: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for (tri, &face) in g.triangles.iter().zip(&g.tri_face) {
+        face_verts.entry(face).or_default().extend(tri.iter().copied());
+    }
+    let mut held: BTreeSet<(u32, usize)> = BTreeSet::new();
+    for c in &job.constraints {
+        let (faces, axes): (&Vec<String>, [bool; 3]) = match c {
+            WireConstraint::Fixed { face_names, .. } => (face_names, [true; 3]),
+            WireConstraint::Displacement { face_names, values_m, .. } => {
+                (face_names, values_m.map(|v| v.is_some()))
+            }
+        };
+        for fname in faces {
+            let Some(fid) = name_to_face.get(fname.as_str()) else { continue };
+            for &v in face_verts.get(fid).into_iter().flatten() {
+                for (axis, _) in axes.iter().enumerate().filter(|(_, on)| **on) {
+                    held.insert((v, axis));
+                }
+            }
+        }
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in &g.positions_m {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let centroid = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+    let diag = vec3_norm([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]);
+    let length = if diag.is_finite() && diag > 0.0 { diag } else { 1.0 };
+    let pairs: Vec<([f64; 3], usize)> =
+        held.iter().filter_map(|&(v, axis)| g.positions_m.get(v as usize).map(|p| (*p, axis))).collect();
+    let free_motions = rigid::free_rigid_motions(&pairs, centroid, length);
+    if free_motions.is_empty() {
+        return Ok(());
+    }
+    let hint = if job.constraints.is_empty() {
+        "Add at least one support: a fixed face, or roller/symmetry supports on enough faces to hold the part still."
+            .to_string()
+    } else {
+        format!(
+            "Add supports that also hold these motions ({}). A fixed face, or roller or symmetry supports on several non-parallel faces, holds all six.",
+            free_motions.join("; ")
+        )
+    };
+    Err(WorkerError::UnderConstrained { free_motions, hint })
+}
+
+impl SimBackend for FieldCraftBackend {
+    fn run_static(
+        &self,
+        job: &WireJob,
+        progress: ProgressSink<'_>,
+    ) -> Result<(WireResultSummary, WireSurfaceField), WorkerError> {
+        progress(WireStage::Validating, "Checking the study", 0.05);
         let mut warnings = Vec::new();
         let name_to_face: BTreeMap<&str, u32> = job
             .geometry
@@ -113,6 +237,7 @@ impl SimBackend for FieldCraftBackend {
             .enumerate()
             .map(|(i, f)| (f.persistent_name.as_str(), i as u32))
             .collect();
+        validate_job(job, &name_to_face)?;
 
         // Flag any inferred faces used by BCs or loads.
         let check_face = |owner: &str, name: &str, warnings: &mut Vec<String>| -> Result<u32, WorkerError> {
@@ -120,7 +245,7 @@ impl SimBackend for FieldCraftBackend {
                 owner: owner.to_string(),
                 face: name.to_string(),
             })?;
-            if job.geometry.faces[idx as usize].inferred {
+            if job.geometry.faces.get(idx as usize).is_some_and(|f| f.inferred) {
                 warnings.push(format!(
                     "{owner}: bound to inferred face '{name}' (topology may shift after CAD edits)"
                 ));
@@ -129,6 +254,7 @@ impl SimBackend for FieldCraftBackend {
         };
 
         // 1. Volume mesh (CDT + curved Tet10 quality pipeline).
+        progress(WireStage::Meshing, "Meshing the part", 0.15);
         let mesh_start = Instant::now();
         let surf_opts = SurfaceOptions {
             weld_distance: job.geometry.weld_distance_m,
@@ -153,7 +279,7 @@ impl SimBackend for FieldCraftBackend {
         let mesh_elapsed_ms = mesh_start.elapsed().as_millis() as u64;
 
         if qmesh.report.output.inadmissible > 0 {
-            return Err(WorkerError::Parity(format!(
+            return Err(WorkerError::MeshQuality(format!(
                 "{} inadmissible elements in output mesh",
                 qmesh.report.output.inadmissible
             )));
@@ -163,16 +289,14 @@ impl SimBackend for FieldCraftBackend {
         let cad_volume_error_rel = job.geometry.cad_volume_m3.map(|cad_v| {
             ((qmesh.report.volume - cad_v) / cad_v.max(1e-30)).abs()
         });
-        if let Some(err) = cad_volume_error_rel {
-            if err > 0.05 {
-                warnings.push(format!(
-                    "Mesh volume differs from CAD volume by {:.2}%",
-                    err * 100.0
-                ));
-            }
+        if let Some(err) = cad_volume_error_rel
+            && err > 0.05
+        {
+            warnings.push(format!("Mesh volume differs from CAD volume by {:.2}%", err * 100.0));
         }
 
         // 2. Assemble FieldCraft Model.
+        progress(WireStage::Assembling, "Building the analysis model", 0.45);
         let mut model = Model::default();
         for (i, &pt) in qmesh.points.iter().enumerate() {
             model.set_node((i + 1) as u32, pt)?;
@@ -210,7 +334,9 @@ impl SimBackend for FieldCraftBackend {
         )?;
         model.add_step(Step::new("Static", Procedure::Static {}), None)?;
 
-        // Group mesh boundary nodes and element faces by B-rep face index.
+        // Group mesh boundary nodes and element faces by B-rep face index. Face areas use the
+        // curved quadratic geometry (same rule as the solver's traction integral) so a total
+        // force spread as a uniform traction sums back to exactly the requested force.
         let mut face_nodes: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         let mut face_elem_faces: BTreeMap<u32, Vec<ElementFace>> = BTreeMap::new();
         let mut face_areas: BTreeMap<u32, f64> = BTreeMap::new();
@@ -221,21 +347,31 @@ impl SimBackend for FieldCraftBackend {
             let Some(ef_num) = b.element_face() else {
                 continue;
             };
+            let (Some(conn), Some(face_slots)) =
+                (qmesh.elements.get(elem_idx), kind_faces.get((ef_num as usize).wrapping_sub(1)))
+            else {
+                return Err(WorkerError::Internal(format!(
+                    "boundary face {ef_num} of element {elem_label} is outside the mesh"
+                )));
+            };
             face_elem_faces
                 .entry(b.face)
                 .or_default()
                 .push(ElementFace { element: elem_label, face: ef_num });
 
-            let conn = &qmesh.elements[elem_idx];
-            let face_slots = kind_faces[(ef_num - 1) as usize];
             let set = face_nodes.entry(b.face).or_default();
-            for &slot in face_slots {
-                set.insert(conn[slot] + 1);
+            let mut xyz = Vec::with_capacity(face_slots.len());
+            for &slot in *face_slots {
+                let node = conn.get(slot).copied().ok_or_else(|| {
+                    WorkerError::Internal(format!("element {elem_label} has no node slot {slot}"))
+                })?;
+                set.insert(node + 1);
+                let p = qmesh.points.get(node as usize).copied().ok_or_else(|| {
+                    WorkerError::Internal(format!("element {elem_label} references missing node {node}"))
+                })?;
+                xyz.push(p);
             }
-            let a = qmesh.points[conn[face_slots[0]] as usize];
-            let b_pt = qmesh.points[conn[face_slots[1]] as usize];
-            let c = qmesh.points[conn[face_slots[2]] as usize];
-            *face_areas.entry(b.face).or_insert(0.0) += tri_area(a, b_pt, c);
+            *face_areas.entry(b.face).or_insert(0.0) += face_area::element_face_area(&xyz);
         }
 
         // Apply constraints.
@@ -252,6 +388,7 @@ impl SimBackend for FieldCraftBackend {
             for fname in faces {
                 let fid = check_face(name, fname, &mut warnings)?;
                 let fset = face_nodes.get(&fid).ok_or_else(|| WorkerError::EmptyBoundaryFace {
+                    owner: name.clone(),
                     face: fname.clone(),
                 })?;
                 nodes.extend(fset.iter().copied());
@@ -276,13 +413,13 @@ impl SimBackend for FieldCraftBackend {
                     for fname in face_names {
                         let fid = check_face(name, fname, &mut warnings)?;
                         let ef = face_elem_faces.get(&fid).ok_or_else(|| {
-                            WorkerError::EmptyBoundaryFace { face: fname.clone() }
+                            WorkerError::EmptyBoundaryFace { owner: name.clone(), face: fname.clone() }
                         })?;
                         efaces.extend_from_slice(ef);
                         total_area += face_areas.get(&fid).copied().unwrap_or(0.0);
                     }
-                    if total_area <= 0.0 {
-                        return Err(WorkerError::Parity(format!(
+                    if !(total_area.is_finite() && total_area > 0.0) {
+                        return Err(WorkerError::MeshQuality(format!(
                             "load '{name}' has zero face area"
                         )));
                     }
@@ -303,7 +440,7 @@ impl SimBackend for FieldCraftBackend {
                     for fname in face_names {
                         let fid = check_face(name, fname, &mut warnings)?;
                         let ef = face_elem_faces.get(&fid).ok_or_else(|| {
-                            WorkerError::EmptyBoundaryFace { face: fname.clone() }
+                            WorkerError::EmptyBoundaryFace { owner: name.clone(), face: fname.clone() }
                         })?;
                         efaces.extend_from_slice(ef);
                     }
@@ -330,10 +467,14 @@ impl SimBackend for FieldCraftBackend {
         }
 
         // 3. Solve static step (respecting thread cap).
+        progress(WireStage::Solving, "Solving", 0.55);
         let solve_start = Instant::now();
         let mut limits = Limits::default();
         if let Some(max_dofs) = job.limits.max_dofs {
             limits.max_dofs = max_dofs;
+        }
+        if let Some(max_factor_entries) = job.limits.max_factor_entries {
+            limits.max_factor_entries = max_factor_entries;
         }
         let threads = job.limits.max_threads.unwrap_or_else(default_worker_threads);
         let res = fieldcraft_parallel::with_threads(threads, || {
@@ -341,6 +482,7 @@ impl SimBackend for FieldCraftBackend {
         })?;
         let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
 
+        progress(WireStage::RecoveringStress, "Recovering stresses", 0.85);
         warnings.extend(res.warnings.iter().cloned());
 
         let max_displacement_m = res
@@ -385,6 +527,15 @@ impl SimBackend for FieldCraftBackend {
         );
 
         let surface_field = extract_surface_field(&qmesh, &res);
+        let surface_max_von_mises_pa = f64::from(surface_field.max_von_mises_pa);
+        if max_von_mises_pa > surface_max_von_mises_pa * 1.05 {
+            warnings.push(format!(
+                "Peak von Mises stress is inside the part ({:.4} MPa), {:.1}% above the highest surface value ({:.4} MPa); the surface contour does not show it",
+                max_von_mises_pa * 1e-6,
+                (max_von_mises_pa / surface_max_von_mises_pa.max(f64::MIN_POSITIVE) - 1.0) * 100.0,
+                surface_max_von_mises_pa * 1e-6
+            ));
+        }
 
         let summary = WireResultSummary {
             protocol_version: PROTOCOL_VERSION,
@@ -411,6 +562,9 @@ impl SimBackend for FieldCraftBackend {
             solve_elapsed_ms,
             warnings,
             surface_field_file: Some("surface_field.bin".into()),
+            surface_max_von_mises_pa,
+            stress_is_nodal_averaged: true,
+            worker_fingerprint: worker_info().cache_fingerprint(),
         };
 
         Ok((summary, surface_field))
@@ -736,42 +890,148 @@ fn build_quarter_cylinder_mm(ri_mm: f64, ro_mm: f64, h_mm: f64, n_theta: usize) 
     }
 }
 
-fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
-    let backend = FieldCraftBackend;
+fn steel_no_poisson() -> WireMaterial {
+    WireMaterial {
+        name: "Steel-NoPoisson".into(),
+        young_pa: 200e9,
+        poisson: 0.0,
+        density_kg_m3: Some(7850.0),
+        yield_pa: Some(250e6),
+    }
+}
 
-    // --- Gate 1A: 100x10x10 mm Axial Bar ---
-    let bar_100 = WireJob {
+fn steel() -> WireMaterial {
+    WireMaterial { name: "Steel".into(), poisson: 0.3, ..steel_no_poisson() }
+}
+
+/// 100 x 10 x 10 mm bar clamped at X_MIN and pulled 1000 N along +X on X_MAX.
+fn axial_bar_job() -> WireJob {
+    WireJob {
         protocol_version: PROTOCOL_VERSION,
-        job_id: "phase0-axial-bar-100".into(),
+        job_id: "axial-bar-100".into(),
         study_id: "axial-bar".into(),
         geometry: build_box_geometry_mm(100.0, 10.0, 10.0),
-        material: WireMaterial {
-            name: "Steel-NoPoisson".into(),
-            young_pa: 200e9,
-            poisson: 0.0,
-            density_kg_m3: Some(7850.0),
-            yield_pa: Some(250e6),
-        },
+        material: steel_no_poisson(),
         mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000 },
-        constraints: vec![WireConstraint::Fixed {
-            name: "Clamp".into(),
-            face_names: vec!["X_MIN".into()],
-        }],
+        constraints: vec![WireConstraint::Fixed { name: "Clamp".into(), face_names: vec!["X_MIN".into()] }],
         loads: vec![WireLoad::ForceOnFaces {
             name: "Pull".into(),
             face_names: vec!["X_MAX".into()],
             force_n: [1000.0, 0.0, 0.0],
         }],
         limits: WireLimits::default(),
+    }
+}
+
+/// Plane-strain quarter of a thick cylinder (ri 20, ro 40, h 20 mm) with symmetry supports.
+fn quarter_cylinder_job(job_id: &str, loads: Vec<WireLoad>) -> WireJob {
+    let roller = |name: &str, face: &str, values_m: [Option<f64>; 3]| WireConstraint::Displacement {
+        name: name.into(),
+        face_names: vec![face.into()],
+        values_m,
     };
-    let (r100, sf100) = backend.run_static(&bar_100)?;
+    WireJob {
+        protocol_version: PROTOCOL_VERSION,
+        job_id: job_id.into(),
+        study_id: "quarter-cylinder".into(),
+        geometry: build_quarter_cylinder_mm(20.0, 40.0, 20.0, 12),
+        material: steel(),
+        mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000 },
+        constraints: vec![
+            roller("SymX", "X_MIN", [Some(0.0), None, None]),
+            roller("SymY", "Y_MIN", [None, Some(0.0), None]),
+            roller("PlaneStrainZ0", "Z_MIN", [None, None, Some(0.0)]),
+            roller("PlaneStrainZ1", "Z_MAX", [None, None, Some(0.0)]),
+        ],
+        loads,
+        limits: WireLimits::default(),
+    }
+}
+
+/// The quarter cylinder with a total force spread over its curved outer face.
+fn curved_force_job() -> WireJob {
+    quarter_cylinder_job(
+        "curved-force-normalization",
+        vec![WireLoad::ForceOnFaces {
+            name: "OuterPush".into(),
+            face_names: vec!["OUTER_CYL".into()],
+            force_n: [-600.0, -800.0, 0.0],
+        }],
+    )
+}
+
+/// The axial bar with only the given supports (for the rigid-body checks).
+fn bar_with_supports(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
+    WireJob { job_id: job_id.into(), constraints, ..axial_bar_job() }
+}
+
+/// Under-supported bars and the free motions each must report.
+fn under_constrained_cases() -> Vec<(WireJob, Vec<String>)> {
+    let roller = |name: &str, face: &str, values_m: [Option<f64>; 3]| WireConstraint::Displacement {
+        name: name.into(),
+        face_names: vec![face.into()],
+        values_m,
+    };
+    let names = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    vec![
+        (
+            bar_with_supports("unsupported-bar", Vec::new()),
+            names(&[
+                "free to slide along X",
+                "free to slide along Y",
+                "free to slide along Z",
+                "free to rotate about X",
+                "free to rotate about Y",
+                "free to rotate about Z",
+            ]),
+        ),
+        (
+            bar_with_supports("x-only-bar", vec![roller("RollerX", "X_MIN", [Some(0.0), None, None])]),
+            names(&["free to slide along Y", "free to slide along Z", "free to rotate about X"]),
+        ),
+        (
+            // Pinned: every translation is held somewhere, but the bar can still swing about
+            // the edge where X_MIN meets Y_MIN.
+            bar_with_supports(
+                "pinned-bar",
+                vec![
+                    roller("HoldX", "Y_MIN", [Some(0.0), None, None]),
+                    roller("HoldY", "X_MIN", [None, Some(0.0), None]),
+                    roller("HoldZ", "Z_MIN", [None, None, Some(0.0)]),
+                ],
+            ),
+            names(&["free to rotate about an axis along Z through (0.000, 0.000, 5.000) mm"]),
+        ),
+    ]
+}
+
+fn check(ok: bool, what: &str) -> Result<(), String> {
+    if ok { Ok(()) } else { Err(format!("self-test failed: {what}")) }
+}
+
+fn no_progress() -> impl FnMut(WireStage, &str, f32) {
+    |_, _, _| {}
+}
+
+/// Relative error between the force the solver applied and the force requested.
+fn force_error_rel(applied: [f64; 3], requested: [f64; 3]) -> f64 {
+    let diff = [applied[0] - requested[0], applied[1] - requested[1], applied[2] - requested[2]];
+    vec3_norm(diff) / vec3_norm(requested).max(f64::MIN_POSITIVE)
+}
+
+fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
+    let backend = FieldCraftBackend;
+
+    // --- Gate 1A: 100x10x10 mm Axial Bar ---
+    let bar_100 = axial_bar_job();
+    let (r100, sf100) = backend.run_static(&bar_100, &mut no_progress())?;
     let sf_bytes = sf100.to_bytes().map_err(|e| format!("surface field encode: {e}"))?;
     let sf_decoded = WireSurfaceField::from_bytes(&sf_bytes).map_err(|e| format!("surface field decode: {e}"))?;
-    assert_eq!(sf100, sf_decoded, "surface field binary roundtrip mismatch");
-    assert!(!sf100.tri_indices.is_empty(), "empty surface field");
+    check(sf100 == sf_decoded, "surface field binary roundtrip mismatch")?;
+    check(!sf100.tri_indices.is_empty(), "empty surface field")?;
     println!("=== Gate 1A: Axial Bar 100x10x10 mm ===");
     println!(
-        "  nodes={} elems={} dofs={} surf_verts={} surf_tris={} ({:.1} KiB) u_max={:.6} mm (expected 0.005000 mm) vm_max={:.4} MPa (expected 10.0000 MPa) R_x={:.3} N (expected -1000.000 N) U={:.6} J (expected 0.002500 J) eq_err={:.2e}",
+        "  nodes={} elems={} dofs={} surf_verts={} surf_tris={} ({:.1} KiB) u_max={:.6} mm (expected 0.005000 mm) vm_max={:.4} MPa (expected 10.0000 MPa) vm_surf_max={:.4} MPa R_x={:.3} N (expected -1000.000 N) U={:.6} J (expected 0.002500 J) eq_err={:.2e}",
         r100.node_count,
         r100.element_count,
         r100.dof_count,
@@ -780,21 +1040,25 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
         sf_bytes.len() as f64 / 1024.0,
         r100.max_displacement_m * 1e3,
         r100.max_von_mises_pa * 1e-6,
+        r100.surface_max_von_mises_pa * 1e-6,
         r100.reaction_force_n[0],
         r100.strain_energy_j,
         r100.equilibrium_error_rel
     );
-    assert!((r100.max_displacement_m - 5e-6).abs() / 5e-6 < 1e-4, "axial bar u mismatch");
-    assert!((r100.max_von_mises_pa - 10e6).abs() / 10e6 < 1e-4, "axial bar sigma mismatch");
-    assert!((r100.reaction_force_n[0] + 1000.0).abs() < 1e-4, "axial bar reaction mismatch");
-    assert!((r100.strain_energy_j - 0.0025).abs() / 0.0025 < 1e-3, "axial bar energy mismatch");
-    assert!(r100.equilibrium_error_rel < 1e-9, "axial bar equilibrium mismatch");
+    check((r100.max_displacement_m - 5e-6).abs() / 5e-6 < 1e-4, "axial bar u mismatch")?;
+    check((r100.max_von_mises_pa - 10e6).abs() / 10e6 < 1e-4, "axial bar sigma mismatch")?;
+    check((r100.surface_max_von_mises_pa - 10e6).abs() / 10e6 < 1e-4, "axial bar surface sigma mismatch")?;
+    check((r100.reaction_force_n[0] + 1000.0).abs() < 1e-4, "axial bar reaction mismatch")?;
+    check((r100.strain_energy_j - 0.0025).abs() / 0.0025 < 1e-3, "axial bar energy mismatch")?;
+    check(r100.equilibrium_error_rel < 1e-9, "axial bar equilibrium mismatch")?;
+    check(r100.stress_is_nodal_averaged, "stress recovery flag")?;
+    check(r100.worker_fingerprint == worker_info().cache_fingerprint(), "worker fingerprint")?;
 
     // --- Gate 1B: Doubled Length (200x10x10 mm) ---
     let mut bar_200 = bar_100.clone();
-    bar_200.job_id = "phase0-axial-bar-200".into();
+    bar_200.job_id = "axial-bar-200".into();
     bar_200.geometry = build_box_geometry_mm(200.0, 10.0, 10.0);
-    let (r200, _) = backend.run_static(&bar_200)?;
+    let (r200, _) = backend.run_static(&bar_200, &mut no_progress())?;
     println!("=== Gate 1B: Axial Bar 200x10x10 mm (Length Doubled) ===");
     println!(
         "  u_max={:.6} mm (expected 0.010000 mm) vm_max={:.4} MPa (expected 10.0000 MPa) R_x={:.3} N",
@@ -802,70 +1066,36 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
         r200.max_von_mises_pa * 1e-6,
         r200.reaction_force_n[0]
     );
-    assert!((r200.max_displacement_m - 10e-6).abs() / 10e-6 < 1e-4, "doubled bar u mismatch");
-    assert!((r200.max_von_mises_pa - 10e6).abs() / 10e6 < 1e-4, "doubled bar sigma mismatch");
+    check((r200.max_displacement_m - 10e-6).abs() / 10e-6 < 1e-4, "doubled bar u mismatch")?;
+    check((r200.max_von_mises_pa - 10e6).abs() / 10e6 < 1e-4, "doubled bar sigma mismatch")?;
 
     // --- Gate 1C: Gravity Self-Weight Unit Consistency ---
     let mut bar_grav = bar_100;
-    bar_grav.job_id = "phase0-gravity-unit-check".into();
+    bar_grav.job_id = "gravity-unit-check".into();
     bar_grav.loads = vec![WireLoad::Gravity {
         name: "Gravity".into(),
         acceleration_m_s2: [0.0, 0.0, -9.80665],
     }];
-    let (rg, _) = backend.run_static(&bar_grav)?;
+    let (rg, _) = backend.run_static(&bar_grav, &mut no_progress())?;
     let expected_weight = 7850.0 * (0.1 * 0.01 * 0.01) * 9.80665;
     println!("=== Gate 1C: Gravity Unit Consistency ===");
     println!(
         "  R_z={:.6} N (expected {:.6} N) eq_err={:.2e}",
         rg.reaction_force_n[2], expected_weight, rg.equilibrium_error_rel
     );
-    assert!((rg.reaction_force_n[2] - expected_weight).abs() / expected_weight < 1e-5, "gravity reaction mismatch");
+    check((rg.reaction_force_n[2] - expected_weight).abs() / expected_weight < 1e-5, "gravity reaction mismatch")?;
 
     // --- Gate 2: Curved Thick-Walled Quarter Cylinder (Lamé Pressure + AnalyticSurface::Cylinder) ---
-    let cyl = WireJob {
-        protocol_version: PROTOCOL_VERSION,
-        job_id: "phase0-lame-quarter-cylinder".into(),
-        study_id: "lame-cylinder".into(),
-        geometry: build_quarter_cylinder_mm(20.0, 40.0, 20.0, 12),
-        material: WireMaterial {
-            name: "Steel".into(),
-            young_pa: 200e9,
-            poisson: 0.3,
-            density_kg_m3: Some(7850.0),
-            yield_pa: Some(250e6),
-        },
-        mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000 },
-        constraints: vec![
-            WireConstraint::Displacement {
-                name: "SymX".into(),
-                face_names: vec!["X_MIN".into()],
-                values_m: [Some(0.0), None, None],
-            },
-            WireConstraint::Displacement {
-                name: "SymY".into(),
-                face_names: vec!["Y_MIN".into()],
-                values_m: [None, Some(0.0), None],
-            },
-            WireConstraint::Displacement {
-                name: "PlaneStrainZ0".into(),
-                face_names: vec!["Z_MIN".into()],
-                values_m: [None, None, Some(0.0)],
-            },
-            WireConstraint::Displacement {
-                name: "PlaneStrainZ1".into(),
-                face_names: vec!["Z_MAX".into()],
-                values_m: [None, None, Some(0.0)],
-            },
-        ],
-        loads: vec![WireLoad::Pressure {
+    let cyl = quarter_cylinder_job(
+        "lame-quarter-cylinder",
+        vec![WireLoad::Pressure {
             name: "InternalPressure".into(),
             face_names: vec!["INNER_CYL".into()],
             pressure_pa: 10e6,
         }],
-        limits: WireLimits::default(),
-    };
-    let (rc, sfc) = backend.run_static(&cyl)?;
-    assert!(!sfc.tri_indices.is_empty(), "curved cylinder surface field empty");
+    );
+    let (rc, sfc) = backend.run_static(&cyl, &mut no_progress())?;
+    check(!sfc.tri_indices.is_empty(), "curved cylinder surface field empty")?;
     // Plane-strain Lamé inner radial displacement:
     // u_r(ri) = ((1+nu)*p*ri / (E*(ro^2 - ri^2))) * ((1-2*nu)*ri^2 + ro^2)
     let (ri, ro, p, e, nu) = (0.02_f64, 0.04_f64, 10e6_f64, 200e9_f64, 0.3_f64);
@@ -873,7 +1103,7 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     let ur_err = ((rc.max_displacement_m - expected_ur) / expected_ur).abs();
     println!("=== Gate 2: Curved Quarter Cylinder (Lamé Plane Strain, Tet10) ===");
     println!(
-        "  nodes={} elems={} min_sj={:.3} straightened={} unsnapped={} vol_err={:.3}% u_r_max={:.6} mm (Lamé {:.6} mm, err={:.3}%) eq_err={:.2e}",
+        "  nodes={} elems={} min_sj={:.3} straightened={} unsnapped={} vol_err={:.3}% u_r_max={:.6} mm (Lamé {:.6} mm, err={:.3}%) vm_max={:.3} MPa vm_surf_max={:.3} MPa eq_err={:.2e}",
         rc.node_count,
         rc.element_count,
         rc.min_scaled_jacobian,
@@ -883,14 +1113,52 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
         rc.max_displacement_m * 1e3,
         expected_ur * 1e3,
         ur_err * 100.0,
+        rc.max_von_mises_pa * 1e-6,
+        rc.surface_max_von_mises_pa * 1e-6,
         rc.equilibrium_error_rel
     );
-    assert!(rc.min_scaled_jacobian > 0.0, "invalid curved tet10 Jacobian");
-    assert!(rc.cad_volume_error_rel.unwrap_or(1.0) < 0.02, "curved cylinder volume error > 2%");
-    assert!(ur_err < 0.01, "Lamé inner radial displacement error > 1%");
-    assert!(rc.equilibrium_error_rel < 1e-6, "cylinder equilibrium error too high");
+    check(rc.min_scaled_jacobian > 0.0, "invalid curved tet10 Jacobian")?;
+    check(rc.cad_volume_error_rel.unwrap_or(1.0) < 0.02, "curved cylinder volume error > 2%")?;
+    check(ur_err < 0.01, "Lamé inner radial displacement error > 1%")?;
+    check(rc.equilibrium_error_rel < 1e-6, "cylinder equilibrium error too high")?;
 
-    println!("\nALL PHASE 0 WORKER SELF-TESTS PASSED.");
+    // --- Gate 3: Total Force on a Curved Face Lands Exactly ---
+    let cf = curved_force_job();
+    let requested = match cf.loads.first() {
+        Some(WireLoad::ForceOnFaces { force_n, .. }) => *force_n,
+        _ => return Err("curved force job has no force load".into()),
+    };
+    let (rf, _) = backend.run_static(&cf, &mut no_progress())?;
+    let force_err = force_error_rel(rf.applied_force_n, requested);
+    println!("=== Gate 3: Force on Curved Face (OUTER_CYL, Tet10) ===");
+    println!(
+        "  applied=({:.9}, {:.9}, {:.9}) N requested=({:.1}, {:.1}, {:.1}) N rel_err={force_err:.3e} eq_err={:.2e}",
+        rf.applied_force_n[0],
+        rf.applied_force_n[1],
+        rf.applied_force_n[2],
+        requested[0],
+        requested[1],
+        requested[2],
+        rf.equilibrium_error_rel
+    );
+    check(force_err < 1e-6, "curved-face applied force differs from requested by >= 1e-6")?;
+
+    // --- Gate 4: Under-Supported Parts Fail Before Meshing ---
+    println!("=== Gate 4: Rigid-Body Restraint Check ===");
+    for (job, expected) in under_constrained_cases() {
+        let t0 = Instant::now();
+        match backend.run_static(&job, &mut no_progress()) {
+            Err(e) => {
+                let wire = e.to_wire();
+                println!("  {}: {:?} {:?} ({:.1} ms)", job.job_id, wire.code, wire.free_motions, t0.elapsed().as_secs_f64() * 1e3);
+                check(wire.code == WireErrorCode::UnderConstrained, "under-constrained code")?;
+                check(wire.free_motions == expected, &format!("{} free motions {:?}", job.job_id, wire.free_motions))?;
+            }
+            Ok(_) => return Err(format!("{} solved although it is under-constrained", job.job_id).into()),
+        }
+    }
+
+    println!("\nALL WORKER SELF-TESTS PASSED.");
     Ok(())
 }
 
@@ -922,24 +1190,25 @@ fn default_worker_threads() -> usize {
     if avail > 4 { avail - 1 } else { avail }
 }
 
-fn spawn_stdin_eof_watchdog() {
-    std::thread::spawn(|| {
+/// Exit when the parent closes our stdin (it died or cancelled the job). With a job folder,
+/// leave a `cancelled` error behind so the parent never mistakes the folder for a result.
+fn spawn_stdin_eof_watchdog(job_dir: Option<PathBuf>) {
+    std::thread::spawn(move || {
         use std::io::Read;
         let mut stdin = std::io::stdin().lock();
         let mut buf = [0u8; 64];
-        loop {
+        let why = loop {
             match stdin.read(&mut buf) {
-                Ok(0) => {
-                    eprintln!("fea-worker: parent stdin closed (EOF); exiting");
-                    std::process::exit(130);
-                }
+                Ok(0) => break "parent stdin closed (EOF)",
                 Ok(_) => continue,
-                Err(_) => {
-                    eprintln!("fea-worker: parent stdin read error; exiting");
-                    std::process::exit(130);
-                }
+                Err(_) => break "parent stdin read error",
             }
+        };
+        eprintln!("fea-worker: {why}; exiting");
+        if let Some(dir) = job_dir {
+            write_error_json(&dir, &WorkerError::Cancelled);
         }
+        std::process::exit(130);
     });
 }
 
@@ -1065,9 +1334,7 @@ fn run_benchmark(n_cells: usize, max_threads: Option<usize>) -> Result<(), Box<d
         nodes * 3
     );
 
-    let mut limits = Limits::default();
-    limits.max_dofs = usize::MAX;
-    limits.max_factor_entries = usize::MAX;
+    let limits = Limits { max_dofs: usize::MAX, max_factor_entries: usize::MAX, ..Limits::default() };
 
     let solve_start = Instant::now();
     let res = fieldcraft_parallel::with_threads(threads, || {
@@ -1092,36 +1359,121 @@ fn run_benchmark(n_cells: usize, max_threads: Option<usize>) -> Result<(), Box<d
     Ok(())
 }
 
-fn run_job_folder(
-    dir: &Path,
-    max_threads_override: Option<usize>,
-    watch_stdin: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if watch_stdin {
-        spawn_stdin_eof_watchdog();
+/// Write `bytes` to `path` via a sibling temporary file and a rename, so readers never see a
+/// partial file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Best effort: record `err` as `<job_dir>/results/error.json`.
+fn write_error_json(job_dir: &Path, err: &WorkerError) {
+    let results_dir = job_dir.join("results");
+    let written = std::fs::create_dir_all(&results_dir)
+        .and_then(|()| serde_json::to_vec_pretty(&err.to_wire()).map_err(std::io::Error::other))
+        .and_then(|bytes| write_atomic(&results_dir.join("error.json"), &bytes));
+    if let Err(e) = written {
+        eprintln!("fea-worker: could not write results/error.json: {e}");
     }
+}
+
+/// One newline-delimited [`WireProgress`] JSON object on stdout, flushed at once.
+fn emit_progress(stage: WireStage, message: &str, fraction: f32) {
+    let p = WireProgress { stage, message: message.to_string(), fraction: Some(fraction) };
+    if let Ok(line) = serde_json::to_string(&p) {
+        let mut out = std::io::stdout().lock();
+        // A closed stdout must not fail the solve; the results folder is the record.
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
+/// Run `<dir>/request.json`, writing `results/summary.json` and `results/surface_field.bin`.
+/// Stdout carries only progress lines.
+fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(), WorkerError> {
     let req_bytes = std::fs::read(dir.join("request.json"))?;
-    let mut job: WireJob = serde_json::from_slice(&req_bytes)?;
+    // Check the protocol before the full decode, so an old or new request reports a mismatch
+    // rather than a missing field.
+    let raw: serde_json::Value = serde_json::from_slice(&req_bytes)?;
+    match raw.get("protocol_version").and_then(serde_json::Value::as_u64) {
+        Some(v) if v == u64::from(PROTOCOL_VERSION) => {}
+        Some(v) => return Err(WorkerError::ProtocolMismatch(u32::try_from(v).unwrap_or(u32::MAX))),
+        None => return Err(WorkerError::invalid(Some("request.json"), "protocol_version is missing")),
+    }
+    let mut job: WireJob = serde_json::from_value(raw)?;
     if let Some(t) = max_threads_override {
         job.limits.max_threads = Some(t);
     }
     let backend = FieldCraftBackend;
-    let (summary, surface_field) = backend.run_static(&job)?;
+    let (summary, surface_field) = backend.run_static(&job, &mut emit_progress)?;
+
+    emit_progress(WireStage::WritingResults, "Writing results", 0.95);
     let results_dir = dir.join("results");
     std::fs::create_dir_all(&results_dir)?;
-
-    let sf_bytes = surface_field.to_bytes().map_err(|e| format!("surface_field encode: {e}"))?;
-    let sf_tmp = results_dir.join("surface_field.bin.tmp");
-    let sf_dst = results_dir.join("surface_field.bin");
-    std::fs::write(&sf_tmp, sf_bytes)?;
-    std::fs::rename(&sf_tmp, &sf_dst)?;
-
-    let tmp = results_dir.join("summary.json.tmp");
-    let dst = results_dir.join("summary.json");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&summary)?)?;
-    std::fs::rename(&tmp, &dst)?;
-    println!("{}", serde_json::to_string_pretty(&summary)?);
+    let sf_bytes = surface_field.to_bytes().map_err(WorkerError::Internal)?;
+    write_atomic(&results_dir.join("surface_field.bin"), &sf_bytes)?;
+    write_atomic(&results_dir.join("summary.json"), &serde_json::to_vec_pretty(&summary)?)?;
+    eprintln!(
+        "fea-worker: {} solved: {} nodes, {} elements, max von Mises {:.4} MPa, max displacement {:.6} mm",
+        summary.job_id,
+        summary.node_count,
+        summary.element_count,
+        summary.max_von_mises_pa * 1e-6,
+        summary.max_displacement_m * 1e3
+    );
     Ok(())
+}
+
+/// `fea-worker run <job_dir> …`: on any failure write `results/error.json`, say why on stderr
+/// and exit with status 1.
+fn run_command(args: &[String]) -> ! {
+    let Some(dir) = args.get(2).map(PathBuf::from) else {
+        eprintln!("usage: fea-worker run <job_dir> [--max-threads N] [--watch-stdin]");
+        std::process::exit(2);
+    };
+    let rest = args.get(3..).unwrap_or_default();
+    // A stale error from an earlier attempt must not outlive this run.
+    let _ = std::fs::remove_file(dir.join("results").join("error.json"));
+    if rest.iter().any(|a| a == "--watch-stdin") {
+        spawn_stdin_eof_watchdog(Some(dir.clone()));
+    }
+    let outcome = parse_flag_usize(rest, "--max-threads")
+        .map_err(|m| WorkerError::invalid(Some("--max-threads"), m))
+        .and_then(|threads| run_job_folder(&dir, threads));
+    match outcome {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            write_error_json(&dir, &e);
+            let wire = e.to_wire();
+            eprintln!("fea-worker: error [{}]: {}", serde_json::to_string(&wire.code).unwrap_or_default().trim_matches('"'), wire.message);
+            if let Some(hint) = &wire.hint {
+                eprintln!("fea-worker: hint: {hint}");
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+fn version_command(args: &[String]) {
+    let info = worker_info();
+    if args.iter().skip(2).any(|a| a == "--json") {
+        match serde_json::to_string(&info) {
+            Ok(line) => println!("{line}"),
+            Err(e) => {
+                eprintln!("fea-worker: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        println!("fea-worker {}", info.worker_version);
+        println!("  protocol version:  {}", info.protocol_version);
+        println!("  git revision:      {}", info.worker_git_rev);
+        println!("  FieldCraft:        {}", info.fieldcraft_rev);
+        println!("  cache fingerprint: {}", info.cache_fingerprint());
+    }
 }
 
 fn parse_flag_usize(args: &[String], flag: &str) -> Result<Option<usize>, String> {
@@ -1144,23 +1496,119 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("self-test") => run_self_tests(),
-        Some("run") => {
-            let dir = args.get(2).ok_or("usage: fea-worker run <job_dir> [--max-threads N] [--watch-stdin]")?;
-            let max_threads = parse_flag_usize(&args[3..], "--max-threads")?;
-            let watch_stdin = args[3..].iter().any(|a| a == "--watch-stdin");
-            run_job_folder(Path::new(dir), max_threads, watch_stdin)
+        Some("version") => {
+            version_command(&args);
+            Ok(())
         }
+        Some("run") => run_command(&args),
         Some("bench") => {
-            let n_cells = parse_flag_usize(&args[2..], "--cells")?.unwrap_or(23);
-            let max_threads = parse_flag_usize(&args[2..], "--max-threads")?;
-            if args[2..].iter().any(|a| a == "--watch-stdin") {
-                spawn_stdin_eof_watchdog();
+            let rest = args.get(2..).unwrap_or_default();
+            let n_cells = parse_flag_usize(rest, "--cells")?.unwrap_or(23);
+            let max_threads = parse_flag_usize(rest, "--max-threads")?;
+            if rest.iter().any(|a| a == "--watch-stdin") {
+                spawn_stdin_eof_watchdog(None);
             }
             run_benchmark(n_cells, max_threads)
         }
         _ => {
-            eprintln!("usage:\n  fea-worker self-test\n  fea-worker run <job_dir> [--max-threads N] [--watch-stdin]\n  fea-worker bench [--cells N] [--max-threads N]");
+            eprintln!("usage:\n  fea-worker self-test\n  fea-worker version [--json]\n  fea-worker run <job_dir> [--max-threads N] [--watch-stdin]\n  fea-worker bench [--cells N] [--max-threads N]");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(job: &WireJob) -> (Result<(WireResultSummary, WireSurfaceField), WorkerError>, Vec<WireStage>) {
+        let mut stages = Vec::new();
+        let out = FieldCraftBackend.run_static(job, &mut |stage, _, _| stages.push(stage));
+        (out, stages)
+    }
+
+    #[test]
+    fn force_on_curved_cylinder_face_lands_exactly() {
+        let job = curved_force_job();
+        let Some(WireLoad::ForceOnFaces { force_n, .. }) = job.loads.first() else {
+            panic!("curved force job has no force load");
+        };
+        let requested = *force_n;
+        let (out, _) = run(&job);
+        let (summary, _) = out.expect("curved force job solves");
+        let err = force_error_rel(summary.applied_force_n, requested);
+        println!("curved-face applied force relative error = {err:.3e}");
+        assert!(err < 1e-6, "applied {:?} vs requested {requested:?} ({err:e})", summary.applied_force_n);
+        assert!(summary.equilibrium_error_rel < 1e-9);
+    }
+
+    #[test]
+    fn under_constrained_bars_fail_before_meshing() {
+        for (job, expected) in under_constrained_cases() {
+            let (out, stages) = run(&job);
+            let Err(e) = out else { panic!("{} solved although under-constrained", job.job_id) };
+            let wire = e.to_wire();
+            assert_eq!(wire.code, WireErrorCode::UnderConstrained, "{}: {wire:?}", job.job_id);
+            assert_eq!(wire.free_motions, expected, "{}", job.job_id);
+            assert!(wire.hint.is_some());
+            assert_eq!(stages, vec![WireStage::Validating], "{} must fail before meshing", job.job_id);
+        }
+    }
+
+    #[test]
+    fn constrained_bar_and_curved_cylinder_pass_self_test() {
+        run_self_tests().expect("self-test passes");
+    }
+
+    #[test]
+    fn solve_reports_every_stage_in_order_and_honest_stress_fields() {
+        let (out, stages) = run(&axial_bar_job());
+        let (summary, field) = out.expect("axial bar solves");
+        assert_eq!(
+            stages,
+            vec![
+                WireStage::Validating,
+                WireStage::Meshing,
+                WireStage::Assembling,
+                WireStage::Solving,
+                WireStage::RecoveringStress
+            ]
+        );
+        assert_eq!(summary.surface_max_von_mises_pa, f64::from(field.max_von_mises_pa));
+        assert!(summary.stress_is_nodal_averaged);
+        assert_eq!(summary.worker_fingerprint, worker_info().cache_fingerprint());
+        assert!(!summary.warnings.iter().any(|w| w.contains("inside the part")), "{:?}", summary.warnings);
+    }
+
+    #[test]
+    fn a_tight_factor_cap_is_a_limit_error() {
+        let mut job = axial_bar_job();
+        job.limits.max_factor_entries = Some(10);
+        let (out, _) = run(&job);
+        let Err(e) = out else { panic!("solved within a 10-entry factor cap") };
+        let wire = e.to_wire();
+        assert_eq!(wire.code, WireErrorCode::LimitExceeded, "{wire:?}");
+        assert!(wire.hint.unwrap_or_default().contains("max_factor_entries"));
+    }
+
+    #[test]
+    fn bad_references_and_inputs_are_typed() {
+        let mut job = axial_bar_job();
+        job.protocol_version = 1;
+        assert_eq!(run(&job).0.err().map(|e| e.to_wire().code), Some(WireErrorCode::ProtocolMismatch));
+
+        let mut job = axial_bar_job();
+        job.loads = vec![WireLoad::ForceOnFaces {
+            name: "Pull".into(),
+            face_names: vec!["NO_SUCH_FACE".into()],
+            force_n: [1.0, 0.0, 0.0],
+        }];
+        let wire = run(&job).0.err().map(|e| e.to_wire());
+        assert_eq!(wire.as_ref().map(|w| w.code), Some(WireErrorCode::UnknownFace));
+        assert_eq!(wire.and_then(|w| w.owner).as_deref(), Some("Pull"));
+
+        let mut job = axial_bar_job();
+        job.material.young_pa = f64::NAN;
+        assert_eq!(run(&job).0.err().map(|e| e.to_wire().code), Some(WireErrorCode::InvalidInput));
     }
 }

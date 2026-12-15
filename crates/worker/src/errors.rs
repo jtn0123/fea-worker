@@ -1,0 +1,185 @@
+//! Worker failures and their structured wire form (`results/error.json`).
+
+use fx_sim_wire::{PROTOCOL_VERSION, WireError, WireErrorCode};
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerError {
+    #[error("protocol mismatch: expected {PROTOCOL_VERSION}, got {0}")]
+    ProtocolMismatch(u32),
+    #[error("missing or unknown face referenced by {owner}: {face}")]
+    UnknownFace { owner: String, face: String },
+    #[error("boundary face {face} used by {owner} has zero mesh faces after volume meshing")]
+    EmptyBoundaryFace { owner: String, face: String },
+    #[error("the supports leave the part free to move: {}", free_motions.join("; "))]
+    UnderConstrained { free_motions: Vec<String>, hint: String },
+    #[error("mesh quality check failed: {0}")]
+    MeshQuality(String),
+    #[error("invalid input: {message}")]
+    InvalidInput { owner: Option<String>, message: String },
+    #[error("cancelled")]
+    Cancelled,
+    #[error("internal error: {0}")]
+    Internal(String),
+    #[error("mesh error: {0}")]
+    Mesh(#[from] fieldcraft_mesh::Error),
+    #[error("model error: {0}")]
+    Model(#[from] fieldcraft_model::Error),
+    #[error("solver error: {0}")]
+    Solver(#[from] fieldcraft_solver::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("request.json is not a valid job: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+impl WorkerError {
+    pub fn invalid(owner: Option<&str>, message: impl Into<String>) -> Self {
+        WorkerError::InvalidInput { owner: owner.map(str::to_string), message: message.into() }
+    }
+
+    /// The structured form written to `results/error.json`.
+    pub fn to_wire(&self) -> WireError {
+        let (code, owner, hint, free_motions): (WireErrorCode, Option<String>, Option<&str>, Vec<String>) = match self {
+            WorkerError::ProtocolMismatch(_) => (
+                WireErrorCode::ProtocolMismatch,
+                None,
+                Some("SolidCraft and fea-worker speak different protocol versions; update them to matching releases."),
+                Vec::new(),
+            ),
+            WorkerError::UnknownFace { owner, .. } => (
+                WireErrorCode::UnknownFace,
+                Some(owner.clone()),
+                Some("The face no longer exists in the model (a CAD edit may have removed or renamed it); reselect it."),
+                Vec::new(),
+            ),
+            WorkerError::EmptyBoundaryFace { owner, .. } => (
+                WireErrorCode::EmptyBoundaryFace,
+                Some(owner.clone()),
+                Some("The face is too small for the element size; use a smaller element size or reselect the face."),
+                Vec::new(),
+            ),
+            WorkerError::UnderConstrained { free_motions, hint } => {
+                return WireError {
+                    protocol_version: PROTOCOL_VERSION,
+                    code: WireErrorCode::UnderConstrained,
+                    message: self.to_string(),
+                    owner: Some("constraints".into()),
+                    hint: Some(hint.clone()),
+                    free_motions: free_motions.clone(),
+                };
+            }
+            WorkerError::MeshQuality(_) => (WireErrorCode::MeshQuality, None, Some(MESH_HINT), Vec::new()),
+            WorkerError::InvalidInput { owner, .. } => (WireErrorCode::InvalidInput, owner.clone(), None, Vec::new()),
+            WorkerError::Cancelled => (WireErrorCode::Cancelled, None, None, Vec::new()),
+            WorkerError::Internal(_) | WorkerError::Io(_) => (WireErrorCode::Internal, None, None, Vec::new()),
+            WorkerError::Json(_) => (WireErrorCode::InvalidInput, Some("request.json".into()), None, Vec::new()),
+            WorkerError::Mesh(e) => {
+                let (code, hint) = mesh_code(e);
+                (code, None, hint, Vec::new())
+            }
+            WorkerError::Model(e) => {
+                let (code, hint) = model_code(e);
+                (code, None, hint, Vec::new())
+            }
+            WorkerError::Solver(e) => {
+                let (code, owner, hint) = solver_code(e);
+                (code, owner, hint, Vec::new())
+            }
+        };
+        WireError {
+            protocol_version: PROTOCOL_VERSION,
+            code,
+            message: self.to_string(),
+            owner,
+            hint: hint.map(str::to_string),
+            free_motions,
+        }
+    }
+}
+
+const MESH_HINT: &str =
+    "The mesher could not build valid elements; simplify tiny features or slivers, or try a different element size.";
+const LIMIT_HINT: &str =
+    "The model is too large for the current limits; use a larger element size, linear elements, or raise the limit.";
+const FACTOR_HINT: &str =
+    "The solver needs more memory than allowed; use a larger element size or raise max_factor_entries in the study limits.";
+const SINGULAR_HINT: &str = "Part of the model can move without straining: add supports, or join bodies that are not connected.";
+
+fn mesh_code(e: &fieldcraft_mesh::Error) -> (WireErrorCode, Option<&'static str>) {
+    use fieldcraft_mesh::{Error, Kind};
+    match e {
+        Error::Invalid(_) => (WireErrorCode::InvalidInput, None),
+        Error::Limit(_) => (WireErrorCode::LimitExceeded, Some(LIMIT_HINT)),
+        Error::Failed(_) | Error::Unsupported(_) | Error::Surface(_) => (WireErrorCode::MeshQuality, Some(MESH_HINT)),
+        Error::Measured(kind, _) => match kind {
+            Kind::Invalid => (WireErrorCode::InvalidInput, None),
+            Kind::Limit => (WireErrorCode::LimitExceeded, Some(LIMIT_HINT)),
+            Kind::Failed | Kind::Unsupported | Kind::Surface => (WireErrorCode::MeshQuality, Some(MESH_HINT)),
+        },
+        Error::Model(m) => model_code(m),
+    }
+}
+
+fn model_code(e: &fieldcraft_model::Error) -> (WireErrorCode, Option<&'static str>) {
+    use fieldcraft_model::Error;
+    match e {
+        Error::Invalid(_) | Error::NotFound(_) | Error::InUse(_) => (WireErrorCode::InvalidInput, None),
+        Error::Limit(_) => (WireErrorCode::LimitExceeded, Some(LIMIT_HINT)),
+        Error::Cancelled => (WireErrorCode::Cancelled, None),
+    }
+}
+
+/// `node 123` (or `reference point …`) from a solver message that names where a pivot failed.
+fn node_owner(message: &str) -> Option<String> {
+    let start = message.find("node ")?;
+    let digits: String = message[start + 5..].chars().take_while(char::is_ascii_digit).collect();
+    (!digits.is_empty()).then(|| format!("node {digits}"))
+}
+
+fn solver_code(e: &fieldcraft_solver::Error) -> (WireErrorCode, Option<String>, Option<&'static str>) {
+    use fieldcraft_solver::Error;
+    match e {
+        Error::Model(m) => {
+            let (code, hint) = model_code(m);
+            (code, None, hint)
+        }
+        Error::Invalid(_) | Error::NotSupported(_) => (WireErrorCode::InvalidInput, None, None),
+        Error::Element { label, .. } => (
+            WireErrorCode::MeshQuality,
+            Some(format!("element {label}")),
+            Some("An element is inverted or degenerate; use a smaller element size near curved or thin features."),
+        ),
+        Error::Singular(msg) => (WireErrorCode::SingularMatrix, node_owner(msg), Some(SINGULAR_HINT)),
+        Error::Limit(msg) => {
+            let hint = if msg.contains("factor") { FACTOR_HINT } else { LIMIT_HINT };
+            (WireErrorCode::LimitExceeded, None, Some(hint))
+        }
+        Error::NotConverged(_) | Error::Internal(_) => (WireErrorCode::Internal, None, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn singular_pivot_names_its_node() {
+        let e = WorkerError::Solver(fieldcraft_solver::Error::Singular(
+            "the stiffness is singular at node 42 in X: the model can move".into(),
+        ));
+        let w = e.to_wire();
+        assert_eq!(w.code, WireErrorCode::SingularMatrix);
+        assert_eq!(w.owner.as_deref(), Some("node 42"));
+        assert!(w.hint.is_some());
+    }
+
+    #[test]
+    fn factor_limit_points_at_max_factor_entries() {
+        let e = WorkerError::Solver(fieldcraft_solver::Error::Limit(
+            "the factorization needs 10 entries; the limit is 5 entries (raise max_factor_entries)".into(),
+        ));
+        let w = e.to_wire();
+        assert_eq!(w.code, WireErrorCode::LimitExceeded);
+        assert!(w.hint.unwrap_or_default().contains("max_factor_entries"));
+    }
+}

@@ -1,0 +1,254 @@
+{
+  "worker_info": {
+    "protocol_version": 2,
+    "worker_version": "0.1.0",
+    "worker_git_rev": "abc1234",
+    "fieldcraft_rev": "cd61ee70"
+  },
+  "job": {
+    "protocol_version": 2,
+    "job_id": "job-0001",
+    "study_id": "study-bracket",
+    "geometry": {
+      "positions_m": [
+        [
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.01,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.01,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.01
+        ]
+      ],
+      "triangles": [
+        [
+          0,
+          2,
+          1
+        ],
+        [
+          0,
+          1,
+          3
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          0,
+          3,
+          2
+        ]
+      ],
+      "tri_face": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "faces": [
+        {
+          "persistent_name": "Face_Base",
+          "inferred": false,
+          "cad_area_m2": 0.00005,
+          "analytic": {
+            "kind": "plane",
+            "point_m": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "normal": [
+              0.0,
+              0.0,
+              -1.0
+            ]
+          }
+        },
+        {
+          "persistent_name": "Face_Side",
+          "inferred": true,
+          "cad_area_m2": null,
+          "analytic": {
+            "kind": "cylinder",
+            "origin_m": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "axis": [
+              0.0,
+              0.0,
+              1.0
+            ],
+            "radius_m": 0.02
+          }
+        },
+        {
+          "persistent_name": "Face_Slope",
+          "inferred": false,
+          "cad_area_m2": null,
+          "analytic": null
+        },
+        {
+          "persistent_name": "Face_Back",
+          "inferred": false,
+          "cad_area_m2": 0.00005,
+          "analytic": {
+            "kind": "plane",
+            "point_m": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "normal": [
+              -1.0,
+              0.0,
+              0.0
+            ]
+          }
+        }
+      ],
+      "cad_volume_m3": 1.6666666666666668e-7,
+      "weld_distance_m": 1e-9
+    },
+    "material": {
+      "name": "Steel",
+      "young_pa": 200000000000.0,
+      "poisson": 0.3,
+      "density_kg_m3": 7850.0,
+      "yield_pa": 250000000.0
+    },
+    "mesh": {
+      "target_size_m": 0.002,
+      "quadratic": true,
+      "max_tets": 500000
+    },
+    "constraints": [
+      {
+        "kind": "fixed",
+        "name": "Fixed 1",
+        "face_names": [
+          "Face_Base"
+        ]
+      },
+      {
+        "kind": "displacement",
+        "name": "Roller 1",
+        "face_names": [
+          "Face_Back"
+        ],
+        "values_m": [
+          0.0,
+          null,
+          null
+        ]
+      }
+    ],
+    "loads": [
+      {
+        "kind": "force_on_faces",
+        "name": "Force 1",
+        "face_names": [
+          "Face_Side"
+        ],
+        "force_n": [
+          0.0,
+          -100.0,
+          0.0
+        ]
+      },
+      {
+        "kind": "pressure",
+        "name": "Pressure 1",
+        "face_names": [
+          "Face_Slope"
+        ],
+        "pressure_pa": 1000000.0
+      },
+      {
+        "kind": "gravity",
+        "name": "Gravity",
+        "acceleration_m_s2": [
+          0.0,
+          0.0,
+          -9.80665
+        ]
+      }
+    ],
+    "limits": {
+      "max_threads": 4,
+      "max_dofs": 2000000,
+      "max_factor_entries": 400000000
+    }
+  },
+  "progress": {
+    "stage": "solving",
+    "message": "Solving",
+    "fraction": 0.55
+  },
+  "summary": {
+    "protocol_version": 2,
+    "job_id": "job-0001",
+    "study_id": "study-bracket",
+    "node_count": 730,
+    "element_count": 320,
+    "dof_count": 2190,
+    "equation_count": 2061,
+    "factor_entries": 123456,
+    "mesh_volume_m3": 0.00001,
+    "cad_volume_error_rel": 0.00014,
+    "min_scaled_jacobian": 0.328,
+    "straightened_edges": 0,
+    "unsnapped_vertices": 0,
+    "max_displacement_m": 5e-6,
+    "max_von_mises_pa": 10500000.0,
+    "min_safety_factor": 23.80952380952381,
+    "applied_force_n": [
+      1000.0,
+      0.0,
+      0.0
+    ],
+    "reaction_force_n": [
+      -1000.0,
+      0.0,
+      0.0
+    ],
+    "equilibrium_error_rel": 5.55e-14,
+    "strain_energy_j": 0.0025,
+    "mesh_elapsed_ms": 42,
+    "solve_elapsed_ms": 17,
+    "warnings": [
+      "Peak von Mises stress is inside the part (10.5000 MPa), 5.0% above the highest surface value (10.0000 MPa); the surface contour does not show it"
+    ],
+    "surface_field_file": "surface_field.bin",
+    "surface_max_von_mises_pa": 10000000.0,
+    "stress_is_nodal_averaged": true,
+    "worker_fingerprint": "p2:0.1.0:abc1234:cd61ee70"
+  },
+  "error": {
+    "protocol_version": 2,
+    "code": "under_constrained",
+    "message": "the supports leave the part free to move: free to slide along Y; free to rotate about X",
+    "owner": "constraints",
+    "hint": "Add supports that also hold these motions (free to slide along Y; free to rotate about X). A fixed face, or roller or symmetry supports on several non-parallel faces, holds all six.",
+    "free_motions": [
+      "free to slide along Y",
+      "free to rotate about X"
+    ]
+  }
+}

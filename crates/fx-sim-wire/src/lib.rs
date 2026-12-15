@@ -9,7 +9,12 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Wire protocol version. v2 adds worker identity, typed errors, stage progress and honest
+/// stress metrics; v1 requests are refused with [`WireErrorCode::ProtocolMismatch`].
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Pinned FieldCraft numerical-crate revision the worker is built against.
+pub const FIELDCRAFT_REV: &str = "cd61ee70";
 
 pub const MM_TO_M: f64 = 1e-3;
 pub const MM2_TO_M2: f64 = 1e-6;
@@ -31,7 +36,7 @@ pub fn mm3_to_m3(vol_mm3: f64) -> f64 {
 }
 
 /// Top-level immutable analysis job written to `request.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireJob {
     pub protocol_version: u32,
     pub job_id: String,
@@ -46,7 +51,7 @@ pub struct WireJob {
 }
 
 /// Face-tagged closed boundary triangulation in SI metres, plus exact analytic surfaces.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireGeometry {
     /// Vertex positions in metres.
     pub positions_m: Vec<[f64; 3]>,
@@ -63,7 +68,7 @@ pub struct WireGeometry {
     pub weld_distance_m: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireFace {
     pub persistent_name: String,
     /// True when SolidCraft history naming fell back to geometric inference.
@@ -75,7 +80,7 @@ pub struct WireFace {
 }
 
 /// Analytic surface primitives in SI metres (matching `fieldcraft_mesh::tet::geometry::AnalyticSurface`).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireAnalyticSurface {
     Plane {
@@ -105,7 +110,7 @@ pub enum WireAnalyticSurface {
 }
 
 /// Isotropic engineering material in SI units.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireMaterial {
     pub name: String,
     pub young_pa: f64,
@@ -114,7 +119,7 @@ pub struct WireMaterial {
     pub yield_pa: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireMeshSettings {
     /// Target element edge length in metres (`None` = automatic).
     pub target_size_m: Option<f64>,
@@ -133,7 +138,7 @@ fn default_max_tets() -> usize {
     500_000
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireConstraint {
     Fixed {
@@ -148,7 +153,7 @@ pub enum WireConstraint {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireLoad {
     /// Total force distributed over faces in newtons (converted to uniform face traction = F / A).
@@ -170,14 +175,92 @@ pub enum WireLoad {
     },
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireLimits {
+    #[serde(default)]
     pub max_threads: Option<usize>,
+    #[serde(default)]
     pub max_dofs: Option<usize>,
+    /// Cap on sparse Cholesky factor entries (8 bytes each); `None` = solver default.
+    #[serde(default)]
+    pub max_factor_entries: Option<usize>,
+}
+
+/// Identity of a worker build (`fea-worker version --json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireWorkerInfo {
+    pub protocol_version: u32,
+    pub worker_version: String,
+    pub worker_git_rev: String,
+    pub fieldcraft_rev: String,
+}
+
+impl WireWorkerInfo {
+    /// Stable key for result caches: any change of protocol, worker or solver invalidates them.
+    pub fn cache_fingerprint(&self) -> String {
+        format!(
+            "p{}:{}:{}:{}",
+            self.protocol_version, self.worker_version, self.worker_git_rev, self.fieldcraft_rev
+        )
+    }
+}
+
+/// Machine-readable failure class of a [`WireError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireErrorCode {
+    ProtocolMismatch,
+    UnknownFace,
+    EmptyBoundaryFace,
+    UnderConstrained,
+    SingularMatrix,
+    MeshQuality,
+    LimitExceeded,
+    InvalidInput,
+    Cancelled,
+    Internal,
+}
+
+/// Structured failure written to `results/error.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireError {
+    pub protocol_version: u32,
+    pub code: WireErrorCode,
+    pub message: String,
+    /// What the failure belongs to (a constraint, load, face, node or element), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// What the user can do about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// Rigid-body motions the supports leave free (only for `under_constrained`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub free_motions: Vec<String>,
+}
+
+/// Pipeline stage reported on stdout by `fea-worker run` (one JSON object per line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireStage {
+    Validating,
+    Meshing,
+    Assembling,
+    Solving,
+    RecoveringStress,
+    WritingResults,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireProgress {
+    pub stage: WireStage,
+    pub message: String,
+    /// Overall progress in `0.0..=1.0`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction: Option<f32>,
 }
 
 /// Compact summary written to `results/summary.json` (and returned to CLI/MCP).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireResultSummary {
     pub protocol_version: u32,
     pub job_id: String,
@@ -205,6 +288,15 @@ pub struct WireResultSummary {
     /// Optional relative path to the binary exterior surface result field (`surface_field.bin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_field_file: Option<String>,
+    /// Peak nodal von Mises stress over exterior surface nodes (what the contour plot shows).
+    #[serde(default)]
+    pub surface_max_von_mises_pa: f64,
+    /// True when `max_von_mises_pa` comes from nodal-averaged (smoothed) stress recovery.
+    #[serde(default)]
+    pub stress_is_nodal_averaged: bool,
+    /// [`WireWorkerInfo::cache_fingerprint`] of the worker that produced this result.
+    #[serde(default)]
+    pub worker_fingerprint: String,
 }
 
 pub const SURFACE_FIELD_MAGIC: [u8; 4] = *b"FXSF";
