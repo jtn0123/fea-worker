@@ -202,4 +202,163 @@ pub struct WireResultSummary {
     pub mesh_elapsed_ms: u64,
     pub solve_elapsed_ms: u64,
     pub warnings: Vec<String>,
+    /// Optional relative path to the binary exterior surface result field (`surface_field.bin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_field_file: Option<String>,
+}
+
+pub const SURFACE_FIELD_MAGIC: [u8; 4] = *b"FXSF";
+pub const SURFACE_FIELD_VERSION: u32 = 1;
+pub const MAX_SURFACE_VERTICES: usize = 10_000_000;
+pub const MAX_SURFACE_TRIANGLES: usize = 20_000_000;
+
+/// Compact exterior boundary surface mesh + nodal FEA results in SI units (`surface_field.bin`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireSurfaceField {
+    /// Undeformed exterior vertex positions in SI metres (`[x, y, z]`).
+    pub positions_m: Vec<[f32; 3]>,
+    /// Nodal displacement vectors in SI metres (`[ux, uy, uz]`).
+    pub displacements_m: Vec<[f32; 3]>,
+    /// Nodal von Mises stress in SI Pascals (`Pa`).
+    pub von_mises_pa: Vec<f32>,
+    /// Outward-oriented linear display triangles (Tet10 boundary faces subdivided 1 -> 4).
+    pub tri_indices: Vec<[u32; 3]>,
+    /// Per-triangle CAD face index (into `WireGeometry.faces`).
+    pub tri_face: Vec<u32>,
+    pub min_von_mises_pa: f32,
+    pub max_von_mises_pa: f32,
+    pub max_displacement_m: f32,
+}
+
+impl WireSurfaceField {
+    /// Serialize to a deterministic little-endian binary blob (`FXSF` v1).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let nv = self.positions_m.len();
+        let nt = self.tri_indices.len();
+        if self.displacements_m.len() != nv || self.von_mises_pa.len() != nv {
+            return Err("WireSurfaceField vertex array length mismatch".into());
+        }
+        if self.tri_face.len() != nt {
+            return Err("WireSurfaceField triangle face tag length mismatch".into());
+        }
+        if nv > MAX_SURFACE_VERTICES || nt > MAX_SURFACE_TRIANGLES {
+            return Err("WireSurfaceField exceeds size limits".into());
+        }
+        let byte_len = 28 + nv * 28 + nt * 16;
+        let mut out = Vec::with_capacity(byte_len);
+        out.extend_from_slice(&SURFACE_FIELD_MAGIC);
+        out.extend_from_slice(&SURFACE_FIELD_VERSION.to_le_bytes());
+        out.extend_from_slice(&(nv as u32).to_le_bytes());
+        out.extend_from_slice(&(nt as u32).to_le_bytes());
+        out.extend_from_slice(&self.min_von_mises_pa.to_le_bytes());
+        out.extend_from_slice(&self.max_von_mises_pa.to_le_bytes());
+        out.extend_from_slice(&self.max_displacement_m.to_le_bytes());
+        for p in &self.positions_m {
+            for c in p {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for u in &self.displacements_m {
+            for c in u {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for &vm in &self.von_mises_pa {
+            out.extend_from_slice(&vm.to_le_bytes());
+        }
+        for t in &self.tri_indices {
+            for idx in t {
+                out.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+        for &face in &self.tri_face {
+            out.extend_from_slice(&face.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Deserialize and validate a little-endian `FXSF` v1 binary blob.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 28 {
+            return Err("surface field too short".into());
+        }
+        if bytes.get(0..4) != Some(SURFACE_FIELD_MAGIC.as_slice()) {
+            return Err("invalid surface field magic".into());
+        }
+        let read_u32 = |off: usize| -> Result<u32, String> {
+            let slice = bytes.get(off..off + 4).ok_or("unexpected EOF reading u32")?;
+            let arr: [u8; 4] = slice.try_into().map_err(|_| "u32 slice error")?;
+            Ok(u32::from_le_bytes(arr))
+        };
+        let read_f32 = |off: usize| -> Result<f32, String> {
+            let slice = bytes.get(off..off + 4).ok_or("unexpected EOF reading f32")?;
+            let arr: [u8; 4] = slice.try_into().map_err(|_| "f32 slice error")?;
+            Ok(f32::from_le_bytes(arr))
+        };
+        let version = read_u32(4)?;
+        if version != SURFACE_FIELD_VERSION {
+            return Err(format!("unsupported surface field version {version}"));
+        }
+        let nv = read_u32(8)? as usize;
+        let nt = read_u32(12)? as usize;
+        if nv > MAX_SURFACE_VERTICES || nt > MAX_SURFACE_TRIANGLES {
+            return Err("surface field exceeds size limits".into());
+        }
+        let expected_len = 28usize
+            .checked_add(nv.saturating_mul(28))
+            .and_then(|n| n.checked_add(nt.saturating_mul(16)))
+            .ok_or("surface field size overflow")?;
+        if bytes.len() != expected_len {
+            return Err(format!(
+                "surface field byte length mismatch: got {}, expected {expected_len}",
+                bytes.len()
+            ));
+        }
+        let min_von_mises_pa = read_f32(16)?;
+        let max_von_mises_pa = read_f32(20)?;
+        let max_displacement_m = read_f32(24)?;
+        let mut off = 28usize;
+
+        let mut positions_m = Vec::with_capacity(nv);
+        for _ in 0..nv {
+            let p = [read_f32(off)?, read_f32(off + 4)?, read_f32(off + 8)?];
+            off += 12;
+            positions_m.push(p);
+        }
+        let mut displacements_m = Vec::with_capacity(nv);
+        for _ in 0..nv {
+            let u = [read_f32(off)?, read_f32(off + 4)?, read_f32(off + 8)?];
+            off += 12;
+            displacements_m.push(u);
+        }
+        let mut von_mises_pa = Vec::with_capacity(nv);
+        for _ in 0..nv {
+            von_mises_pa.push(read_f32(off)?);
+            off += 4;
+        }
+        let mut tri_indices = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            let t = [read_u32(off)?, read_u32(off + 4)?, read_u32(off + 8)?];
+            off += 12;
+            if t.iter().any(|&i| (i as usize) >= nv) {
+                return Err("surface field triangle index out of bounds".into());
+            }
+            tri_indices.push(t);
+        }
+        let mut tri_face = Vec::with_capacity(nt);
+        for _ in 0..nt {
+            tri_face.push(read_u32(off)?);
+            off += 4;
+        }
+        Ok(Self {
+            positions_m,
+            displacements_m,
+            von_mises_pa,
+            tri_indices,
+            tri_face,
+            min_von_mises_pa,
+            max_von_mises_pa,
+            max_displacement_m,
+        })
+    }
 }

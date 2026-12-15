@@ -13,8 +13,8 @@ use fieldcraft_model::{
 use fieldcraft_solver::{Limits, solve_static};
 use fx_sim_wire::{
     PROTOCOL_VERSION, WireAnalyticSurface, WireConstraint, WireFace, WireGeometry, WireJob,
-    WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary, mm_to_m, mm2_to_m2,
-    mm3_to_m3,
+    WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireResultSummary, WireSurfaceField,
+    mm_to_m, mm2_to_m2, mm3_to_m3,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -40,7 +40,7 @@ enum WorkerError {
 }
 
 trait SimBackend {
-    fn run_static(&self, job: &WireJob) -> Result<WireResultSummary, WorkerError>;
+    fn run_static(&self, job: &WireJob) -> Result<(WireResultSummary, WireSurfaceField), WorkerError>;
 }
 
 struct FieldCraftBackend;
@@ -78,8 +78,29 @@ fn vec3_norm(v: [f64; 3]) -> f64 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
+/// Sanitize a human-readable display name into a valid FieldCraft identifier
+/// (1..=64 ASCII chars: starts with a letter, followed by letters, digits, `_`, or `-`).
+fn sanitize_fc_name(prefix: &str, raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+        if out.len() >= 56 {
+            break;
+        }
+    }
+    if out.is_empty() || !out.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        out = format!("{prefix}_{out}");
+    }
+    out.truncate(64);
+    out
+}
+
 impl SimBackend for FieldCraftBackend {
-    fn run_static(&self, job: &WireJob) -> Result<WireResultSummary, WorkerError> {
+    fn run_static(&self, job: &WireJob) -> Result<(WireResultSummary, WireSurfaceField), WorkerError> {
         if job.protocol_version != PROTOCOL_VERSION {
             return Err(WorkerError::ProtocolMismatch(job.protocol_version));
         }
@@ -164,8 +185,9 @@ impl SimBackend for FieldCraftBackend {
             all_elements.push(label);
         }
 
+        let mat_name = sanitize_fc_name("MAT", &job.material.name);
         model.add_material(
-            &job.material.name,
+            &mat_name,
             Material {
                 elastic: Some(Elastic::Isotropic {
                     young: job.material.young_pa,
@@ -180,7 +202,7 @@ impl SimBackend for FieldCraftBackend {
             "SOLID_SEC",
             Section {
                 set: "ALL_SOLIDS".into(),
-                material: job.material.name.clone(),
+                material: mat_name,
                 kind: SectionKind::Solid {},
                 formulation: Formulation::default(),
                 reference_point: None,
@@ -235,12 +257,14 @@ impl SimBackend for FieldCraftBackend {
                 nodes.extend(fset.iter().copied());
             }
             let set_name = format!("BC_SET_{idx}");
+            let bc_name = format!("BC_{idx}_{}", sanitize_fc_name("C", name));
+            let bc_name = &bc_name[..bc_name.len().min(64)];
             model.add_set(&set_name, Set { nodes: nodes.into_iter().collect(), ..Set::default() })?;
             model.add_boundary_condition(
-                name,
+                bc_name,
                 BoundaryCondition::Displacement { target: Target::Set(set_name), values },
             )?;
-            model.set_boundary_condition_active("Static", name, true)?;
+            model.set_boundary_condition_active("Static", bc_name, true)?;
         }
 
         // Apply loads.
@@ -268,9 +292,11 @@ impl SimBackend for FieldCraftBackend {
                         force_n[2] / total_area,
                     ];
                     let set_name = format!("LOAD_SET_{idx}");
+                    let load_name = format!("LD_{idx}_{}", sanitize_fc_name("L", name));
+                    let load_name = &load_name[..load_name.len().min(64)];
                     model.add_set(&set_name, Set { faces: efaces, ..Set::default() })?;
-                    model.add_load(name, Load::Traction { set: set_name, vector: traction })?;
-                    model.set_load_active("Static", name, true)?;
+                    model.add_load(load_name, Load::Traction { set: set_name, vector: traction })?;
+                    model.set_load_active("Static", load_name, true)?;
                 }
                 WireLoad::Pressure { name, face_names, pressure_pa } => {
                     let mut efaces = Vec::new();
@@ -282,19 +308,23 @@ impl SimBackend for FieldCraftBackend {
                         efaces.extend_from_slice(ef);
                     }
                     let set_name = format!("LOAD_SET_{idx}");
+                    let load_name = format!("LD_{idx}_{}", sanitize_fc_name("L", name));
+                    let load_name = &load_name[..load_name.len().min(64)];
                     model.add_set(&set_name, Set { faces: efaces, ..Set::default() })?;
                     model.add_load(
-                        name,
+                        load_name,
                         Load::Pressure { set: set_name, magnitude: *pressure_pa },
                     )?;
-                    model.set_load_active("Static", name, true)?;
+                    model.set_load_active("Static", load_name, true)?;
                 }
                 WireLoad::Gravity { name, acceleration_m_s2 } => {
+                    let load_name = format!("LD_{idx}_{}", sanitize_fc_name("L", name));
+                    let load_name = &load_name[..load_name.len().min(64)];
                     model.add_load(
-                        name,
+                        load_name,
                         Load::Gravity { acceleration: *acceleration_m_s2, set: None },
                     )?;
-                    model.set_load_active("Static", name, true)?;
+                    model.set_load_active("Static", load_name, true)?;
                 }
             }
         }
@@ -354,7 +384,9 @@ impl SimBackend for FieldCraftBackend {
             job.material.poisson,
         );
 
-        Ok(WireResultSummary {
+        let surface_field = extract_surface_field(&qmesh, &res);
+
+        let summary = WireResultSummary {
             protocol_version: PROTOCOL_VERSION,
             job_id: job.job_id.clone(),
             study_id: job.study_id.clone(),
@@ -378,7 +410,108 @@ impl SimBackend for FieldCraftBackend {
             mesh_elapsed_ms,
             solve_elapsed_ms,
             warnings,
-        })
+            surface_field_file: Some("surface_field.bin".into()),
+        };
+
+        Ok((summary, surface_field))
+    }
+}
+
+/// Extract a compact exterior boundary surface mesh with nodal displacement and von Mises stress.
+/// Quadratic Tet10 boundary faces (6 nodes: `[c0, c1, c2, m01, m12, m20]`) are subdivided 1 -> 4
+/// into outward-oriented linear triangles so curved boundaries and quadratic fields render smoothly.
+fn extract_surface_field(
+    qmesh: &fieldcraft_mesh::tet::QualityMesh,
+    res: &fieldcraft_solver::StaticResult,
+) -> WireSurfaceField {
+    // Map 1-based solver node label -> index into `res.displacement` / `res.von_mises`.
+    let mut solver_idx_of: BTreeMap<u32, usize> = BTreeMap::new();
+    for (i, &label) in res.nodes.iter().enumerate() {
+        solver_idx_of.insert(label, i);
+    }
+
+    let mut mesh_to_surf: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut positions_m: Vec<[f32; 3]> = Vec::new();
+    let mut displacements_m: Vec<[f32; 3]> = Vec::new();
+    let mut von_mises_pa: Vec<f32> = Vec::new();
+    let mut min_vm = f32::INFINITY;
+    let mut max_vm = 0.0_f32;
+    let mut max_disp = 0.0_f32;
+
+    let mut intern_node = |mesh_node_0: u32| -> u32 {
+        if let Some(&sidx) = mesh_to_surf.get(&mesh_node_0) {
+            return sidx;
+        }
+        let sidx = positions_m.len() as u32;
+        mesh_to_surf.insert(mesh_node_0, sidx);
+        let p = qmesh.points[mesh_node_0 as usize];
+        positions_m.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+        let label = mesh_node_0 + 1;
+        if let Some(&ri) = solver_idx_of.get(&label) {
+            let u = res.displacement[ri];
+            let uf = [u[0] as f32, u[1] as f32, u[2] as f32];
+            let vm = res.von_mises[ri] as f32;
+            let mag = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() as f32;
+            if vm.is_finite() {
+                min_vm = min_vm.min(vm);
+                max_vm = max_vm.max(vm);
+            }
+            if mag.is_finite() {
+                max_disp = max_disp.max(mag);
+            }
+            displacements_m.push(uf);
+            von_mises_pa.push(vm);
+        } else {
+            displacements_m.push([0.0, 0.0, 0.0]);
+            von_mises_pa.push(0.0);
+        }
+        sidx
+    };
+
+    let kind_faces = qmesh.kind.faces();
+    let mut tri_indices: Vec<[u32; 3]> = Vec::new();
+    let mut tri_face: Vec<u32> = Vec::new();
+
+    for b in &qmesh.boundary {
+        let Some(ef_num) = b.element_face() else {
+            continue;
+        };
+        let conn = &qmesh.elements[b.tet as usize];
+        let slots = kind_faces[(ef_num - 1) as usize];
+        if slots.len() == 6 {
+            let c0 = intern_node(conn[slots[0]]);
+            let c1 = intern_node(conn[slots[1]]);
+            let c2 = intern_node(conn[slots[2]]);
+            let m01 = intern_node(conn[slots[3]]);
+            let m12 = intern_node(conn[slots[4]]);
+            let m20 = intern_node(conn[slots[5]]);
+            tri_indices.push([c0, m01, m20]);
+            tri_indices.push([m01, c1, m12]);
+            tri_indices.push([m20, m12, c2]);
+            tri_indices.push([m01, m12, m20]);
+            tri_face.extend([b.face, b.face, b.face, b.face]);
+        } else if slots.len() >= 3 {
+            let c0 = intern_node(conn[slots[0]]);
+            let c1 = intern_node(conn[slots[1]]);
+            let c2 = intern_node(conn[slots[2]]);
+            tri_indices.push([c0, c1, c2]);
+            tri_face.push(b.face);
+        }
+    }
+
+    if !min_vm.is_finite() {
+        min_vm = 0.0;
+    }
+
+    WireSurfaceField {
+        positions_m,
+        displacements_m,
+        von_mises_pa,
+        tri_indices,
+        tri_face,
+        min_von_mises_pa: min_vm,
+        max_von_mises_pa: max_vm,
+        max_displacement_m: max_disp,
     }
 }
 
@@ -631,13 +764,20 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
         }],
         limits: WireLimits::default(),
     };
-    let r100 = backend.run_static(&bar_100)?;
+    let (r100, sf100) = backend.run_static(&bar_100)?;
+    let sf_bytes = sf100.to_bytes().map_err(|e| format!("surface field encode: {e}"))?;
+    let sf_decoded = WireSurfaceField::from_bytes(&sf_bytes).map_err(|e| format!("surface field decode: {e}"))?;
+    assert_eq!(sf100, sf_decoded, "surface field binary roundtrip mismatch");
+    assert!(!sf100.tri_indices.is_empty(), "empty surface field");
     println!("=== Gate 1A: Axial Bar 100x10x10 mm ===");
     println!(
-        "  nodes={} elems={} dofs={} u_max={:.6} mm (expected 0.005000 mm) vm_max={:.4} MPa (expected 10.0000 MPa) R_x={:.3} N (expected -1000.000 N) U={:.6} J (expected 0.002500 J) eq_err={:.2e}",
+        "  nodes={} elems={} dofs={} surf_verts={} surf_tris={} ({:.1} KiB) u_max={:.6} mm (expected 0.005000 mm) vm_max={:.4} MPa (expected 10.0000 MPa) R_x={:.3} N (expected -1000.000 N) U={:.6} J (expected 0.002500 J) eq_err={:.2e}",
         r100.node_count,
         r100.element_count,
         r100.dof_count,
+        sf100.positions_m.len(),
+        sf100.tri_indices.len(),
+        sf_bytes.len() as f64 / 1024.0,
         r100.max_displacement_m * 1e3,
         r100.max_von_mises_pa * 1e-6,
         r100.reaction_force_n[0],
@@ -654,7 +794,7 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     let mut bar_200 = bar_100.clone();
     bar_200.job_id = "phase0-axial-bar-200".into();
     bar_200.geometry = build_box_geometry_mm(200.0, 10.0, 10.0);
-    let r200 = backend.run_static(&bar_200)?;
+    let (r200, _) = backend.run_static(&bar_200)?;
     println!("=== Gate 1B: Axial Bar 200x10x10 mm (Length Doubled) ===");
     println!(
         "  u_max={:.6} mm (expected 0.010000 mm) vm_max={:.4} MPa (expected 10.0000 MPa) R_x={:.3} N",
@@ -672,7 +812,7 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
         name: "Gravity".into(),
         acceleration_m_s2: [0.0, 0.0, -9.80665],
     }];
-    let rg = backend.run_static(&bar_grav)?;
+    let (rg, _) = backend.run_static(&bar_grav)?;
     let expected_weight = 7850.0 * (0.1 * 0.01 * 0.01) * 9.80665;
     println!("=== Gate 1C: Gravity Unit Consistency ===");
     println!(
@@ -724,7 +864,8 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
         }],
         limits: WireLimits::default(),
     };
-    let rc = backend.run_static(&cyl)?;
+    let (rc, sfc) = backend.run_static(&cyl)?;
+    assert!(!sfc.tri_indices.is_empty(), "curved cylinder surface field empty");
     // Plane-strain Lamé inner radial displacement:
     // u_r(ri) = ((1+nu)*p*ri / (E*(ro^2 - ri^2))) * ((1-2*nu)*ri^2 + ro^2)
     let (ri, ro, p, e, nu) = (0.02_f64, 0.04_f64, 10e6_f64, 200e9_f64, 0.3_f64);
@@ -965,9 +1106,16 @@ fn run_job_folder(
         job.limits.max_threads = Some(t);
     }
     let backend = FieldCraftBackend;
-    let summary = backend.run_static(&job)?;
+    let (summary, surface_field) = backend.run_static(&job)?;
     let results_dir = dir.join("results");
     std::fs::create_dir_all(&results_dir)?;
+
+    let sf_bytes = surface_field.to_bytes().map_err(|e| format!("surface_field encode: {e}"))?;
+    let sf_tmp = results_dir.join("surface_field.bin.tmp");
+    let sf_dst = results_dir.join("surface_field.bin");
+    std::fs::write(&sf_tmp, sf_bytes)?;
+    std::fs::rename(&sf_tmp, &sf_dst)?;
+
     let tmp = results_dir.join("summary.json.tmp");
     let dst = results_dir.join("summary.json");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&summary)?)?;
