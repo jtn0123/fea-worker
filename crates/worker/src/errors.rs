@@ -15,7 +15,7 @@ pub enum WorkerError {
     #[error("mesh quality check failed: {0}")]
     MeshQuality(String),
     #[error("invalid input: {message}")]
-    InvalidInput { owner: Option<String>, message: String },
+    InvalidInput { owner: Option<String>, message: String, hint: Option<String> },
     #[error("cancelled")]
     Cancelled,
     #[error("internal error: {0}")]
@@ -34,7 +34,12 @@ pub enum WorkerError {
 
 impl WorkerError {
     pub fn invalid(owner: Option<&str>, message: impl Into<String>) -> Self {
-        WorkerError::InvalidInput { owner: owner.map(str::to_string), message: message.into() }
+        WorkerError::InvalidInput { owner: owner.map(str::to_string), message: message.into(), hint: None }
+    }
+
+    /// An invalid input with advice on what to change.
+    pub fn invalid_hint(owner: Option<&str>, message: impl Into<String>, hint: impl Into<String>) -> Self {
+        WorkerError::InvalidInput { owner: owner.map(str::to_string), message: message.into(), hint: Some(hint.into()) }
     }
 
     /// The structured form written to `results/error.json`.
@@ -69,7 +74,16 @@ impl WorkerError {
                 };
             }
             WorkerError::MeshQuality(_) => (WireErrorCode::MeshQuality, None, Some(MESH_HINT), Vec::new()),
-            WorkerError::InvalidInput { owner, .. } => (WireErrorCode::InvalidInput, owner.clone(), None, Vec::new()),
+            WorkerError::InvalidInput { owner, hint, .. } => {
+                return WireError {
+                    protocol_version: PROTOCOL_VERSION,
+                    code: WireErrorCode::InvalidInput,
+                    message: self.to_string(),
+                    owner: owner.clone(),
+                    hint: hint.clone(),
+                    free_motions: Vec::new(),
+                };
+            }
             WorkerError::Cancelled => (WireErrorCode::Cancelled, None, None, Vec::new()),
             WorkerError::Internal(_) | WorkerError::Io(_) => (WireErrorCode::Internal, None, None, Vec::new()),
             WorkerError::Json(_) => (WireErrorCode::InvalidInput, Some("request.json".into()), None, Vec::new()),

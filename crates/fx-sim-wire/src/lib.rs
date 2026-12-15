@@ -128,6 +128,21 @@ pub struct WireMeshSettings {
     pub quadratic: bool,
     #[serde(default = "default_max_tets")]
     pub max_tets: usize,
+    /// Target element layers through thin walls (maps to `QualityOptions.proximity`; `None` -> worker default `2.0`, `Some(0.0)` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers_through_thickness: Option<f64>,
+    /// Per-face local mesh size overrides (`QualityOptions.locals`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_sizes: Vec<WireLocalMeshSize>,
+}
+
+/// A finer element size on some faces (a mesh size control).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireLocalMeshSize {
+    pub name: String,
+    pub face_names: Vec<String>,
+    /// Target element edge length on these faces in SI metres.
+    pub target_size_m: f64,
 }
 
 fn default_true() -> bool {
@@ -151,6 +166,57 @@ pub enum WireConstraint {
         /// Prescribed displacement in metres (`None` = free).
         values_m: [Option<f64>; 3],
     },
+    /// Frictionless sliding support (normal displacement = 0, tangent & rotations free).
+    Frictionless {
+        name: String,
+        face_names: Vec<String>,
+    },
+    /// Mirror symmetry plane (normal displacement = 0). If `normal` is `None`, inferred from planar face analytic/mesh.
+    Symmetry {
+        name: String,
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normal: Option<[f64; 3]>,
+    },
+    /// Cylindrical / pin support about an axis. If `origin_m`/`axis` are `None`, inferred from cylindrical face analytic.
+    Cylindrical {
+        name: String,
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_m: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        radial_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axial_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tangential_m: Option<f64>,
+    },
+}
+
+impl WireConstraint {
+    /// The constraint's display name.
+    pub fn name(&self) -> &str {
+        match self {
+            WireConstraint::Fixed { name, .. }
+            | WireConstraint::Displacement { name, .. }
+            | WireConstraint::Frictionless { name, .. }
+            | WireConstraint::Symmetry { name, .. }
+            | WireConstraint::Cylindrical { name, .. } => name,
+        }
+    }
+
+    /// The persistent names of the faces the constraint is bound to.
+    pub fn face_names(&self) -> &[String] {
+        match self {
+            WireConstraint::Fixed { face_names, .. }
+            | WireConstraint::Displacement { face_names, .. }
+            | WireConstraint::Frictionless { face_names, .. }
+            | WireConstraint::Symmetry { face_names, .. }
+            | WireConstraint::Cylindrical { face_names, .. } => face_names,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -173,6 +239,59 @@ pub enum WireLoad {
         name: String,
         acceleration_m_s2: [f64; 3],
     },
+    /// Remote force & moment (torque) distributed onto face(s). If `point_m` is `None`, uses area-weighted face centroid.
+    RemoteLoad {
+        name: String,
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point_m: Option<[f64; 3]>,
+        #[serde(default)]
+        force_n: [f64; 3],
+        #[serde(default)]
+        moment_n_m: [f64; 3],
+    },
+    /// Bearing load distributed across the loaded half of a cylindrical face. If `origin_m`/`axis` are `None`, inferred from cylinder analytic.
+    BearingLoad {
+        name: String,
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_m: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis: Option<[f64; 3]>,
+        force_n: [f64; 3],
+    },
+    /// Centrifugal body load (requires material density).
+    Centrifugal {
+        name: String,
+        angular_velocity_rad_s: f64,
+        point_m: [f64; 3],
+        axis: [f64; 3],
+    },
+}
+
+impl WireLoad {
+    /// The load's display name.
+    pub fn name(&self) -> &str {
+        match self {
+            WireLoad::ForceOnFaces { name, .. }
+            | WireLoad::Pressure { name, .. }
+            | WireLoad::Gravity { name, .. }
+            | WireLoad::RemoteLoad { name, .. }
+            | WireLoad::BearingLoad { name, .. }
+            | WireLoad::Centrifugal { name, .. } => name,
+        }
+    }
+
+    /// The persistent names of the faces the load acts on (empty for body loads).
+    pub fn face_names(&self) -> &[String] {
+        match self {
+            WireLoad::ForceOnFaces { face_names, .. }
+            | WireLoad::Pressure { face_names, .. }
+            | WireLoad::RemoteLoad { face_names, .. }
+            | WireLoad::BearingLoad { face_names, .. } => face_names,
+            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

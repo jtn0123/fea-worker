@@ -58,7 +58,7 @@ fn box_job(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
             density_kg_m3: Some(7850.0),
             yield_pa: Some(250e6),
         },
-        mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000 },
+        mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000, layers_through_thickness: None, local_sizes: Vec::new() },
         constraints,
         loads: vec![WireLoad::ForceOnFaces {
             name: "Pull".into(),

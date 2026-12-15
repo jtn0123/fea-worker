@@ -1,6 +1,8 @@
 mod errors;
 mod face_area;
+mod oracles;
 mod rigid;
+mod supports;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -8,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use fieldcraft_mesh::cdt::{self, CdtOptions};
+use fieldcraft_mesh::size::{LocalSize, Region};
 use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
 use fieldcraft_mesh::tet::geometry::AnalyticSurface;
 use fieldcraft_mesh::tet::{self, Order, QualityOptions};
@@ -23,6 +26,9 @@ use fx_sim_wire::{
 };
 
 use errors::WorkerError;
+
+/// Element layers through a thin wall when the study does not say (`QualityOptions::proximity`).
+const DEFAULT_LAYERS_THROUGH_THICKNESS: f64 = 2.0;
 
 /// Identity of this worker build.
 fn worker_info() -> WireWorkerInfo {
@@ -92,25 +98,128 @@ fn sanitize_fc_name(prefix: &str, raw: &str) -> String {
     out
 }
 
-/// Names of the faces a job's constraints and loads refer to, in the order given.
+/// Names of the faces a job's constraints, loads and local mesh sizes refer to, in the order given.
 fn job_face_refs(job: &WireJob) -> Vec<(&str, &str)> {
     let mut refs = Vec::new();
     for c in &job.constraints {
-        let (name, faces) = match c {
-            WireConstraint::Fixed { name, face_names } => (name, face_names),
-            WireConstraint::Displacement { name, face_names, .. } => (name, face_names),
-        };
-        refs.extend(faces.iter().map(|f| (name.as_str(), f.as_str())));
+        refs.extend(c.face_names().iter().map(|f| (c.name(), f.as_str())));
     }
     for l in &job.loads {
-        match l {
-            WireLoad::ForceOnFaces { name, face_names, .. } | WireLoad::Pressure { name, face_names, .. } => {
-                refs.extend(face_names.iter().map(|f| (name.as_str(), f.as_str())));
-            }
-            WireLoad::Gravity { .. } => {}
-        }
+        refs.extend(l.face_names().iter().map(|f| (l.name(), f.as_str())));
+    }
+    for local in &job.mesh.local_sizes {
+        refs.extend(local.face_names.iter().map(|f| (local.name.as_str(), f.as_str())));
     }
     refs
+}
+
+fn all_finite(v: &[f64]) -> bool {
+    v.iter().all(|c| c.is_finite())
+}
+
+/// The material density, or a clean error for a body load that needs one.
+fn require_density(job: &WireJob, owner: &str, what: &str) -> Result<f64, WorkerError> {
+    match job.material.density_kg_m3 {
+        Some(d) if d.is_finite() && d > 0.0 => Ok(d),
+        _ => Err(WorkerError::invalid_hint(
+            Some(owner),
+            format!("{what} needs the material density, but material '{}' has none", job.material.name),
+            format!("Give material '{}' a positive density (kg/m³), or remove the {what}.", job.material.name),
+        )),
+    }
+}
+
+/// Per-load and per-constraint value checks (finite numbers, required fields and density).
+fn validate_values(job: &WireJob) -> Result<(), WorkerError> {
+    for l in &job.loads {
+        let name = l.name();
+        let ok = match l {
+            WireLoad::ForceOnFaces { force_n, .. } => all_finite(force_n),
+            WireLoad::Pressure { pressure_pa, .. } => pressure_pa.is_finite(),
+            WireLoad::Gravity { acceleration_m_s2, .. } => all_finite(acceleration_m_s2),
+            WireLoad::RemoteLoad { point_m, force_n, moment_n_m, .. } => {
+                all_finite(force_n) && all_finite(moment_n_m) && point_m.is_none_or(|p| all_finite(&p))
+            }
+            WireLoad::BearingLoad { origin_m, axis, force_n, .. } => {
+                all_finite(force_n) && origin_m.is_none_or(|p| all_finite(&p)) && axis.is_none_or(|a| all_finite(&a))
+            }
+            WireLoad::Centrifugal { angular_velocity_rad_s, point_m, axis, .. } => {
+                angular_velocity_rad_s.is_finite() && all_finite(point_m) && all_finite(axis)
+            }
+        };
+        if !ok {
+            return Err(WorkerError::invalid(Some(name), "load values must be finite"));
+        }
+        if !matches!(l, WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. }) && l.face_names().is_empty() {
+            return Err(WorkerError::invalid(Some(name), "the load is not applied to any face"));
+        }
+        match l {
+            WireLoad::Gravity { .. } => {
+                require_density(job, name, "a gravity load")?;
+            }
+            WireLoad::Centrifugal { angular_velocity_rad_s, axis, .. } => {
+                require_density(job, name, "a centrifugal load")?;
+                if *angular_velocity_rad_s == 0.0 {
+                    return Err(WorkerError::invalid(Some(name), "the angular velocity must not be zero"));
+                }
+                if rigid::unit(*axis).is_none() {
+                    return Err(WorkerError::invalid(Some(name), "the rotation axis must not be zero"));
+                }
+            }
+            WireLoad::RemoteLoad { force_n, moment_n_m, .. } if force_n.iter().chain(moment_n_m).all(|c| *c == 0.0) => {
+                return Err(WorkerError::invalid(Some(name), "a remote load needs a force or a moment that is not zero"));
+            }
+            WireLoad::BearingLoad { force_n, .. } if force_n.iter().all(|c| *c == 0.0) => {
+                return Err(WorkerError::invalid(Some(name), "a bearing load needs a force that is not zero"));
+            }
+            _ => {}
+        }
+    }
+    for c in &job.constraints {
+        let name = c.name();
+        if c.face_names().is_empty() {
+            return Err(WorkerError::invalid(Some(name), "the support is not applied to any face"));
+        }
+        match c {
+            WireConstraint::Displacement { values_m, .. } if values_m.iter().flatten().any(|v| !v.is_finite()) => {
+                return Err(WorkerError::invalid(Some(name), "prescribed displacements must be finite"));
+            }
+            WireConstraint::Symmetry { normal: Some(n), .. } if rigid::unit(*n).is_none() => {
+                return Err(WorkerError::invalid(Some(name), "the symmetry plane normal must be finite and not zero"));
+            }
+            WireConstraint::Cylindrical { origin_m, axis, radial_m, axial_m, tangential_m, .. } => {
+                let parts = [radial_m, axial_m, tangential_m];
+                if parts.iter().all(|v| v.is_none()) {
+                    return Err(WorkerError::invalid_hint(
+                        Some(name),
+                        "a cylindrical support holds nothing",
+                        "Hold at least one of the radial, axial and tangential directions.",
+                    ));
+                }
+                if parts.iter().copied().flatten().any(|v| !v.is_finite())
+                    || origin_m.is_some_and(|p| !all_finite(&p))
+                    || axis.is_some_and(|a| rigid::unit(a).is_none())
+                {
+                    return Err(WorkerError::invalid(Some(name), "the cylindrical support's values must be finite (and its axis not zero)"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(layers) = job.mesh.layers_through_thickness
+        && !(layers.is_finite() && layers >= 0.0)
+    {
+        return Err(WorkerError::invalid(Some("mesh"), "layers_through_thickness must be a finite number >= 0"));
+    }
+    for local in &job.mesh.local_sizes {
+        if !(local.target_size_m.is_finite() && local.target_size_m > 0.0) {
+            return Err(WorkerError::invalid(Some(&local.name), "a local mesh size must be a positive length"));
+        }
+        if local.face_names.is_empty() {
+            return Err(WorkerError::invalid(Some(&local.name), "the local mesh size is not applied to any face"));
+        }
+    }
+    Ok(())
 }
 
 /// Cheap checks before meshing: protocol, finite inputs, material, face references and whether
@@ -143,23 +252,7 @@ fn validate_job(job: &WireJob, name_to_face: &BTreeMap<&str, u32>) -> Result<(),
     if !(m.poisson.is_finite() && m.poisson > -1.0 && m.poisson < 0.5) {
         return Err(WorkerError::invalid(Some(&m.name), "Poisson's ratio must lie between -1 and 0.5"));
     }
-    for l in &job.loads {
-        let (name, ok) = match l {
-            WireLoad::ForceOnFaces { name, force_n, .. } => (name, force_n.iter().all(|c| c.is_finite())),
-            WireLoad::Pressure { name, pressure_pa, .. } => (name, pressure_pa.is_finite()),
-            WireLoad::Gravity { name, acceleration_m_s2 } => (name, acceleration_m_s2.iter().all(|c| c.is_finite())),
-        };
-        if !ok {
-            return Err(WorkerError::invalid(Some(name), "load values must be finite"));
-        }
-    }
-    for c in &job.constraints {
-        if let WireConstraint::Displacement { name, values_m, .. } = c
-            && values_m.iter().flatten().any(|v| !v.is_finite())
-        {
-            return Err(WorkerError::invalid(Some(name), "prescribed displacements must be finite"));
-        }
-    }
+    validate_values(job)?;
     for (owner, face) in job_face_refs(job) {
         if !name_to_face.contains_key(face) {
             return Err(WorkerError::UnknownFace { owner: owner.to_string(), face: face.to_string() });
@@ -172,23 +265,43 @@ fn validate_job(job: &WireJob, name_to_face: &BTreeMap<&str, u32>) -> Result<(),
 /// Uses the CAD triangulation's vertices on each supported face, so it runs before meshing.
 fn check_rigid_body_restraint(job: &WireJob, name_to_face: &BTreeMap<&str, u32>) -> Result<(), WorkerError> {
     let g = &job.geometry;
-    let mut face_verts: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-    for (tri, &face) in g.triangles.iter().zip(&g.tri_face) {
-        face_verts.entry(face).or_default().extend(tri.iter().copied());
-    }
-    let mut held: BTreeSet<(u32, usize)> = BTreeSet::new();
+    let pos = |v: u32| g.positions_m.get(v as usize).copied();
+    let mut held: Vec<([f64; 3], [f64; 3])> = Vec::new();
     for c in &job.constraints {
-        let (faces, axes): (&Vec<String>, [bool; 3]) = match c {
-            WireConstraint::Fixed { face_names, .. } => (face_names, [true; 3]),
-            WireConstraint::Displacement { face_names, values_m, .. } => {
-                (face_names, values_m.map(|v| v.is_some()))
+        let fids: Vec<u32> = c.face_names().iter().filter_map(|f| name_to_face.get(f.as_str()).copied()).collect();
+        let verts: BTreeSet<u32> = fids.iter().flat_map(|&f| supports::face_vertices(g, f)).collect();
+        let points = || verts.iter().filter_map(|&v| pos(v));
+        match c {
+            WireConstraint::Fixed { .. } => {
+                held.extend(points().flat_map(|p| (0..3).map(move |a| (p, rigid::cardinal(a)))));
             }
-        };
-        for fname in faces {
-            let Some(fid) = name_to_face.get(fname.as_str()) else { continue };
-            for &v in face_verts.get(fid).into_iter().flatten() {
-                for (axis, _) in axes.iter().enumerate().filter(|(_, on)| **on) {
-                    held.insert((v, axis));
+            WireConstraint::Displacement { values_m, .. } => {
+                for (a, _) in values_m.iter().enumerate().filter(|(_, v)| v.is_some()) {
+                    held.extend(points().map(|p| (p, rigid::cardinal(a))));
+                }
+            }
+            WireConstraint::Frictionless { .. } => {
+                for &f in &fids {
+                    held.extend(supports::frictionless_directions(g, f));
+                }
+            }
+            WireConstraint::Symmetry { name, normal, .. } => {
+                let n = supports::symmetry_normal(g, name, &fids, *normal)?;
+                held.extend(points().map(|p| (p, n)));
+            }
+            WireConstraint::Cylindrical { name, origin_m, axis, radial_m, axial_m, tangential_m, .. } => {
+                let (o, a) = supports::cylinder_axis(g, name, "cylindrical support", &fids, *origin_m, *axis)?;
+                for p in points() {
+                    let (e_r, e_a, e_t) = supports::cylindrical_frame(p, o, a);
+                    if let (Some(_), Some(d)) = (radial_m, e_r) {
+                        held.push((p, d));
+                    }
+                    if axial_m.is_some() {
+                        held.push((p, e_a));
+                    }
+                    if let (Some(_), Some(d)) = (tangential_m, e_t) {
+                        held.push((p, d));
+                    }
                 }
             }
         }
@@ -204,9 +317,7 @@ fn check_rigid_body_restraint(job: &WireJob, name_to_face: &BTreeMap<&str, u32>)
     let centroid = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
     let diag = vec3_norm([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]);
     let length = if diag.is_finite() && diag > 0.0 { diag } else { 1.0 };
-    let pairs: Vec<([f64; 3], usize)> =
-        held.iter().filter_map(|&(v, axis)| g.positions_m.get(v as usize).map(|p| (*p, axis))).collect();
-    let free_motions = rigid::free_rigid_motions(&pairs, centroid, length);
+    let free_motions = rigid::free_rigid_motions(&held, centroid, length);
     if free_motions.is_empty() {
         return Ok(());
     }
@@ -220,6 +331,30 @@ fn check_rigid_body_restraint(job: &WireJob, name_to_face: &BTreeMap<&str, u32>)
         )
     };
     Err(WorkerError::UnderConstrained { free_motions, hint })
+}
+
+/// Largest axial part of a bearing force, relative to the force, taken for round-off (FieldCraft
+/// refuses anything above its own `BEARING_AXIAL_TOLERANCE`, 1e-8).
+const BEARING_AXIAL_RELATIVE: f64 = 1e-9;
+
+/// What a list of B-rep faces covers in the volume mesh.
+#[derive(Default)]
+struct BoundGroup {
+    fids: Vec<u32>,
+    nodes: BTreeSet<u32>,
+    faces: Vec<ElementFace>,
+    /// Curved (quadratic) area, as the solver integrates a traction.
+    area: f64,
+    /// `∫ x dA` and `∫ dA` over the faces.
+    first_moment: [f64; 3],
+    moment_area: f64,
+}
+
+impl BoundGroup {
+    /// The area-weighted centroid of the faces on the mesh's own geometry.
+    fn centroid(&self) -> Option<[f64; 3]> {
+        (self.moment_area.is_finite() && self.moment_area > 0.0).then(|| self.first_moment.map(|m| m / self.moment_area))
+    }
 }
 
 impl SimBackend for FieldCraftBackend {
@@ -269,12 +404,24 @@ impl SimBackend for FieldCraftBackend {
         let cdt_mesh = cdt::tetrahedralize(&surface, &CdtOptions::default())?;
         let analytics: Vec<Option<AnalyticSurface>> =
             job.geometry.faces.iter().map(|f| f.analytic.map(to_analytic)).collect();
-        let qopts = QualityOptions {
+        let mut qopts = QualityOptions {
             size: job.mesh.target_size_m,
             order: if job.mesh.quadratic { Order::Quadratic } else { Order::Linear },
             max_tets: job.mesh.max_tets,
+            proximity: job.mesh.layers_through_thickness.unwrap_or(DEFAULT_LAYERS_THROUGH_THICKNESS),
             ..QualityOptions::default()
         };
+        for local in &job.mesh.local_sizes {
+            let mut fids = Vec::with_capacity(local.face_names.len());
+            for fname in &local.face_names {
+                fids.push(check_face(&local.name, fname, &mut warnings)?);
+            }
+            let tris = supports::face_triangles(&job.geometry, &fids);
+            if tris.is_empty() {
+                return Err(WorkerError::invalid(Some(&local.name), "the local mesh size's faces have no triangles"));
+            }
+            qopts.locals.push(LocalSize { region: Region::Triangles(tris), size: local.target_size_m });
+        }
         let qmesh = tet::quality_mesh(&surface, &cdt_mesh, analytics, &qopts)?;
         let mesh_elapsed_ms = mesh_start.elapsed().as_millis() as u64;
 
@@ -340,6 +487,7 @@ impl SimBackend for FieldCraftBackend {
         let mut face_nodes: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         let mut face_elem_faces: BTreeMap<u32, Vec<ElementFace>> = BTreeMap::new();
         let mut face_areas: BTreeMap<u32, f64> = BTreeMap::new();
+        let mut face_moments: BTreeMap<u32, ([f64; 3], f64)> = BTreeMap::new();
         let kind_faces = qmesh.kind.faces();
         for b in &qmesh.boundary {
             let elem_idx = b.tet as usize;
@@ -372,98 +520,153 @@ impl SimBackend for FieldCraftBackend {
                 xyz.push(p);
             }
             *face_areas.entry(b.face).or_insert(0.0) += face_area::element_face_area(&xyz);
+            // First moment ∫ x dA on the face's own (curved) geometry, with the solver's rule.
+            let moment = face_moments.entry(b.face).or_insert(([0.0; 3], 0.0));
+            fieldcraft_model::nodal::integrate_face(&xyz, |shape, nda| {
+                let da = vec3_norm(nda);
+                for (n, x) in shape.iter().zip(&xyz) {
+                    for (acc, xk) in moment.0.iter_mut().zip(x) {
+                        *acc += n * xk * da;
+                    }
+                }
+                moment.1 += da;
+            })?;
         }
+
+        // Mesh nodes and element faces of a list of B-rep faces.
+        let collect = |owner: &str, faces: &[String], warnings: &mut Vec<String>| -> Result<BoundGroup, WorkerError> {
+            let mut out = BoundGroup::default();
+            for fname in faces {
+                let fid = check_face(owner, fname, warnings)?;
+                let empty = || WorkerError::EmptyBoundaryFace { owner: owner.to_string(), face: fname.clone() };
+                out.nodes.extend(face_nodes.get(&fid).ok_or_else(empty)?.iter().copied());
+                out.faces.extend_from_slice(face_elem_faces.get(&fid).ok_or_else(empty)?);
+                out.area += face_areas.get(&fid).copied().unwrap_or(0.0);
+                if let Some((m, a)) = face_moments.get(&fid) {
+                    for (acc, mk) in out.first_moment.iter_mut().zip(m) {
+                        *acc += mk;
+                    }
+                    out.moment_area += a;
+                }
+                out.fids.push(fid);
+            }
+            Ok(out)
+        };
 
         // Apply constraints.
         for (idx, c) in job.constraints.iter().enumerate() {
-            let (name, faces, values) = match c {
-                WireConstraint::Fixed { name, face_names } => {
-                    (name, face_names, [Some(0.0), Some(0.0), Some(0.0), None, None, None])
-                }
-                WireConstraint::Displacement { name, face_names, values_m } => {
-                    (name, face_names, [values_m[0], values_m[1], values_m[2], None, None, None])
-                }
-            };
-            let mut nodes = BTreeSet::new();
-            for fname in faces {
-                let fid = check_face(name, fname, &mut warnings)?;
-                let fset = face_nodes.get(&fid).ok_or_else(|| WorkerError::EmptyBoundaryFace {
-                    owner: name.clone(),
-                    face: fname.clone(),
-                })?;
-                nodes.extend(fset.iter().copied());
-            }
+            let name = c.name();
+            let group = collect(name, c.face_names(), &mut warnings)?;
             let set_name = format!("BC_SET_{idx}");
             let bc_name = format!("BC_{idx}_{}", sanitize_fc_name("C", name));
             let bc_name = &bc_name[..bc_name.len().min(64)];
-            model.add_set(&set_name, Set { nodes: nodes.into_iter().collect(), ..Set::default() })?;
-            model.add_boundary_condition(
-                bc_name,
-                BoundaryCondition::Displacement { target: Target::Set(set_name), values },
-            )?;
+            let target = Target::Set(set_name.clone());
+            let node_set = || Set { nodes: group.nodes.iter().copied().collect(), ..Set::default() };
+            let (set, bc) = match c {
+                WireConstraint::Fixed { .. } => (
+                    node_set(),
+                    BoundaryCondition::Displacement { target, values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
+                ),
+                WireConstraint::Displacement { values_m, .. } => (
+                    node_set(),
+                    BoundaryCondition::Displacement {
+                        target,
+                        values: [values_m[0], values_m[1], values_m[2], None, None, None],
+                    },
+                ),
+                // FieldCraft holds each node along the averaged normal of the set's element faces
+                // around it; the face-node list only satisfies the "set has nodes" check.
+                WireConstraint::Frictionless { .. } => (
+                    Set { nodes: group.nodes.iter().copied().collect(), faces: group.faces.clone(), ..Set::default() },
+                    BoundaryCondition::Frictionless { target },
+                ),
+                WireConstraint::Symmetry { normal, .. } => {
+                    let n = supports::symmetry_normal(&job.geometry, name, &group.fids, *normal)?;
+                    let plane = fieldcraft_model::Symmetry::from_normal(n).ok_or_else(|| {
+                        WorkerError::invalid(Some(name), "the symmetry plane normal must be finite and not zero")
+                    })?;
+                    (node_set(), BoundaryCondition::Symmetry { target, plane })
+                }
+                WireConstraint::Cylindrical { origin_m, axis, radial_m, axial_m, tangential_m, .. } => {
+                    let (origin, axis) =
+                        supports::cylinder_axis(&job.geometry, name, "cylindrical support", &group.fids, *origin_m, *axis)?;
+                    (
+                        node_set(),
+                        BoundaryCondition::Cylindrical {
+                            target,
+                            origin,
+                            axis,
+                            radial: *radial_m,
+                            axial: *axial_m,
+                            tangential: *tangential_m,
+                        },
+                    )
+                }
+            };
+            model.add_set(&set_name, set)?;
+            model.add_boundary_condition(bc_name, bc)?;
             model.set_boundary_condition_active("Static", bc_name, true)?;
         }
 
         // Apply loads.
         for (idx, load) in job.loads.iter().enumerate() {
-            match load {
-                WireLoad::ForceOnFaces { name, face_names, force_n } => {
-                    let mut efaces = Vec::new();
-                    let mut total_area = 0.0;
-                    for fname in face_names {
-                        let fid = check_face(name, fname, &mut warnings)?;
-                        let ef = face_elem_faces.get(&fid).ok_or_else(|| {
-                            WorkerError::EmptyBoundaryFace { owner: name.clone(), face: fname.clone() }
-                        })?;
-                        efaces.extend_from_slice(ef);
-                        total_area += face_areas.get(&fid).copied().unwrap_or(0.0);
+            let name = load.name();
+            let set_name = format!("LOAD_SET_{idx}");
+            let load_name = format!("LD_{idx}_{}", sanitize_fc_name("L", name));
+            let load_name = &load_name[..load_name.len().min(64)];
+            let mut face_set = |group: &BoundGroup| model.add_set(&set_name, Set { faces: group.faces.clone(), ..Set::default() });
+            let fc_load = match load {
+                WireLoad::ForceOnFaces { face_names, force_n, .. } => {
+                    let group = collect(name, face_names, &mut warnings)?;
+                    if !(group.area.is_finite() && group.area > 0.0) {
+                        return Err(WorkerError::MeshQuality(format!("load '{name}' has zero face area")));
                     }
-                    if !(total_area.is_finite() && total_area > 0.0) {
-                        return Err(WorkerError::MeshQuality(format!(
-                            "load '{name}' has zero face area"
-                        )));
+                    face_set(&group)?;
+                    let traction = force_n.map(|f| f / group.area);
+                    Load::Traction { set: set_name.clone(), vector: traction }
+                }
+                WireLoad::Pressure { face_names, pressure_pa, .. } => {
+                    face_set(&collect(name, face_names, &mut warnings)?)?;
+                    Load::Pressure { set: set_name.clone(), magnitude: *pressure_pa }
+                }
+                WireLoad::Gravity { acceleration_m_s2, .. } => {
+                    Load::Gravity { acceleration: *acceleration_m_s2, set: None }
+                }
+                WireLoad::RemoteLoad { face_names, point_m, force_n, moment_n_m, .. } => {
+                    let group = collect(name, face_names, &mut warnings)?;
+                    let point = match point_m {
+                        Some(p) => *p,
+                        None => group.centroid().ok_or_else(|| {
+                            WorkerError::MeshQuality(format!("load '{name}' has zero face area"))
+                        })?,
+                    };
+                    face_set(&group)?;
+                    Load::RemoteLoad { set: set_name.clone(), point, force: *force_n, moment: *moment_n_m }
+                }
+                WireLoad::BearingLoad { face_names, origin_m, axis, force_n, .. } => {
+                    let group = collect(name, face_names, &mut warnings)?;
+                    let (origin, axis) =
+                        supports::cylinder_axis(&job.geometry, name, "bearing load", &group.fids, *origin_m, *axis)?;
+                    let f = vec3_norm(*force_n);
+                    if supports::dot(axis, *force_n).abs() > BEARING_AXIAL_RELATIVE * f {
+                        return Err(WorkerError::invalid_hint(
+                            Some(name),
+                            "a bearing load's force must be perpendicular to the cylinder axis",
+                            "Apply the axial part of the force as a separate force on the faces.",
+                        ));
                     }
-                    let traction = [
-                        force_n[0] / total_area,
-                        force_n[1] / total_area,
-                        force_n[2] / total_area,
-                    ];
-                    let set_name = format!("LOAD_SET_{idx}");
-                    let load_name = format!("LD_{idx}_{}", sanitize_fc_name("L", name));
-                    let load_name = &load_name[..load_name.len().min(64)];
-                    model.add_set(&set_name, Set { faces: efaces, ..Set::default() })?;
-                    model.add_load(load_name, Load::Traction { set: set_name, vector: traction })?;
-                    model.set_load_active("Static", load_name, true)?;
+                    face_set(&group)?;
+                    Load::BearingLoad { set: set_name.clone(), origin, axis, force: *force_n }
                 }
-                WireLoad::Pressure { name, face_names, pressure_pa } => {
-                    let mut efaces = Vec::new();
-                    for fname in face_names {
-                        let fid = check_face(name, fname, &mut warnings)?;
-                        let ef = face_elem_faces.get(&fid).ok_or_else(|| {
-                            WorkerError::EmptyBoundaryFace { owner: name.clone(), face: fname.clone() }
-                        })?;
-                        efaces.extend_from_slice(ef);
-                    }
-                    let set_name = format!("LOAD_SET_{idx}");
-                    let load_name = format!("LD_{idx}_{}", sanitize_fc_name("L", name));
-                    let load_name = &load_name[..load_name.len().min(64)];
-                    model.add_set(&set_name, Set { faces: efaces, ..Set::default() })?;
-                    model.add_load(
-                        load_name,
-                        Load::Pressure { set: set_name, magnitude: *pressure_pa },
-                    )?;
-                    model.set_load_active("Static", load_name, true)?;
-                }
-                WireLoad::Gravity { name, acceleration_m_s2 } => {
-                    let load_name = format!("LD_{idx}_{}", sanitize_fc_name("L", name));
-                    let load_name = &load_name[..load_name.len().min(64)];
-                    model.add_load(
-                        load_name,
-                        Load::Gravity { acceleration: *acceleration_m_s2, set: None },
-                    )?;
-                    model.set_load_active("Static", load_name, true)?;
-                }
-            }
+                WireLoad::Centrifugal { angular_velocity_rad_s, point_m, axis, .. } => Load::Centrifugal {
+                    angular_velocity: *angular_velocity_rad_s,
+                    point: *point_m,
+                    axis: *axis,
+                    set: None,
+                },
+            };
+            model.add_load(load_name, fc_load)?;
+            model.set_load_active("Static", load_name, true)?;
         }
 
         // 3. Solve static step (respecting thread cap).
@@ -1006,7 +1209,7 @@ fn axial_bar_job() -> WireJob {
         study_id: "axial-bar".into(),
         geometry: build_box_geometry_mm(100.0, 10.0, 10.0),
         material: steel_no_poisson(),
-        mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000 },
+        mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000, layers_through_thickness: None, local_sizes: Vec::new() },
         constraints: vec![WireConstraint::Fixed { name: "Clamp".into(), face_names: vec!["X_MIN".into()] }],
         loads: vec![WireLoad::ForceOnFaces {
             name: "Pull".into(),
@@ -1030,7 +1233,7 @@ fn quarter_cylinder_job(job_id: &str, loads: Vec<WireLoad>) -> WireJob {
         study_id: "quarter-cylinder".into(),
         geometry: build_quarter_cylinder_mm(20.0, 40.0, 20.0, 12),
         material: steel(),
-        mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000 },
+        mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000, layers_through_thickness: None, local_sizes: Vec::new() },
         constraints: vec![
             roller("SymX", "X_MIN", [Some(0.0), None, None]),
             roller("SymY", "Y_MIN", [None, Some(0.0), None]),
@@ -1264,6 +1467,20 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
                 check(wire.free_motions == expected, &format!("{} free motions {:?}", job.job_id, wire.free_motions))?;
             }
             Ok(_) => return Err(format!("{} solved although it is under-constrained", job.job_id).into()),
+        }
+    }
+
+    // --- Gate 5: Phase 2C Real Boundary Conditions Against Analytical Oracles ---
+    println!("=== Gate 5: Phase 2C Supports & Loads vs Analytical Oracles ===");
+    for (title, oracle) in oracles::all_oracles() {
+        let t0 = Instant::now();
+        let checks = oracle()?;
+        println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
+        for c in &checks {
+            println!("{}", c.line());
+        }
+        if let Some(bad) = checks.iter().find(|c| !c.passes()) {
+            return Err(format!("self-test failed: {title}: {}", bad.line().trim()).into());
         }
     }
 
@@ -1866,5 +2083,190 @@ mod tests {
         let mut job = axial_bar_job();
         job.material.young_pa = f64::NAN;
         assert_eq!(run(&job).0.err().map(|e| e.to_wire().code), Some(WireErrorCode::InvalidInput));
+    }
+
+    fn code_and_hint(job: &WireJob) -> (WireErrorCode, Option<String>, Option<String>) {
+        let wire = run(job).0.err().map(|e| e.to_wire()).expect("the job is refused");
+        (wire.code, wire.owner, wire.hint)
+    }
+
+    #[test]
+    fn a_radial_pin_alone_reports_the_axial_slide_and_spin_before_meshing() {
+        let job = oracles::job(
+            "radial-pin",
+            oracles::ring_mm(10.0, 20.0, 5.0, 24, 0.0, 2.0 * std::f64::consts::PI),
+            oracles::mesh(0.005),
+            vec![oracles::pin("Pin", &["INNER_CYL"], Some(0.0), None, None)],
+            Vec::new(),
+        );
+        let (out, stages) = run(&job);
+        let wire = out.err().map(|e| e.to_wire()).expect("under-constrained");
+        assert_eq!(wire.code, WireErrorCode::UnderConstrained);
+        assert_eq!(wire.free_motions, vec!["free to slide along Z".to_string(), "free to rotate about Z".to_string()]);
+        assert_eq!(stages, vec![WireStage::Validating]);
+    }
+
+    #[test]
+    fn a_fully_held_pin_carries_a_side_load() {
+        let job = oracles::job(
+            "full-pin",
+            oracles::ring_mm(10.0, 20.0, 5.0, 24, 0.0, 2.0 * std::f64::consts::PI),
+            oracles::mesh(0.005),
+            vec![oracles::pin("Pin", &["INNER_CYL"], Some(0.0), Some(0.0), Some(0.0))],
+            vec![WireLoad::ForceOnFaces { name: "Side".into(), face_names: vec!["OUTER_CYL".into()], force_n: [0.0, 200.0, 50.0] }],
+        );
+        let (summary, _) = run(&job).0.expect("a fully held pin solves");
+        assert!(summary.equilibrium_error_rel < 1e-6, "{}", summary.equilibrium_error_rel);
+        assert!(force_error_rel(summary.applied_force_n, [0.0, 200.0, 50.0]) < 1e-9);
+    }
+
+    #[test]
+    fn three_symmetry_planes_and_three_frictionless_faces_give_exact_uniform_tension() {
+        // An eighth model (10 mm cube) and a bar on frictionless faces, both pulled 1000 N: σ = P / A.
+        for (id, constraints, len_mm) in [
+            (
+                "eighth-cube",
+                vec![
+                    oracles::symmetry("SymX", &["X_MIN"]),
+                    oracles::symmetry("SymY", &["Y_MIN"]),
+                    oracles::symmetry("SymZ", &["Z_MIN"]),
+                ],
+                10.0,
+            ),
+            (
+                "frictionless-bar",
+                vec![oracles::frictionless("Slide", &["X_MIN", "Y_MIN", "Z_MIN"])],
+                100.0,
+            ),
+        ] {
+            let mut job = oracles::job(
+                id,
+                build_box_geometry_mm(len_mm, 10.0, 10.0),
+                oracles::mesh(0.006),
+                constraints,
+                vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_names: vec!["X_MAX".into()], force_n: [1000.0, 0.0, 0.0] }],
+            );
+            job.material = steel_no_poisson();
+            let (r, _) = run(&job).0.expect("solves");
+            let u = 1000.0 * len_mm * 1e-3 / (200e9 * 1e-4);
+            assert!((r.max_displacement_m - u).abs() / u < 1e-6, "{id}: u {} vs {u}", r.max_displacement_m);
+            assert!((r.max_von_mises_pa - 10e6).abs() / 10e6 < 1e-6, "{id}: σ {}", r.max_von_mises_pa);
+            assert!(r.equilibrium_error_rel < 1e-9, "{id}: {}", r.equilibrium_error_rel);
+        }
+    }
+
+    #[test]
+    fn axis_aligned_symmetry_is_the_same_as_a_roller() {
+        let pressure = || {
+            vec![WireLoad::Pressure { name: "P".into(), face_names: vec!["INNER_CYL".into()], pressure_pa: 10e6 }]
+        };
+        let rollers = quarter_cylinder_job("rollers", pressure());
+        let mut sym = rollers.clone();
+        sym.constraints[0] = oracles::symmetry("SymX", &["X_MIN"]);
+        sym.constraints[1] = oracles::symmetry("SymY", &["Y_MIN"]);
+        let (a, _) = run(&rollers).0.expect("rollers");
+        let (b, _) = run(&sym).0.expect("symmetry");
+        assert!((a.max_displacement_m - b.max_displacement_m).abs() <= 1e-12 * a.max_displacement_m);
+        assert!((a.max_von_mises_pa - b.max_von_mises_pa).abs() <= 1e-9 * a.max_von_mises_pa);
+    }
+
+    #[test]
+    fn a_remote_force_lands_exactly_with_its_moment() {
+        // A force off the end face's centroid: the face carries F and the moment (x_r - c) × F.
+        let job = oracles::job(
+            "remote-force",
+            build_box_geometry_mm(50.0, 10.0, 10.0),
+            oracles::mesh(0.005),
+            vec![oracles::fixed("Clamp", &["X_MIN"])],
+            vec![WireLoad::RemoteLoad {
+                name: "Arm".into(),
+                face_names: vec!["X_MAX".into()],
+                point_m: Some([0.08, 0.005, 0.005]),
+                force_n: [0.0, 0.0, -50.0],
+                moment_n_m: [0.0; 3],
+            }],
+        );
+        let (r, _) = run(&job).0.expect("solves");
+        assert!(force_error_rel(r.applied_force_n, [0.0, 0.0, -50.0]) < 1e-9, "{:?}", r.applied_force_n);
+        assert!(r.equilibrium_error_rel < 1e-9);
+    }
+
+    #[test]
+    fn new_supports_and_loads_refuse_bad_input_cleanly() {
+        let bar = axial_bar_job;
+
+        // Body loads need a density.
+        for load in [
+            WireLoad::Gravity { name: "G".into(), acceleration_m_s2: [0.0, 0.0, -9.81] },
+            WireLoad::Centrifugal { name: "Spin".into(), angular_velocity_rad_s: 100.0, point_m: [0.0; 3], axis: [1.0, 0.0, 0.0] },
+        ] {
+            let mut job = bar();
+            job.material.density_kg_m3 = None;
+            job.loads = vec![load];
+            let (code, owner, hint) = code_and_hint(&job);
+            assert_eq!(code, WireErrorCode::InvalidInput);
+            assert!(owner.is_some());
+            assert!(hint.unwrap_or_default().contains("density"));
+        }
+        let mut job = bar();
+        job.loads = vec![WireLoad::Centrifugal { name: "Spin".into(), angular_velocity_rad_s: 0.0, point_m: [0.0; 3], axis: [1.0, 0.0, 0.0] }];
+        assert_eq!(code_and_hint(&job).0, WireErrorCode::InvalidInput);
+        job.loads = vec![WireLoad::Centrifugal { name: "Spin".into(), angular_velocity_rad_s: 9.0, point_m: [0.0; 3], axis: [0.0; 3] }];
+        assert_eq!(code_and_hint(&job).0, WireErrorCode::InvalidInput);
+
+        // A symmetry plane must be flat; a cylindrical support needs a cylinder or an axis.
+        let mut job = curved_force_job();
+        job.constraints.push(oracles::symmetry("Curved", &["OUTER_CYL"]));
+        let (code, owner, hint) = code_and_hint(&job);
+        assert_eq!((code, owner.as_deref()), (WireErrorCode::InvalidInput, Some("Curved")));
+        assert!(hint.is_some());
+        let mut job = bar();
+        job.constraints.push(oracles::pin("FlatPin", &["X_MAX"], Some(0.0), None, None));
+        let (code, owner, hint) = code_and_hint(&job);
+        assert_eq!((code, owner.as_deref()), (WireErrorCode::InvalidInput, Some("FlatPin")));
+        assert!(hint.unwrap_or_default().contains("axis"));
+        let mut job = bar();
+        job.constraints.push(oracles::pin("Nothing", &["X_MAX"], None, None, None));
+        assert_eq!(code_and_hint(&job).0, WireErrorCode::InvalidInput);
+        // Symmetry planes that are not parallel are two planes.
+        let mut job = bar();
+        job.constraints.push(oracles::symmetry("Corner", &["X_MAX", "Y_MAX"]));
+        assert_eq!(code_and_hint(&job).0, WireErrorCode::InvalidInput);
+
+        // A bearing force along the axis is refused; a zero remote load is refused.
+        let mut job = oracles::bearing_job();
+        if let Some(WireLoad::BearingLoad { force_n, .. }) = job.loads.first_mut() {
+            *force_n = [100.0, 0.0, 10.0];
+        }
+        assert_eq!(code_and_hint(&job).0, WireErrorCode::InvalidInput);
+        let mut job = bar();
+        job.loads = vec![WireLoad::RemoteLoad {
+            name: "Zero".into(),
+            face_names: vec!["X_MAX".into()],
+            point_m: None,
+            force_n: [0.0; 3],
+            moment_n_m: [0.0; 3],
+        }];
+        assert_eq!(code_and_hint(&job).0, WireErrorCode::InvalidInput);
+
+        // Mesh controls: finite, positive, on existing faces.
+        let mut job = bar();
+        job.mesh.layers_through_thickness = Some(-1.0);
+        assert_eq!(code_and_hint(&job).0, WireErrorCode::InvalidInput);
+        let local = |faces: &[&str], size: f64| fx_sim_wire::WireLocalMeshSize {
+            name: "Local".into(),
+            face_names: faces.iter().map(|f| (*f).to_string()).collect(),
+            target_size_m: size,
+        };
+        for (control, code) in [
+            (local(&["X_MAX"], 0.0), WireErrorCode::InvalidInput),
+            (local(&["X_MAX"], f64::NAN), WireErrorCode::InvalidInput),
+            (local(&[], 0.001), WireErrorCode::InvalidInput),
+            (local(&["NO_SUCH_FACE"], 0.001), WireErrorCode::UnknownFace),
+        ] {
+            let mut job = bar();
+            job.mesh.local_sizes = vec![control];
+            assert_eq!(code_and_hint(&job).0, code);
+        }
     }
 }

@@ -67,7 +67,7 @@ fn golden_bundle() -> GoldenBundle {
             density_kg_m3: Some(7850.0),
             yield_pa: Some(250e6),
         },
-        mesh: WireMeshSettings { target_size_m: Some(0.002), quadratic: true, max_tets: 500_000 },
+        mesh: WireMeshSettings { target_size_m: Some(0.002), quadratic: true, max_tets: 500_000, layers_through_thickness: None, local_sizes: Vec::new() },
         constraints: vec![
             WireConstraint::Fixed { name: "Fixed 1".into(), face_names: vec!["Face_Base".into()] },
             WireConstraint::Displacement {
@@ -228,4 +228,118 @@ fn v1_summary_without_new_fields_still_reads() {
     assert_eq!(s.surface_max_von_mises_pa, 0.0);
     assert!(!s.stress_is_nodal_averaged);
     assert!(s.worker_fingerprint.is_empty());
+}
+
+/// Phase 2C additions: every new support, load and mesh control round-trips, uses its frozen
+/// snake_case tag, and leaves unset optional fields out (so Phase 2B requests stay byte-identical).
+#[test]
+fn phase_2c_supports_loads_and_mesh_controls_round_trip() {
+    let mut job = golden_bundle().job;
+    job.job_id = "job-2c".into();
+    job.mesh.layers_through_thickness = Some(2.0);
+    job.mesh.local_sizes = vec![WireLocalMeshSize {
+        name: "Fillet refinement".into(),
+        face_names: vec!["Face_Side".into(), "Face_Slope".into()],
+        target_size_m: 0.0005,
+    }];
+    job.constraints = vec![
+        WireConstraint::Frictionless { name: "Slide 1".into(), face_names: vec!["Face_Back".into()] },
+        WireConstraint::Symmetry { name: "Mirror inferred".into(), face_names: vec!["Face_Base".into()], normal: None },
+        WireConstraint::Symmetry { name: "Mirror given".into(), face_names: vec!["Face_Back".into()], normal: Some([-1.0, 0.0, 0.0]) },
+        WireConstraint::Cylindrical {
+            name: "Pin inferred".into(),
+            face_names: vec!["Face_Side".into()],
+            origin_m: None,
+            axis: None,
+            radial_m: Some(0.0),
+            axial_m: None,
+            tangential_m: None,
+        },
+        WireConstraint::Cylindrical {
+            name: "Pin given".into(),
+            face_names: vec!["Face_Side".into()],
+            origin_m: Some([0.0, 0.0, 0.0]),
+            axis: Some([0.0, 0.0, 1.0]),
+            radial_m: Some(0.0),
+            axial_m: Some(1e-5),
+            tangential_m: Some(0.0),
+        },
+    ];
+    job.loads = vec![
+        WireLoad::RemoteLoad {
+            name: "Torque".into(),
+            face_names: vec!["Face_Base".into()],
+            point_m: None,
+            force_n: [0.0; 3],
+            moment_n_m: [0.0, 0.0, 10.0],
+        },
+        WireLoad::RemoteLoad {
+            name: "Lever".into(),
+            face_names: vec!["Face_Back".into()],
+            point_m: Some([0.1, 0.0, 0.0]),
+            force_n: [0.0, -50.0, 0.0],
+            moment_n_m: [0.0; 3],
+        },
+        WireLoad::BearingLoad {
+            name: "Shaft".into(),
+            face_names: vec!["Face_Side".into()],
+            origin_m: None,
+            axis: None,
+            force_n: [1000.0, 0.0, 0.0],
+        },
+        WireLoad::BearingLoad {
+            name: "Shaft given".into(),
+            face_names: vec!["Face_Side".into()],
+            origin_m: Some([0.0; 3]),
+            axis: Some([0.0, 0.0, 1.0]),
+            force_n: [0.0, 1000.0, 0.0],
+        },
+        WireLoad::Centrifugal {
+            name: "Spin".into(),
+            angular_velocity_rad_s: 314.159,
+            point_m: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+        },
+    ];
+
+    let text = serde_json::to_string_pretty(&job).expect("serializes");
+    let parsed: WireJob = serde_json::from_str(&text).expect("parses");
+    assert_eq!(parsed, job);
+    assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let kinds = |key: &str| -> Vec<String> {
+        v[key].as_array().expect("array").iter().map(|x| x["kind"].as_str().unwrap_or_default().to_string()).collect()
+    };
+    assert_eq!(kinds("constraints"), ["frictionless", "symmetry", "symmetry", "cylindrical", "cylindrical"]);
+    assert_eq!(kinds("loads"), ["remote_load", "remote_load", "bearing_load", "bearing_load", "centrifugal"]);
+    assert_eq!(v["mesh"]["layers_through_thickness"], 2.0);
+    assert_eq!(v["mesh"]["local_sizes"][0]["target_size_m"], 0.0005);
+    // Unset options are left out.
+    let inferred_pin = v["constraints"][3].as_object().expect("pin");
+    for key in ["origin_m", "axis", "axial_m", "tangential_m"] {
+        assert!(!inferred_pin.contains_key(key), "{key} serialized although unset");
+    }
+    assert!(!v["constraints"][1].as_object().expect("sym").contains_key("normal"));
+    assert!(!v["loads"][0].as_object().expect("remote").contains_key("point_m"));
+    assert!(!v["loads"][2].as_object().expect("bearing").contains_key("axis"));
+
+    // Minimal hand-written forms default their optional fields.
+    let remote: WireLoad =
+        serde_json::from_str(r#"{"kind":"remote_load","name":"T","face_names":["F"],"moment_n_m":[0,0,1]}"#).expect("remote");
+    assert_eq!(
+        remote,
+        WireLoad::RemoteLoad { name: "T".into(), face_names: vec!["F".into()], point_m: None, force_n: [0.0; 3], moment_n_m: [0.0, 0.0, 1.0] }
+    );
+    let pin: WireConstraint =
+        serde_json::from_str(r#"{"kind":"cylindrical","name":"P","face_names":["F"],"radial_m":0.0}"#).expect("pin");
+    assert_eq!(pin.name(), "P");
+    assert_eq!(pin.face_names(), ["F".to_string()]);
+    let mesh: WireMeshSettings = serde_json::from_str(r#"{"target_size_m":null}"#).expect("mesh");
+    assert_eq!(mesh.layers_through_thickness, None);
+    assert!(mesh.local_sizes.is_empty());
+
+    // A Phase 2B mesh block (no new fields) serializes exactly as before.
+    let old = WireMeshSettings { target_size_m: Some(0.002), quadratic: true, max_tets: 500_000, layers_through_thickness: None, local_sizes: Vec::new() };
+    assert_eq!(serde_json::to_string(&old).expect("mesh"), r#"{"target_size_m":0.002,"quadratic":true,"max_tets":500000}"#);
 }
