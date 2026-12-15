@@ -12,6 +12,9 @@ pub enum WorkerError {
     EmptyBoundaryFace { owner: String, face: String },
     #[error("the supports leave the part free to move: {}", free_motions.join("; "))]
     UnderConstrained { free_motions: Vec<String>, hint: String },
+    /// A steady thermal study whose temperature level is not fixed somewhere in a connected part.
+    #[error("{message}")]
+    ThermallyUnderConstrained { message: String, hint: String },
     #[error("mesh quality check failed: {0}")]
     MeshQuality(String),
     #[error("invalid input: {message}")]
@@ -71,6 +74,16 @@ impl WorkerError {
                     owner: Some("constraints".into()),
                     hint: Some(hint.clone()),
                     free_motions: free_motions.clone(),
+                };
+            }
+            WorkerError::ThermallyUnderConstrained { hint, .. } => {
+                return WireError {
+                    protocol_version: PROTOCOL_VERSION,
+                    code: WireErrorCode::UnderConstrained,
+                    message: self.to_string(),
+                    owner: Some("constraints".into()),
+                    hint: Some(hint.clone()),
+                    free_motions: Vec::new(),
                 };
             }
             WorkerError::MeshQuality(_) => (WireErrorCode::MeshQuality, None, Some(MESH_HINT), Vec::new()),

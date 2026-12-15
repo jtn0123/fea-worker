@@ -89,6 +89,21 @@ pub enum WireAnalysisType {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shift: Option<f64>,
     },
+    /// Steady-state heat conduction: temperatures and heat flux (Phase 3D).
+    Thermal,
+    /// Steady thermal solve followed by a linear static solve loaded by the thermal strain
+    /// `alpha * (T - reference_temp_c)` (Phase 3D).
+    ThermalStress {
+        /// Stress-free reference temperature in degrees Celsius (a material's own
+        /// [`WireMaterial::reference_temp_c`] takes precedence for that body).
+        #[serde(default = "default_reference_temp_c")]
+        reference_temp_c: f64,
+    },
+}
+
+/// Default stress-free reference temperature of a thermal-stress study (degrees Celsius).
+pub fn default_reference_temp_c() -> f64 {
+    20.0
 }
 
 fn default_modal_modes() -> u32 {
@@ -102,6 +117,26 @@ fn default_buckle_modes() -> u32 {
 impl WireAnalysisType {
     pub fn is_static(&self) -> bool {
         matches!(self, Self::Static)
+    }
+
+    /// `true` for [`WireAnalysisType::Thermal`] (pure heat conduction).
+    pub fn is_thermal(&self) -> bool {
+        matches!(self, Self::Thermal)
+    }
+
+    /// `true` for [`WireAnalysisType::ThermalStress`].
+    pub fn is_thermal_stress(&self) -> bool {
+        matches!(self, Self::ThermalStress { .. })
+    }
+
+    /// `true` when the study solves a temperature field (thermal or thermal stress).
+    pub fn uses_thermal(&self) -> bool {
+        self.is_thermal() || self.is_thermal_stress()
+    }
+
+    /// `true` when the study solves displacements and stresses (every kind but pure thermal).
+    pub fn uses_structural(&self) -> bool {
+        !self.is_thermal()
     }
 }
 
@@ -177,6 +212,15 @@ pub struct WireMaterial {
     pub poisson: f64,
     pub density_kg_m3: Option<f64>,
     pub yield_pa: Option<f64>,
+    /// Thermal conductivity in W/(m·K) (Phase 3D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductivity_w_m_k: Option<f64>,
+    /// Linear coefficient of thermal expansion in 1/K (Phase 3D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_expansion_1_k: Option<f64>,
+    /// Material reference (stress-free) temperature in degrees Celsius (Phase 3D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_temp_c: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -272,6 +316,15 @@ pub enum WireConstraint {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tangential_m: Option<f64>,
     },
+    /// Prescribed temperature in degrees Celsius on the faces (thermal studies, Phase 3D).
+    Temperature {
+        name: String,
+        #[serde(default)]
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
+        temperature_c: f64,
+    },
 }
 
 impl WireConstraint {
@@ -282,7 +335,8 @@ impl WireConstraint {
             | WireConstraint::Displacement { name, .. }
             | WireConstraint::Frictionless { name, .. }
             | WireConstraint::Symmetry { name, .. }
-            | WireConstraint::Cylindrical { name, .. } => name,
+            | WireConstraint::Cylindrical { name, .. }
+            | WireConstraint::Temperature { name, .. } => name,
         }
     }
 
@@ -293,7 +347,8 @@ impl WireConstraint {
             | WireConstraint::Displacement { face_names, .. }
             | WireConstraint::Frictionless { face_names, .. }
             | WireConstraint::Symmetry { face_names, .. }
-            | WireConstraint::Cylindrical { face_names, .. } => face_names,
+            | WireConstraint::Cylindrical { face_names, .. }
+            | WireConstraint::Temperature { face_names, .. } => face_names,
         }
     }
 
@@ -304,7 +359,8 @@ impl WireConstraint {
             | WireConstraint::Displacement { face_refs, .. }
             | WireConstraint::Frictionless { face_refs, .. }
             | WireConstraint::Symmetry { face_refs, .. }
-            | WireConstraint::Cylindrical { face_refs, .. } => face_refs,
+            | WireConstraint::Cylindrical { face_refs, .. }
+            | WireConstraint::Temperature { face_refs, .. } => face_refs,
         }
     }
 
@@ -312,6 +368,11 @@ impl WireConstraint {
     /// body 0.
     pub fn resolved_face_refs(&self) -> Vec<WireFaceRef> {
         resolve_face_refs(self.face_refs(), self.face_names())
+    }
+
+    /// `true` for thermal boundary conditions (prescribed temperature).
+    pub fn is_thermal(&self) -> bool {
+        matches!(self, WireConstraint::Temperature { .. })
     }
 }
 
@@ -375,6 +436,32 @@ pub enum WireLoad {
         point_m: [f64; 3],
         axis: [f64; 3],
     },
+    /// Uniform heat flux into the faces in W/m² (positive heats the part; Phase 3D).
+    HeatFlux {
+        name: String,
+        #[serde(default)]
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
+        flux_w_m2: f64,
+    },
+    /// Convection to an ambient fluid: film coefficient in W/(m²·K), ambient in °C (Phase 3D).
+    Convection {
+        name: String,
+        #[serde(default)]
+        face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
+        film_w_m2_k: f64,
+        ambient_temp_c: f64,
+    },
+    /// Volumetric heat generation in W/m³ (`body` = every body when `None`; Phase 3D).
+    HeatGeneration {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<u32>,
+        power_w_m3: f64,
+    },
 }
 
 impl WireLoad {
@@ -386,7 +473,10 @@ impl WireLoad {
             | WireLoad::Gravity { name, .. }
             | WireLoad::RemoteLoad { name, .. }
             | WireLoad::BearingLoad { name, .. }
-            | WireLoad::Centrifugal { name, .. } => name,
+            | WireLoad::Centrifugal { name, .. }
+            | WireLoad::HeatFlux { name, .. }
+            | WireLoad::Convection { name, .. }
+            | WireLoad::HeatGeneration { name, .. } => name,
         }
     }
 
@@ -396,8 +486,10 @@ impl WireLoad {
             WireLoad::ForceOnFaces { face_names, .. }
             | WireLoad::Pressure { face_names, .. }
             | WireLoad::RemoteLoad { face_names, .. }
-            | WireLoad::BearingLoad { face_names, .. } => face_names,
-            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => &[],
+            | WireLoad::BearingLoad { face_names, .. }
+            | WireLoad::HeatFlux { face_names, .. }
+            | WireLoad::Convection { face_names, .. } => face_names,
+            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } | WireLoad::HeatGeneration { .. } => &[],
         }
     }
 
@@ -407,8 +499,10 @@ impl WireLoad {
             WireLoad::ForceOnFaces { face_refs, .. }
             | WireLoad::Pressure { face_refs, .. }
             | WireLoad::RemoteLoad { face_refs, .. }
-            | WireLoad::BearingLoad { face_refs, .. } => face_refs,
-            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => &[],
+            | WireLoad::BearingLoad { face_refs, .. }
+            | WireLoad::HeatFlux { face_refs, .. }
+            | WireLoad::Convection { face_refs, .. } => face_refs,
+            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } | WireLoad::HeatGeneration { .. } => &[],
         }
     }
 
@@ -416,6 +510,11 @@ impl WireLoad {
     /// (empty for body loads).
     pub fn resolved_face_refs(&self) -> Vec<WireFaceRef> {
         resolve_face_refs(self.face_refs(), self.face_names())
+    }
+
+    /// `true` for thermal loads (heat flux, convection, heat generation).
+    pub fn is_thermal(&self) -> bool {
+        matches!(self, WireLoad::HeatFlux { .. } | WireLoad::Convection { .. } | WireLoad::HeatGeneration { .. })
     }
 }
 
@@ -473,6 +572,12 @@ pub struct WireBodySummary {
     pub max_displacement_m: f64,
     pub max_von_mises_pa: f64,
     pub min_safety_factor: Option<f64>,
+    /// Lowest temperature on this body in °C (thermal studies, Phase 3D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_temperature_c: Option<f64>,
+    /// Highest temperature on this body in °C (thermal studies, Phase 3D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_temperature_c: Option<f64>,
 }
 
 fn default_suggest_tolerance_m() -> f64 {
@@ -648,6 +753,27 @@ pub struct WireResultSummary {
     /// Per-body results of a multi-body assembly (left out for a single body).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_summaries: Vec<WireBodySummary>,
+    /// Steady thermal results (Phase 3D); absent for non-thermal solves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<WireThermalSummary>,
+}
+
+/// Steady thermal results block of [`WireResultSummary`] (Phase 3D).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireThermalSummary {
+    pub min_temperature_c: f64,
+    pub max_temperature_c: f64,
+    /// Largest nodal heat-flux magnitude in W/m².
+    pub max_heat_flux_w_m2: f64,
+    /// Total heat entering the part (flux, convection gain, generation, fixed temperatures) in W.
+    pub total_heat_in_w: f64,
+    /// Total heat leaving the part in W.
+    pub total_heat_out_w: f64,
+    /// Relative steady heat imbalance `|applied + reaction| / max(|applied|, |reaction|)`.
+    pub heat_balance_error_rel: f64,
+    /// Stress-free reference temperature of a thermal-stress solve (°C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_temp_c: Option<f64>,
 }
 
 /// One extracted natural mode of a modal analysis.
@@ -766,6 +892,15 @@ pub const MAX_SURFACE_FACES: usize = 1_000_000;
 pub const MAX_SURFACE_FIELDS: usize = 64;
 pub const MAX_SURFACE_FRAMES: usize = 256;
 pub const MAX_SURFACE_STRING_BYTES: usize = 4096;
+
+/// Phase 3D thermal surface fields: nodal temperature in °C (`"C"`).
+pub const FIELD_TEMPERATURE: &str = "temperature";
+/// Nodal heat-flux magnitude `|−k ∇T|` in W/m² (`"W/m^2"`).
+pub const FIELD_HEAT_FLUX_MAG: &str = "heat_flux_mag";
+/// Nodal heat-flux components in W/m² (`"W/m^2"`).
+pub const FIELD_HEAT_FLUX_X: &str = "heat_flux_x";
+pub const FIELD_HEAT_FLUX_Y: &str = "heat_flux_y";
+pub const FIELD_HEAT_FLUX_Z: &str = "heat_flux_z";
 
 /// Byte length of the fixed `FXSF` header.
 const SURFACE_HEADER_BYTES: usize = 28;

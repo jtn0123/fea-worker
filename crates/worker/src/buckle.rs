@@ -43,7 +43,7 @@ use crate::errors::WorkerError;
 use crate::modal::{ModeShapes, mode_shapes};
 use crate::oracles::{Check, OracleResult};
 use crate::{
-    BUCKLE_STEP, Prepared, ProgressSink, SolveOutput, build_box_geometry_mm, check_rigid_body_restraint, count_body_summaries,
+    BUCKLE_STEP, Prepared, ProgressSink, SolveOutput, active_loads, build_box_geometry_mm, check_rigid_body_restraint, count_body_summaries,
     diagnostics, oracles, solver_limits, surface_tie_warnings, validate_common, worker_info,
 };
 
@@ -88,7 +88,8 @@ pub fn validate_buckle_job(
     {
         return Err(WorkerError::invalid(Some("analysis"), format!("the buckling shift must be a finite number, got {s}")));
     }
-    if job.loads.is_empty() {
+    // Heat loads do not preload a buckling study.
+    if active_loads(job).is_empty() {
         return Err(WorkerError::invalid_hint(
             Some("analysis"),
             "a linear buckling analysis has no loads to buckle under",
@@ -171,6 +172,7 @@ pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSin
         modal: None,
         buckling: Some(buckling_summary(&res)),
         body_summaries: count_body_summaries(&layout),
+        thermal: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu })
 }
@@ -523,6 +525,11 @@ mod tests {
     fn buckling_without_loads_is_refused_with_a_hint() {
         let mut job = small_buckle_job("no-loads");
         job.loads.clear();
+        let err = wire_error(&job);
+        assert_eq!(err.code, WireErrorCode::InvalidInput);
+        assert_eq!(err.hint.as_deref(), Some(NO_LOADS_HINT));
+        // A heat load is no preload.
+        job.loads = vec![WireLoad::HeatFlux { name: "Heater".into(), face_names: vec!["X_MAX".into()], face_refs: Vec::new(), flux_w_m2: 1e3 }];
         let err = wire_error(&job);
         assert_eq!(err.code, WireErrorCode::InvalidInput);
         assert_eq!(err.hint.as_deref(), Some(NO_LOADS_HINT));

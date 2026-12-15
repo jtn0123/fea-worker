@@ -66,6 +66,9 @@ fn golden_bundle() -> GoldenBundle {
             poisson: 0.3,
             density_kg_m3: Some(7850.0),
             yield_pa: Some(250e6),
+            conductivity_w_m_k: None,
+            thermal_expansion_1_k: None,
+            reference_temp_c: None,
         },
         mesh: WireMeshSettings { target_size_m: Some(0.002), quadratic: true, max_tets: 500_000, layers_through_thickness: None, local_sizes: Vec::new() },
         constraints: vec![
@@ -125,6 +128,7 @@ fn golden_bundle() -> GoldenBundle {
         modal: None,
         buckling: None,
         body_summaries: Vec::new(),
+        thermal: None,
     };
     let error = WireError {
         protocol_version: PROTOCOL_VERSION,
@@ -663,8 +667,8 @@ fn phase_3c_bodies_ties_face_refs_and_suggestions_round_trip() {
     // Per-body summaries round-trip and are left out when empty.
     let mut summary = base.summary.clone();
     summary.body_summaries = vec![
-        WireBodySummary { id: "Base".into(), node_count: 120, element_count: 40, max_displacement_m: 2.5e-6, max_von_mises_pa: 1e7, min_safety_factor: Some(25.0) },
-        WireBodySummary { id: "Lid".into(), node_count: 80, element_count: 25, max_displacement_m: 9.6e-6, max_von_mises_pa: 1e7, min_safety_factor: None },
+        WireBodySummary { id: "Base".into(), node_count: 120, element_count: 40, max_displacement_m: 2.5e-6, max_von_mises_pa: 1e7, min_safety_factor: Some(25.0), min_temperature_c: None, max_temperature_c: None },
+        WireBodySummary { id: "Lid".into(), node_count: 80, element_count: 25, max_displacement_m: 9.6e-6, max_von_mises_pa: 1e7, min_safety_factor: None, min_temperature_c: None, max_temperature_c: None },
     ];
     let text = serde_json::to_string_pretty(&summary).expect("summary");
     let parsed: WireResultSummary = serde_json::from_str(&text).expect("summary parses");

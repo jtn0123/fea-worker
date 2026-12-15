@@ -8,6 +8,7 @@ mod oracles;
 mod rigid;
 mod suggest_ties;
 mod supports;
+mod thermal;
 mod tied;
 mod vtu;
 
@@ -121,11 +122,41 @@ fn sanitize_fc_name(prefix: &str, raw: &str) -> String {
 }
 
 /// The loads a job applies: a modal analysis ignores them (natural frequencies do not depend on
-/// loads), so they are neither checked nor added to its model.
-fn active_loads(job: &WireJob) -> &[WireLoad] {
-    match job.analysis {
-        WireAnalysisType::Static | WireAnalysisType::Buckle { .. } => &job.loads,
-        WireAnalysisType::Modal { .. } => &[],
+/// loads), so they are neither checked nor added to its model. Static and buckling studies apply
+/// the mechanical loads, a steady thermal study the heat loads, and a thermal-stress study both.
+fn active_loads(job: &WireJob) -> Vec<&WireLoad> {
+    job.loads
+        .iter()
+        .filter(|l| match job.analysis {
+            WireAnalysisType::Static | WireAnalysisType::Buckle { .. } => !l.is_thermal(),
+            WireAnalysisType::Modal { .. } => false,
+            WireAnalysisType::Thermal => l.is_thermal(),
+            WireAnalysisType::ThermalStress { .. } => true,
+        })
+        .collect()
+}
+
+/// The supports a job applies: a steady thermal study only its prescribed temperatures, a
+/// thermal-stress study every one, and every other study its mechanical supports.
+fn active_constraints(job: &WireJob) -> Vec<&WireConstraint> {
+    job.constraints
+        .iter()
+        .filter(|c| match job.analysis {
+            WireAnalysisType::Thermal => c.is_thermal(),
+            WireAnalysisType::ThermalStress { .. } => true,
+            WireAnalysisType::Static | WireAnalysisType::Modal { .. } | WireAnalysisType::Buckle { .. } => !c.is_thermal(),
+        })
+        .collect()
+}
+
+/// The display name of a study kind, for warnings.
+fn analysis_name(analysis: &WireAnalysisType) -> &'static str {
+    match analysis {
+        WireAnalysisType::Static => "static",
+        WireAnalysisType::Modal { .. } => "modal",
+        WireAnalysisType::Buckle { .. } => "buckling",
+        WireAnalysisType::Thermal => "steady thermal",
+        WireAnalysisType::ThermalStress { .. } => "thermal stress",
     }
 }
 
@@ -184,11 +215,16 @@ fn validate_values(job: &WireJob, asm: &Assembly<'_>) -> Result<(), WorkerError>
             WireLoad::Centrifugal { angular_velocity_rad_s, point_m, axis, .. } => {
                 angular_velocity_rad_s.is_finite() && all_finite(point_m) && all_finite(axis)
             }
+            WireLoad::HeatFlux { flux_w_m2, .. } => flux_w_m2.is_finite(),
+            WireLoad::Convection { film_w_m2_k, ambient_temp_c, .. } => film_w_m2_k.is_finite() && ambient_temp_c.is_finite(),
+            WireLoad::HeatGeneration { power_w_m3, .. } => power_w_m3.is_finite(),
         };
         if !ok {
             return Err(WorkerError::invalid(Some(name), "load values must be finite"));
         }
-        if !matches!(l, WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. }) && l.resolved_face_refs().is_empty() {
+        if !matches!(l, WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } | WireLoad::HeatGeneration { .. })
+            && l.resolved_face_refs().is_empty()
+        {
             return Err(WorkerError::invalid(Some(name), "the load is not applied to any face"));
         }
         match l {
@@ -209,6 +245,9 @@ fn validate_values(job: &WireJob, asm: &Assembly<'_>) -> Result<(), WorkerError>
             }
             WireLoad::BearingLoad { force_n, .. } if force_n.iter().all(|c| *c == 0.0) => {
                 return Err(WorkerError::invalid(Some(name), "a bearing load needs a force that is not zero"));
+            }
+            WireLoad::HeatFlux { .. } | WireLoad::Convection { .. } | WireLoad::HeatGeneration { .. } => {
+                thermal::validate_heat_load(l, asm)?;
             }
             _ => {}
         }
@@ -241,6 +280,9 @@ fn validate_values(job: &WireJob, asm: &Assembly<'_>) -> Result<(), WorkerError>
                     return Err(WorkerError::invalid(Some(name), "the cylindrical support's values must be finite (and its axis not zero)"));
                 }
             }
+            WireConstraint::Temperature { temperature_c, .. } => {
+                thermal::check_celsius(name, "the prescribed temperature", *temperature_c)?;
+            }
             _ => {}
         }
     }
@@ -269,8 +311,9 @@ fn validate_job(job: &WireJob, asm: &Assembly<'_>) -> Result<(), WorkerError> {
     check_rigid_body_restraint(job, asm)
 }
 
-/// The geometry and material checks of one body (`owner` names it in errors).
-fn validate_body(body: &BodyRef<'_>, owner: &str) -> Result<(), WorkerError> {
+/// The geometry and material checks of one body (`owner` names it in errors). The elastic
+/// constants are checked only when the study solves for displacements (`structural`).
+fn validate_body(body: &BodyRef<'_>, owner: &str, structural: bool) -> Result<(), WorkerError> {
     let g = body.geometry;
     if g.positions_m.is_empty() || g.triangles.is_empty() {
         return Err(WorkerError::invalid(Some(owner), "the geometry has no triangles"));
@@ -289,6 +332,9 @@ fn validate_body(body: &BodyRef<'_>, owner: &str) -> Result<(), WorkerError> {
         return Err(WorkerError::invalid(Some(owner), "a triangle is tagged with a missing face"));
     }
     let m = body.material;
+    if !structural {
+        return Ok(());
+    }
     if !(m.young_pa.is_finite() && m.young_pa > 0.0) {
         return Err(WorkerError::invalid(Some(&m.name), "Young's modulus must be positive"));
     }
@@ -296,6 +342,11 @@ fn validate_body(body: &BodyRef<'_>, owner: &str) -> Result<(), WorkerError> {
         return Err(WorkerError::invalid(Some(&m.name), "Poisson's ratio must lie between -1 and 0.5"));
     }
     Ok(())
+}
+
+/// True when `m`'s elastic constants are usable (a thermal-only study may leave them out).
+fn has_valid_elasticity(m: &WireMaterial) -> bool {
+    m.young_pa.is_finite() && m.young_pa > 0.0 && m.poisson.is_finite() && m.poisson > -1.0 && m.poisson < 0.5
 }
 
 /// The checks of the ties: faces on both sides that exist, no face tied to itself, no interface
@@ -353,7 +404,7 @@ fn validate_common(job: &WireJob, asm: &Assembly<'_>) -> Result<(), WorkerError>
                 "Give each body a unique id.",
             ));
         }
-        validate_body(body, &owner)?;
+        validate_body(body, &owner, job.analysis.uses_structural())?;
     }
     if asm.bodies.iter().any(|b| b.mesh.quadratic) && asm.bodies.iter().any(|b| !b.mesh.quadratic) {
         return Err(WorkerError::invalid_hint(
@@ -433,6 +484,8 @@ fn check_rigid_body_restraint(job: &WireJob, asm: &Assembly<'_>) -> Result<(), W
                     }
                 }
             }
+            // A prescribed temperature holds no motion.
+            WireConstraint::Temperature { .. } => {}
         }
     }
 
@@ -521,6 +574,10 @@ const STATIC_STEP: &str = "Static";
 const MODAL_STEP: &str = "Modal";
 /// Name of the FieldCraft step of a linear buckling study.
 const BUCKLE_STEP: &str = "Buckle";
+/// Name of the FieldCraft steady heat transfer step of a thermal or thermal-stress study.
+const THERMAL_STEP: &str = "thermal";
+/// Name of the FieldCraft coupled temperature–displacement step of a thermal-stress study.
+const THERMAL_STRESS_STEP: &str = "thermal_stress";
 
 /// A validated job's volume mesh and its supported (and, for a static or buckling study, loaded) model.
 struct Prepared {
@@ -543,6 +600,10 @@ impl SimBackend for FieldCraftBackend {
             WireAnalysisType::Static => solve_static_job(job, prepared, progress),
             WireAnalysisType::Modal { .. } => modal::solve_modal_job(job, prepared, progress),
             WireAnalysisType::Buckle { .. } => buckle::solve_buckle_job(job, prepared, progress),
+            WireAnalysisType::Thermal => thermal::solve_thermal_job(job, prepared, progress),
+            WireAnalysisType::ThermalStress { reference_temp_c } => {
+                thermal::solve_thermal_stress_job(job, prepared, reference_temp_c, progress)
+            }
         }
     }
 }
@@ -600,10 +661,10 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
     progress(WireStage::Validating, "Checking the study", 0.05);
     let mut warnings = Vec::new();
     let asm = Assembly::new(job);
-    let (step_name, procedure) = match job.analysis {
+    let steps: Vec<(&str, Procedure)> = match job.analysis {
         WireAnalysisType::Static => {
             validate_job(job, &asm)?;
-            (STATIC_STEP, Procedure::Static {})
+            vec![(STATIC_STEP, Procedure::Static {})]
         }
         WireAnalysisType::Modal { modes, min_hz, max_hz } => {
             // A free or partly supported body is valid here: its rigid-body modes come out at
@@ -612,13 +673,50 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
             if !job.loads.is_empty() {
                 warnings.push(modal::LOADS_IGNORED_WARNING.to_string());
             }
-            (MODAL_STEP, Procedure::Frequency { modes, min_hz, max_hz })
+            vec![(MODAL_STEP, Procedure::Frequency { modes, min_hz, max_hz })]
         }
         WireAnalysisType::Buckle { modes, shift } => {
             // The preload is a static solve, so the same six-motion support check applies.
             buckle::validate_buckle_job(job, &asm, modes, shift)?;
-            (BUCKLE_STEP, Procedure::Buckle { modes, shift })
+            vec![(BUCKLE_STEP, Procedure::Buckle { modes, shift })]
         }
+        WireAnalysisType::Thermal => {
+            // Heat conduction has no rigid-body motion: only the temperature level must be held.
+            thermal::validate_thermal_job(job, &asm)?;
+            vec![(THERMAL_STEP, Procedure::HeatTransfer { transient: None })]
+        }
+        WireAnalysisType::ThermalStress { reference_temp_c } => {
+            // Both the temperature level and all six rigid-body motions must be held.
+            thermal::validate_thermal_stress_job(job, &asm, reference_temp_c)?;
+            vec![
+                (THERMAL_STEP, Procedure::HeatTransfer { transient: None }),
+                (THERMAL_STRESS_STEP, Procedure::CoupledTemperatureDisplacement {}),
+            ]
+        }
+    };
+    // Supports and loads a study does not apply (a modal study says so once, above).
+    if !matches!(job.analysis, WireAnalysisType::Modal { .. }) {
+        let study = analysis_name(&job.analysis);
+        let (constraints, loads) = (active_constraints(job), active_loads(job));
+        for c in job.constraints.iter().filter(|c| !constraints.iter().any(|a| std::ptr::eq(*a, *c))) {
+            warnings.push(format!("Support '{}' does not act in a {study} study and is ignored", c.name()));
+        }
+        for l in job.loads.iter().filter(|l| !loads.iter().any(|a| std::ptr::eq(*a, *l))) {
+            warnings.push(format!("Load '{}' does not act in a {study} study and is ignored", l.name()));
+        }
+    }
+    // The steps a support or load acts in: heat items in the conducting steps, mechanical items
+    // in the structural ones.
+    let step_names = |thermal_item: bool| -> Vec<&str> {
+        steps
+            .iter()
+            .filter(|(_, p)| {
+                let conducts = matches!(p, Procedure::HeatTransfer { .. } | Procedure::CoupledTemperatureDisplacement {});
+                let structural = !matches!(p, Procedure::HeatTransfer { .. });
+                if thermal_item { conducts } else { structural }
+            })
+            .map(|(name, _)| *name)
+            .collect()
     };
 
     // Resolve face references, flagging any inferred faces used by BCs, loads or ties.
@@ -710,11 +808,16 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         } else {
             (sanitize_fc_name("MAT", &body.material.name), "ALL_SOLIDS".to_string(), "SOLID_SEC".to_string())
         };
+        let m = body.material;
+        // A steady thermal study needs no elastic constants: they are passed on only when usable.
+        let elastic = (job.analysis.uses_structural() || has_valid_elasticity(m))
+            .then_some(Elastic::Isotropic { young: m.young_pa, poisson: m.poisson });
         model.add_material(
             &mat_name,
             Material {
-                elastic: Some(Elastic::Isotropic { young: body.material.young_pa, poisson: body.material.poisson }),
-                density: body.material.density_kg_m3,
+                elastic,
+                density: m.density_kg_m3,
+                thermal: thermal::fieldcraft_thermal(&job.analysis, m),
                 ..Material::default()
             },
         )?;
@@ -731,7 +834,9 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
             },
         )?;
     }
-    model.add_step(Step::new(step_name, procedure), None)?;
+    for (name, procedure) in &steps {
+        model.add_step(Step::new(*name, procedure.clone()), None)?;
+    }
 
     // Group mesh boundary nodes and element faces by global B-rep face index. Face areas use the
     // curved quadratic geometry (same rule as the solver's traction integral) so a total
@@ -806,7 +911,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
 
     // Apply constraints.
     let g: &WireGeometry = &asm.geometry;
-    for (idx, c) in job.constraints.iter().enumerate() {
+    for (idx, c) in active_constraints(job).into_iter().enumerate() {
         let name = c.name();
         let group = collect(name, &c.resolved_face_refs(), &mut warnings)?;
         let set_name = format!("BC_SET_{idx}");
@@ -854,32 +959,39 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                     },
                 )
             }
+            // FieldCraft temperatures are in kelvin.
+            WireConstraint::Temperature { temperature_c, .. } => {
+                (node_set(), BoundaryCondition::Temperature { target, value: thermal::kelvin(*temperature_c) })
+            }
         };
         model.add_set(&set_name, set)?;
         model.add_boundary_condition(bc_name, bc)?;
-        model.set_boundary_condition_active(step_name, bc_name, true)?;
+        for step in step_names(c.is_thermal()) {
+            model.set_boundary_condition_active(step, bc_name, true)?;
+        }
     }
 
     // Apply loads (a modal study has none: see `active_loads`; a buckling study's are its preload).
-    for (idx, load) in active_loads(job).iter().enumerate() {
+    for (idx, load) in active_loads(job).into_iter().enumerate() {
         let name = load.name();
         let refs = load.resolved_face_refs();
         let set_name = format!("LOAD_SET_{idx}");
         let load_name = format!("LD_{idx}_{}", sanitize_fc_name("L", name));
         let load_name = &load_name[..load_name.len().min(64)];
-        let mut face_set = |group: &BoundGroup| model.add_set(&set_name, Set { faces: group.faces.clone(), ..Set::default() });
+        let mut add_set = |set: Set| model.add_set(&set_name, set);
+        let face_set = |group: &BoundGroup| Set { faces: group.faces.clone(), ..Set::default() };
         let fc_load = match load {
             WireLoad::ForceOnFaces { force_n, .. } => {
                 let group = collect(name, &refs, &mut warnings)?;
                 if !(group.area.is_finite() && group.area > 0.0) {
                     return Err(WorkerError::MeshQuality(format!("load '{name}' has zero face area")));
                 }
-                face_set(&group)?;
+                add_set(face_set(&group))?;
                 let traction = force_n.map(|f| f / group.area);
                 Load::Traction { set: set_name.clone(), vector: traction }
             }
             WireLoad::Pressure { pressure_pa, .. } => {
-                face_set(&collect(name, &refs, &mut warnings)?)?;
+                add_set(face_set(&collect(name, &refs, &mut warnings)?))?;
                 Load::Pressure { set: set_name.clone(), magnitude: *pressure_pa }
             }
             WireLoad::Gravity { acceleration_m_s2, .. } => {
@@ -893,7 +1005,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                         WorkerError::MeshQuality(format!("load '{name}' has zero face area"))
                     })?,
                 };
-                face_set(&group)?;
+                add_set(face_set(&group))?;
                 Load::RemoteLoad { set: set_name.clone(), point, force: *force_n, moment: *moment_n_m }
             }
             WireLoad::BearingLoad { origin_m, axis, force_n, .. } => {
@@ -907,7 +1019,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                         "Apply the axial part of the force as a separate force on the faces.",
                     ));
                 }
-                face_set(&group)?;
+                add_set(face_set(&group))?;
                 Load::BearingLoad { set: set_name.clone(), origin, axis, force: *force_n }
             }
             WireLoad::Centrifugal { angular_velocity_rad_s, point_m, axis, .. } => Load::Centrifugal {
@@ -916,9 +1028,34 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                 axis: *axis,
                 set: None,
             },
+            // Heat loads act on element faces (flux, convection) or on the bodies' elements.
+            WireLoad::HeatFlux { flux_w_m2, .. } => {
+                add_set(face_set(&collect(name, &refs, &mut warnings)?))?;
+                Load::SurfaceFlux { set: set_name.clone(), flux: *flux_w_m2 }
+            }
+            WireLoad::Convection { film_w_m2_k, ambient_temp_c, .. } => {
+                add_set(face_set(&collect(name, &refs, &mut warnings)?))?;
+                Load::Convection { set: set_name.clone(), film: *film_w_m2_k, sink: thermal::kelvin(*ambient_temp_c) }
+            }
+            WireLoad::HeatGeneration { body, power_w_m3, .. } => {
+                let elements: Vec<u32> = elem_ranges
+                    .iter()
+                    .enumerate()
+                    .filter(|(b, _)| body.is_none_or(|only| only as usize == *b))
+                    .flat_map(|(_, r)| r.clone())
+                    .filter_map(|e| u32::try_from(e + 1).ok())
+                    .collect();
+                if elements.is_empty() {
+                    return Err(WorkerError::invalid(Some(name), "the heat generation acts on no elements"));
+                }
+                add_set(Set { elements, ..Set::default() })?;
+                Load::HeatSource { set: set_name.clone(), power: *power_w_m3 }
+            }
         };
         model.add_load(load_name, fc_load)?;
-        model.set_load_active(step_name, load_name, true)?;
+        for step in step_names(load.is_thermal()) {
+            model.set_load_active(step, load_name, true)?;
+        }
     }
 
     // Bond tied faces: FieldCraft's dual mortar tie makes every secondary node follow the main
@@ -952,7 +1089,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
 
 /// Solve a prepared static study and recover its stresses, surface field and summary.
 fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names } = prepared;
+    let Prepared { qmesh, model, warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names } = prepared;
     // 3. Solve static step (respecting thread cap).
     progress(WireStage::Solving, "Solving", 0.55);
     let solve_start = Instant::now();
@@ -963,8 +1100,35 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
 
     progress(WireStage::RecoveringStress, "Recovering stresses", 0.85);
+    let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
+    let (summary, surface_field) = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
+    let volume_vtu =
+        if job.export_volume_vtu { Some(vtu::volume_vtu(&qmesh, &res, &layout.cell_body_ids())?) } else { None };
+    Ok(SolveOutput { summary, surface_field, volume_vtu })
+}
+
+/// How long meshing and solving took, and how far the mesh volume is from the CAD volume.
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    mesh_elapsed_ms: u64,
+    solve_elapsed_ms: u64,
+    cad_volume_error_rel: Option<f64>,
+}
+
+/// The summary and frame 0 (`"Static"`) surface field of a solved static (or thermal stress)
+/// step: displacements, stresses, safety factors, equilibrium, strain energy and diagnostics.
+fn static_results(
+    job: &WireJob,
+    qmesh: &QualityMesh,
+    layout: &BodyLayout,
+    res: &fieldcraft_solver::StaticResult,
+    mut warnings: Vec<String>,
+    tie_names: &[(String, String)],
+    timing: Timing,
+) -> (WireResultSummary, WireSurfaceField) {
+    let Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel } = timing;
     warnings.extend(res.warnings.iter().cloned());
-    surface_tie_warnings(&mut warnings, &tie_names);
+    surface_tie_warnings(&mut warnings, tie_names);
 
     let max_displacement_m = res
         .displacement
@@ -973,7 +1137,7 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
         .fold(0.0_f64, f64::max);
     let max_von_mises_pa = res.von_mises.iter().copied().fold(0.0_f64, f64::max);
     // Per body, from that body's own nodes only (a multi-body assembly).
-    let body_summaries = static_body_summaries(&layout, &res);
+    let body_summaries = static_body_summaries(layout, res);
     let min_safety_factor = if layout.is_multi() {
         body_summaries.iter().filter_map(|b| b.min_safety_factor).reduce(f64::min)
     } else {
@@ -1002,7 +1166,7 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
         layout.material_of_element(e).map_or((job.material.young_pa, job.material.poisson), |m| (m.young_pa, m.poisson))
     });
 
-    let surface_field = extract_surface_field(&qmesh, &res, &layout.faces);
+    let surface_field = extract_surface_field(qmesh, res, &layout.faces);
     let surface_max_von_mises_pa = f64::from(surface_field.max_von_mises_pa());
     if max_von_mises_pa > surface_max_von_mises_pa * 1.05 {
         warnings.push(format!(
@@ -1014,13 +1178,11 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
     }
 
     // "Can I trust this number?": mesh shape quality and element-to-element stress jumps.
-    let mesh_quality = diagnostics::mesh_quality(&qmesh);
+    let mesh_quality = diagnostics::mesh_quality(qmesh);
     let stress_jump = diagnostics::stress_jump(&surface_field, &res.elements);
     if let Some(warning) = stress_jump.as_ref().and_then(diagnostics::stress_jump_warning) {
         warnings.push(warning);
     }
-    let volume_vtu =
-        if job.export_volume_vtu { Some(vtu::volume_vtu(&qmesh, &res, &layout.cell_body_ids())?) } else { None };
 
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
@@ -1057,9 +1219,10 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
         modal: None,
         buckling: None,
         body_summaries,
+        thermal: None,
     };
 
-    Ok(SolveOutput { summary, surface_field, volume_vtu })
+    (summary, surface_field)
 }
 
 /// Per-body results of a solved multi-body static study (nothing for one body): each body's
@@ -1094,6 +1257,8 @@ fn static_body_summaries(layout: &BodyLayout, res: &fieldcraft_solver::StaticRes
                 max_displacement_m: max_u,
                 max_von_mises_pa: max_vm,
                 min_safety_factor: yield_pa.and_then(|sy| (max_vm > 0.0).then(|| sy / max_vm)),
+                min_temperature_c: None,
+                max_temperature_c: None,
             }
         })
         .collect()
@@ -1116,6 +1281,8 @@ fn count_body_summaries(layout: &BodyLayout) -> Vec<WireBodySummary> {
             max_displacement_m: 0.0,
             max_von_mises_pa: 0.0,
             min_safety_factor: None,
+            min_temperature_c: None,
+            max_temperature_c: None,
         })
         .collect()
 }
@@ -1600,6 +1767,9 @@ fn steel_no_poisson() -> WireMaterial {
         poisson: 0.0,
         density_kg_m3: Some(7850.0),
         yield_pa: Some(250e6),
+        conductivity_w_m_k: None,
+        thermal_expansion_1_k: None,
+        reference_temp_c: None,
     }
 }
 
@@ -1947,6 +2117,21 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(bad) = tie_checks.iter().find(|c| !c.passes()) {
         return Err(format!("self-test failed: suggest-ties: {}", bad.line().trim()).into());
+    }
+
+
+    // --- Gate 9: Phase 3D Steady Thermal & Thermal Stress ---
+    println!("=== Gate 9: Phase 3D Steady Thermal & Thermal Stress vs Analytical Oracles ===");
+    for (title, oracle) in thermal::all_thermal_oracles() {
+        let t0 = Instant::now();
+        let checks = oracle()?;
+        println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
+        for c in &checks {
+            println!("{}", c.line());
+        }
+        if let Some(bad) = checks.iter().find(|c| !c.passes()) {
+            return Err(format!("self-test failed: {title}: {}", bad.line().trim()).into());
+        }
     }
 
     println!("\nALL WORKER SELF-TESTS PASSED.");

@@ -41,6 +41,9 @@ pub fn aluminium_no_poisson() -> WireMaterial {
         poisson: 0.0,
         density_kg_m3: Some(2700.0),
         yield_pa: Some(95e6),
+        conductivity_w_m_k: None,
+        thermal_expansion_1_k: None,
+        reference_temp_c: None,
     }
 }
 

@@ -1,7 +1,8 @@
 //! Volumetric result export: a VTK XML UnstructuredGrid (`.vtu`, ASCII) of the whole solved
 //! mesh, for ParaView and other VTK readers. A static study exports its displacement and
 //! stresses ([`volume_vtu`]); a modal study exports every peak-normalized mode shape
-//! ([`modal_volume_vtu`]).
+//! ([`modal_volume_vtu`]); a thermal study exports its temperature and heat flux, plus the
+//! stresses of a thermal stress study ([`thermal_volume_vtu`]).
 //!
 //! # Node order
 //! FieldCraft's Tet10 node order is the four corners, then the mid-side nodes of edges
@@ -199,6 +200,66 @@ pub fn modal_volume_vtu(qmesh: &QualityMesh, shapes: &[Vec<[f64; 3]>], body_ids:
             out.write_str("      <CellData Scalars=\"body_id\">\n")?;
             body_id_array(out, body_ids)?;
             out.write_str("      </CellData>\n")?;
+        }
+        Ok(())
+    })
+}
+
+/// The thermal volume mesh as a VTK XML UnstructuredGrid document (SI units, temperatures in °C).
+///
+/// `temperature_c[i]` and `heat_flux_w_m2[i]` are the temperature and the (nodal-averaged) heat
+/// flux vector at mesh node `i`. Point data: `Temperature_C` and `HeatFlux_W_m2` (vector); a
+/// thermal stress study (`stress` set) adds `Displacement`, `von_mises_avg_pa`,
+/// `principal_max_pa`, `principal_min_pa` and the cell data `von_mises_elem_max_pa`. A
+/// multi-body assembly (`body_ids` not empty) also has the cell data `body_id`.
+pub fn thermal_volume_vtu(
+    qmesh: &QualityMesh,
+    temperature_c: &[f64],
+    heat_flux_w_m2: &[[f64; 3]],
+    stress: Option<&StaticResult>,
+    body_ids: &[i32],
+) -> Result<String, WorkerError> {
+    check_body_ids(qmesh, body_ids)?;
+    let n = qmesh.points.len();
+    if temperature_c.len() != n || heat_flux_w_m2.len() != n {
+        return Err(WorkerError::Internal(format!(
+            "{} temperatures and {} heat fluxes for {n} nodes in mesh.vtu",
+            temperature_c.len(),
+            heat_flux_w_m2.len()
+        )));
+    }
+    let temperature: Vec<[f64; 1]> = temperature_c.iter().map(|&t| [t]).collect();
+    let f = stress.map(|res| volume_fields(qmesh, res));
+    document(qmesh, |out| {
+        if f.is_some() {
+            out.write_str("      <PointData Vectors=\"Displacement\" Scalars=\"Temperature_C\">\n")?;
+        } else {
+            out.write_str("      <PointData Vectors=\"HeatFlux_W_m2\" Scalars=\"Temperature_C\">\n")?;
+        }
+        float_array(out, Some("Temperature_C"), &temperature)?;
+        float_array(out, Some("HeatFlux_W_m2"), heat_flux_w_m2)?;
+        if let Some(f) = &f {
+            float_array(out, Some("Displacement"), &f.displacement)?;
+            float_array(out, Some("von_mises_avg_pa"), &f.von_mises_avg)?;
+            float_array(out, Some("principal_max_pa"), &f.principal_max)?;
+            float_array(out, Some("principal_min_pa"), &f.principal_min)?;
+        }
+        out.write_str("      </PointData>\n")?;
+        match &f {
+            Some(f) => {
+                out.write_str("      <CellData Scalars=\"von_mises_elem_max_pa\">\n")?;
+                float_array(out, Some("von_mises_elem_max_pa"), &f.elem_max_von_mises)?;
+                if !body_ids.is_empty() {
+                    body_id_array(out, body_ids)?;
+                }
+                out.write_str("      </CellData>\n")?;
+            }
+            None if !body_ids.is_empty() => {
+                out.write_str("      <CellData Scalars=\"body_id\">\n")?;
+                body_id_array(out, body_ids)?;
+                out.write_str("      </CellData>\n")?;
+            }
+            None => {}
         }
         Ok(())
     })
