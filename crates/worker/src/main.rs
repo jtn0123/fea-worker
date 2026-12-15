@@ -17,7 +17,7 @@ use fieldcraft_model::{
 };
 use fieldcraft_solver::{Limits, solve_static};
 use fx_sim_wire::{
-    FIELDCRAFT_REV, PROTOCOL_VERSION, WireAnalyticSurface, WireConstraint, WireErrorCode, WireFace,
+    FIELDCRAFT_REV, FieldLocation, NamedScalarField, PROTOCOL_VERSION, SurfaceFrame, WireAnalyticSurface, WireConstraint, WireErrorCode, WireFace,
     WireGeometry, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireProgress,
     WireResultSummary, WireStage, WireSurfaceField, WireWorkerInfo, mm_to_m, mm2_to_m2, mm3_to_m3,
 };
@@ -526,8 +526,8 @@ impl SimBackend for FieldCraftBackend {
             job.material.poisson,
         );
 
-        let surface_field = extract_surface_field(&qmesh, &res);
-        let surface_max_von_mises_pa = f64::from(surface_field.max_von_mises_pa);
+        let surface_field = extract_surface_field(&qmesh, &res, &job.geometry.faces);
+        let surface_max_von_mises_pa = f64::from(surface_field.max_von_mises_pa());
         if max_von_mises_pa > surface_max_von_mises_pa * 1.05 {
             warnings.push(format!(
                 "Peak von Mises stress is inside the part ({:.4} MPa), {:.1}% above the highest surface value ({:.4} MPa); the surface contour does not show it",
@@ -571,101 +571,195 @@ impl SimBackend for FieldCraftBackend {
     }
 }
 
-/// Extract a compact exterior boundary surface mesh with nodal displacement and von Mises stress.
+/// The frame 0 (`"Static"`) scalar fields of `FXSF` v2, in wire order.
+const STATIC_FIELD_NAMES: [&str; 8] = [
+    "von_mises_avg",
+    "von_mises_unavg",
+    "principal_max",
+    "principal_min",
+    "disp_mag",
+    "disp_x",
+    "disp_y",
+    "disp_z",
+];
+
+/// Principal stresses `[σ1, σ2, σ3]` (largest first) of a FieldCraft stress 6-vector, whose
+/// component order is `[σxx, σyy, σzz, τxy, τxz, τyz]` (see `fieldcraft_solver::StaticResult::stress`).
+/// The eigenvalues of the symmetric 3×3 tensor come from FieldCraft's closed-form trigonometric
+/// solution (O. K. Smith, Commun. ACM 4(4):168, 1961).
+fn principal_stresses(s: &[f64; 6]) -> [f64; 3] {
+    fieldcraft_fem::principal(s)
+}
+
+/// `(min, max)` over the finite values, or `(0, 0)` when there are none.
+fn finite_range(values: &[f32]) -> (f32, f32) {
+    let mut range: Option<(f32, f32)> = None;
+    for &v in values.iter().filter(|v| v.is_finite()) {
+        range = Some(range.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))));
+    }
+    range.unwrap_or((0.0, 0.0))
+}
+
+fn scalar_field(name: &str, unit: &str, location: FieldLocation, values: Vec<f32>) -> NamedScalarField {
+    let (min_val, max_val) = finite_range(&values);
+    NamedScalarField { name: name.into(), unit: unit.into(), location, min_val, max_val, values }
+}
+
+/// Extract a compact exterior boundary surface mesh with frame 0 (`"Static"`) result fields.
+///
 /// Quadratic Tet10 boundary faces (6 nodes: `[c0, c1, c2, m01, m12, m20]`) are subdivided 1 -> 4
-/// into outward-oriented linear triangles so curved boundaries and quadratic fields render smoothly.
+/// into outward-oriented linear triangles so curved boundaries and quadratic fields render smoothly;
+/// `element_edges` keeps only the six curved perimeter segments of each element face, never the
+/// three internal subdivision edges.
+///
+/// `von_mises_unavg` is per triangle corner: `res.elements[e].nodal` holds the parent element's own
+/// integration-point stress extrapolated to its nodes (in its node order), so each corner shows the
+/// stress of the element it belongs to and element-to-element jumps stay visible. `von_mises_avg`,
+/// `principal_max` and `principal_min` come from `res.stress`, the nodal average over the elements
+/// sharing a node.
 fn extract_surface_field(
     qmesh: &fieldcraft_mesh::tet::QualityMesh,
     res: &fieldcraft_solver::StaticResult,
+    faces: &[WireFace],
 ) -> WireSurfaceField {
-    // Map 1-based solver node label -> index into `res.displacement` / `res.von_mises`.
+    // Map 1-based solver node label -> index into `res.displacement` / `res.stress`.
     let mut solver_idx_of: BTreeMap<u32, usize> = BTreeMap::new();
     for (i, &label) in res.nodes.iter().enumerate() {
         solver_idx_of.insert(label, i);
     }
 
     let mut mesh_to_surf: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut positions_m: Vec<[f32; 3]> = Vec::new();
-    let mut displacements_m: Vec<[f32; 3]> = Vec::new();
-    let mut von_mises_pa: Vec<f32> = Vec::new();
-    let mut min_vm = f32::INFINITY;
-    let mut max_vm = 0.0_f32;
-    let mut max_disp = 0.0_f32;
-
+    let mut surf_mesh_node: Vec<u32> = Vec::new();
     let mut intern_node = |mesh_node_0: u32| -> u32 {
         if let Some(&sidx) = mesh_to_surf.get(&mesh_node_0) {
             return sidx;
         }
-        let sidx = positions_m.len() as u32;
+        let sidx = surf_mesh_node.len() as u32;
         mesh_to_surf.insert(mesh_node_0, sidx);
-        let p = qmesh.points[mesh_node_0 as usize];
-        positions_m.push([p[0] as f32, p[1] as f32, p[2] as f32]);
-        let label = mesh_node_0 + 1;
-        if let Some(&ri) = solver_idx_of.get(&label) {
-            let u = res.displacement[ri];
-            let uf = [u[0] as f32, u[1] as f32, u[2] as f32];
-            let vm = res.von_mises[ri] as f32;
-            let mag = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() as f32;
-            if vm.is_finite() {
-                min_vm = min_vm.min(vm);
-                max_vm = max_vm.max(vm);
-            }
-            if mag.is_finite() {
-                max_disp = max_disp.max(mag);
-            }
-            displacements_m.push(uf);
-            von_mises_pa.push(vm);
-        } else {
-            displacements_m.push([0.0, 0.0, 0.0]);
-            von_mises_pa.push(0.0);
-        }
+        surf_mesh_node.push(mesh_node_0);
         sidx
     };
 
     let kind_faces = qmesh.kind.faces();
     let mut tri_indices: Vec<[u32; 3]> = Vec::new();
     let mut tri_face: Vec<u32> = Vec::new();
+    // Per display-triangle corner: (parent element index, node slot within that element).
+    let mut corner_src: Vec<(usize, usize)> = Vec::new();
+    let mut edges: BTreeSet<[u32; 2]> = BTreeSet::new();
+    let mut add_edge = |a: u32, b: u32| {
+        edges.insert([a.min(b), a.max(b)]);
+    };
 
     for b in &qmesh.boundary {
         let Some(ef_num) = b.element_face() else {
             continue;
         };
-        let conn = &qmesh.elements[b.tet as usize];
-        let slots = kind_faces[(ef_num - 1) as usize];
+        let elem = b.tet as usize;
+        let (Some(conn), Some(slots)) =
+            (qmesh.elements.get(elem), kind_faces.get((ef_num as usize).wrapping_sub(1)))
+        else {
+            continue;
+        };
+        let node_at = |k: usize| slots.get(k).and_then(|&s| conn.get(s).map(|&n| (s, n)));
         if slots.len() == 6 {
-            let c0 = intern_node(conn[slots[0]]);
-            let c1 = intern_node(conn[slots[1]]);
-            let c2 = intern_node(conn[slots[2]]);
-            let m01 = intern_node(conn[slots[3]]);
-            let m12 = intern_node(conn[slots[4]]);
-            let m20 = intern_node(conn[slots[5]]);
-            tri_indices.push([c0, m01, m20]);
-            tri_indices.push([m01, c1, m12]);
-            tri_indices.push([m20, m12, c2]);
-            tri_indices.push([m01, m12, m20]);
-            tri_face.extend([b.face, b.face, b.face, b.face]);
+            let (Some(n0), Some(n1), Some(n2), Some(n01), Some(n12), Some(n20)) =
+                (node_at(0), node_at(1), node_at(2), node_at(3), node_at(4), node_at(5))
+            else {
+                continue;
+            };
+            let (c0, c1, c2) = (intern_node(n0.1), intern_node(n1.1), intern_node(n2.1));
+            let (m01, m12, m20) = (intern_node(n01.1), intern_node(n12.1), intern_node(n20.1));
+            for (tri, src) in [
+                ([c0, m01, m20], [n0.0, n01.0, n20.0]),
+                ([m01, c1, m12], [n01.0, n1.0, n12.0]),
+                ([m20, m12, c2], [n20.0, n12.0, n2.0]),
+                ([m01, m12, m20], [n01.0, n12.0, n20.0]),
+            ] {
+                tri_indices.push(tri);
+                tri_face.push(b.face);
+                corner_src.extend(src.map(|slot| (elem, slot)));
+            }
+            for (a, z) in [(c0, m01), (m01, c1), (c1, m12), (m12, c2), (c2, m20), (m20, c0)] {
+                add_edge(a, z);
+            }
         } else if slots.len() >= 3 {
-            let c0 = intern_node(conn[slots[0]]);
-            let c1 = intern_node(conn[slots[1]]);
-            let c2 = intern_node(conn[slots[2]]);
+            let (Some(n0), Some(n1), Some(n2)) = (node_at(0), node_at(1), node_at(2)) else {
+                continue;
+            };
+            let (c0, c1, c2) = (intern_node(n0.1), intern_node(n1.1), intern_node(n2.1));
             tri_indices.push([c0, c1, c2]);
             tri_face.push(b.face);
+            corner_src.extend([n0.0, n1.0, n2.0].map(|slot| (elem, slot)));
+            for (a, z) in [(c0, c1), (c1, c2), (c2, c0)] {
+                add_edge(a, z);
+            }
         }
     }
 
-    if !min_vm.is_finite() {
-        min_vm = 0.0;
+    let nv = surf_mesh_node.len();
+    let mut positions_m = Vec::with_capacity(nv);
+    let mut displacements_m = Vec::with_capacity(nv);
+    let mut vm_avg = Vec::with_capacity(nv);
+    let mut p_max = Vec::with_capacity(nv);
+    let mut p_min = Vec::with_capacity(nv);
+    let mut disp_mag = Vec::with_capacity(nv);
+    for &mesh_node in &surf_mesh_node {
+        let p = qmesh.points.get(mesh_node as usize).copied().unwrap_or_default();
+        positions_m.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+        let ri = solver_idx_of.get(&(mesh_node + 1)).copied();
+        let u = ri.and_then(|ri| res.displacement.get(ri)).copied().unwrap_or_default();
+        let s = ri.and_then(|ri| res.stress.get(ri)).copied().unwrap_or_default();
+        let vm = ri.and_then(|ri| res.von_mises.get(ri)).copied().unwrap_or(0.0);
+        let [s1, _, s3] = principal_stresses(&s);
+        displacements_m.push([u[0] as f32, u[1] as f32, u[2] as f32]);
+        disp_mag.push(vec3_norm(u) as f32);
+        vm_avg.push(vm as f32);
+        p_max.push(s1 as f32);
+        p_min.push(s3 as f32);
     }
+
+    // Element label = mesh element index + 1; `res.elements` is sorted by label.
+    let elem_stress = |elem: usize| {
+        let label = u32::try_from(elem + 1).ok()?;
+        let at = res.elements.binary_search_by_key(&label, |e| e.label).ok()?;
+        res.elements.get(at)
+    };
+    let mut vm_unavg = Vec::with_capacity(corner_src.len());
+    for (k, &(elem, slot)) in corner_src.iter().enumerate() {
+        let own = elem_stress(elem).and_then(|es| es.nodal.get(slot)).map(fieldcraft_fem::von_mises);
+        // Every solid element has its own nodal stresses; the averaged value is only a guard.
+        let fallback = || {
+            let corner = tri_indices.get(k / 3).and_then(|t| t.get(k % 3)).copied().unwrap_or(0);
+            vm_avg.get(corner as usize).copied().unwrap_or(0.0)
+        };
+        vm_unavg.push(own.map_or_else(fallback, |v| v as f32));
+    }
+
+    let (_, max_displacement_m) = finite_range(&disp_mag);
+    let comp = |c: usize| displacements_m.iter().map(|u| u[c]).collect::<Vec<f32>>();
+    let fields = vec![
+        scalar_field("von_mises_avg", "Pa", FieldLocation::Node, vm_avg),
+        scalar_field("von_mises_unavg", "Pa", FieldLocation::TriangleCorner, vm_unavg),
+        scalar_field("principal_max", "Pa", FieldLocation::Node, p_max),
+        scalar_field("principal_min", "Pa", FieldLocation::Node, p_min),
+        scalar_field("disp_mag", "m", FieldLocation::Node, disp_mag),
+        scalar_field("disp_x", "m", FieldLocation::Node, comp(0)),
+        scalar_field("disp_y", "m", FieldLocation::Node, comp(1)),
+        scalar_field("disp_z", "m", FieldLocation::Node, comp(2)),
+    ];
 
     WireSurfaceField {
         positions_m,
-        displacements_m,
-        von_mises_pa,
         tri_indices,
         tri_face,
-        min_von_mises_pa: min_vm,
-        max_von_mises_pa: max_vm,
-        max_displacement_m: max_disp,
+        face_names: faces.iter().map(|f| f.persistent_name.clone()).collect(),
+        element_edges: edges.into_iter().collect(),
+        frames: vec![SurfaceFrame {
+            label: "Static".into(),
+            displacements_m,
+            max_displacement_m: max_displacement_m.max(0.0),
+            fields,
+        }],
     }
 }
 
@@ -1053,6 +1147,21 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     check(r100.equilibrium_error_rel < 1e-9, "axial bar equilibrium mismatch")?;
     check(r100.stress_is_nodal_averaged, "stress recovery flag")?;
     check(r100.worker_fingerprint == worker_info().cache_fingerprint(), "worker fingerprint")?;
+    let names: Vec<&str> = sf100.frame0().map(|f| f.fields.iter().map(|x| x.name.as_str()).collect()).unwrap_or_default();
+    check(names == STATIC_FIELD_NAMES, "FXSF v2 static field set")?;
+    let field_max = |name: &str| sf100.field(0, name).map_or(f32::NAN, |f| f.max_val);
+    println!(
+        "  FXSF v2: faces={} edges={} principal_max={:.4} MPa vm_unavg_max={:.4} MPa disp_x_max={:.6} mm",
+        sf100.face_names.len(),
+        sf100.element_edges.len(),
+        field_max("principal_max") * 1e-6,
+        field_max("von_mises_unavg") * 1e-6,
+        field_max("disp_x") * 1e3
+    );
+    check((field_max("principal_max") - 10e6).abs() / 10e6 < 1e-4, "axial bar principal_max mismatch")?;
+    check((field_max("von_mises_unavg") - 10e6).abs() / 10e6 < 1e-4, "axial bar unaveraged sigma mismatch")?;
+    check((field_max("disp_x") - 5e-6).abs() / 5e-6 < 1e-4, "axial bar disp_x mismatch")?;
+    check(sf100.face_names.len() == bar_100.geometry.faces.len(), "FXSF v2 face names")?;
 
     // --- Gate 1B: Doubled Length (200x10x10 mm) ---
     let mut bar_200 = bar_100.clone();
@@ -1574,10 +1683,157 @@ mod tests {
                 WireStage::RecoveringStress
             ]
         );
-        assert_eq!(summary.surface_max_von_mises_pa, f64::from(field.max_von_mises_pa));
+        assert_eq!(summary.surface_max_von_mises_pa, f64::from(field.max_von_mises_pa()));
         assert!(summary.stress_is_nodal_averaged);
         assert_eq!(summary.worker_fingerprint, worker_info().cache_fingerprint());
         assert!(!summary.warnings.iter().any(|w| w.contains("inside the part")), "{:?}", summary.warnings);
+    }
+
+    fn assert_principal(s: [f64; 6], expected: [f64; 3]) {
+        let got = principal_stresses(&s);
+        for (g, e) in got.iter().zip(expected) {
+            assert!((g - e).abs() < 1e-9 * (1.0 + e.abs()), "principal({s:?}) = {got:?}, expected {expected:?}");
+        }
+    }
+
+    #[test]
+    fn principal_stresses_match_exact_eigenvalues() {
+        // Uniaxial tension, biaxial, hydrostatic.
+        assert_principal([10.0, 0.0, 0.0, 0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+        assert_principal([3.0, -2.0, 0.0, 0.0, 0.0, 0.0], [3.0, 0.0, -2.0]);
+        assert_principal([-4.0, -4.0, -4.0, 0.0, 0.0, 0.0], [-4.0, -4.0, -4.0]);
+        // Pure shear in each slot: ±τ and 0.
+        assert_principal([0.0, 0.0, 0.0, 5.0, 0.0, 0.0], [5.0, 0.0, -5.0]);
+        assert_principal([0.0, 0.0, 0.0, 0.0, 5.0, 0.0], [5.0, 0.0, -5.0]);
+        assert_principal([0.0, 0.0, 0.0, 0.0, 0.0, 5.0], [5.0, 0.0, -5.0]);
+        // Component order is FieldCraft's [xx, yy, zz, xy, xz, yz]: with σxx = 1 and slot 4 = 1 the
+        // xz block [[1, 1], [1, 0]] gives the golden-ratio pair and 0; reading slot 4 as yz would
+        // give 1 and ±1 instead.
+        let phi = (1.0 + 5f64.sqrt()) / 2.0;
+        assert_principal([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [phi, 0.0, 1.0 - phi]);
+        assert_principal([0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [phi, 0.0, 1.0 - phi]);
+        // A general rotated tensor: R diag(7, 2, -3) Rᵀ for R = Rz(0.4) Rx(0.9).
+        let (cz, sz, cx, sx) = (0.4f64.cos(), 0.4f64.sin(), 0.9f64.cos(), 0.9f64.sin());
+        let rz = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]];
+        let rx = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]];
+        let mut r = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                r[i][j] = (0..3).map(|k| rz[i][k] * rx[k][j]).sum();
+            }
+        }
+        let d = [7.0, 2.0, -3.0];
+        let t = |i: usize, j: usize| (0..3).map(|k| r[i][k] * d[k] * r[j][k]).sum::<f64>();
+        let s = [t(0, 0), t(1, 1), t(2, 2), t(0, 1), t(0, 2), t(1, 2)];
+        assert!(s[3].abs() > 0.1 && s[4].abs() > 0.1 && s[5].abs() > 0.1, "{s:?} is not general");
+        assert_principal(s, [7.0, 2.0, -3.0]);
+    }
+
+    #[test]
+    fn axial_bar_fxsf_v2_carries_every_static_field() {
+        let job = axial_bar_job();
+        let (out, _) = run(&job);
+        let (summary, field) = out.expect("axial bar solves");
+        let bytes = field.to_bytes().expect("encodes");
+        assert_eq!(WireSurfaceField::from_bytes(&bytes).expect("decodes"), field);
+
+        let frame = field.frame0().expect("frame 0");
+        assert_eq!(field.frames.len(), 1);
+        assert_eq!(frame.label, "Static");
+        let nv = field.positions_m.len();
+        let nt = field.tri_indices.len();
+        let layout: Vec<(&str, &str, FieldLocation, usize)> =
+            frame.fields.iter().map(|f| (f.name.as_str(), f.unit.as_str(), f.location, f.values.len())).collect();
+        assert_eq!(
+            layout,
+            vec![
+                ("von_mises_avg", "Pa", FieldLocation::Node, nv),
+                ("von_mises_unavg", "Pa", FieldLocation::TriangleCorner, nt * 3),
+                ("principal_max", "Pa", FieldLocation::Node, nv),
+                ("principal_min", "Pa", FieldLocation::Node, nv),
+                ("disp_mag", "m", FieldLocation::Node, nv),
+                ("disp_x", "m", FieldLocation::Node, nv),
+                ("disp_y", "m", FieldLocation::Node, nv),
+                ("disp_z", "m", FieldLocation::Node, nv),
+            ]
+        );
+
+        let all_near = |name: &str, want: f32, tol: f32| {
+            let f = field.field(0, name).expect(name);
+            for v in f.values.iter().chain([&f.min_val, &f.max_val]) {
+                assert!((v - want).abs() <= tol, "{name}: {v} not within {tol} of {want}");
+            }
+        };
+        // Uniform σxx = 10 MPa everywhere: averaged and per-element values agree.
+        all_near("von_mises_avg", 10e6, 1e3);
+        all_near("von_mises_unavg", 10e6, 1e3);
+        all_near("principal_max", 10e6, 1e3);
+        all_near("principal_min", 0.0, 1e3);
+        let disp_x = field.field(0, "disp_x").expect("disp_x");
+        assert!((disp_x.max_val - 5e-6).abs() / 5e-6 < 1e-4, "disp_x max {}", disp_x.max_val);
+        assert!(disp_x.min_val.abs() < 1e-10, "disp_x min {}", disp_x.min_val);
+        assert!((field.max_displacement_m() - 5e-6).abs() / 5e-6 < 1e-4);
+        assert_eq!(summary.surface_max_von_mises_pa, f64::from(field.max_von_mises_pa()));
+
+        let names: Vec<&str> = job.geometry.faces.iter().map(|f| f.persistent_name.as_str()).collect();
+        assert_eq!(field.face_names, names);
+        assert_eq!(field.face_names.len(), 6);
+        assert!(field.tri_face.iter().all(|&f| (f as usize) < field.face_names.len()));
+
+        // Element edges: canonical, sorted, unique, and only Tet10 perimeter segments.
+        let edges = &field.element_edges;
+        assert!(edges.iter().all(|e| e[0] < e[1]));
+        assert!(edges.windows(2).all(|w| w[0] < w[1]), "edges not sorted and deduplicated");
+        assert_eq!(nt % 4, 0, "Tet10 faces subdivide 1 -> 4");
+        let internal: BTreeSet<[u32; 2]> = field
+            .tri_indices
+            .chunks(4)
+            .filter_map(|c| c.get(3))
+            .flat_map(|m| [[m[0], m[1]], [m[1], m[2]], [m[2], m[0]]])
+            .map(|[a, b]| [a.min(b), a.max(b)])
+            .collect();
+        assert_eq!(internal.len(), 3 * nt / 4, "every subdivision edge belongs to one face");
+        assert!(edges.iter().all(|e| !internal.contains(e)), "internal subdivision edge exported");
+        // Closed surface: each perimeter segment is shared by two element faces (6 per face / 2).
+        assert_eq!(edges.len(), 3 * nt / 4);
+        let tri_edges: BTreeSet<[u32; 2]> = field
+            .tri_indices
+            .iter()
+            .flat_map(|t| [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]])
+            .map(|[a, b]| [a.min(b), a.max(b)])
+            .collect();
+        assert!(edges.iter().all(|e| tri_edges.contains(e)));
+        assert_eq!(tri_edges.len(), edges.len() + internal.len());
+    }
+
+    #[test]
+    fn unaveraged_von_mises_shows_element_jumps() {
+        let job = quarter_cylinder_job(
+            "lame-jumps",
+            vec![WireLoad::Pressure {
+                name: "InternalPressure".into(),
+                face_names: vec!["INNER_CYL".into()],
+                pressure_pa: 10e6,
+            }],
+        );
+        let (out, _) = run(&job);
+        let (_, field) = out.expect("cylinder solves");
+        let avg = field.field(0, "von_mises_avg").expect("avg");
+        let unavg = field.field(0, "von_mises_unavg").expect("unavg");
+        // The same vertex seen from different parent elements carries different stresses.
+        let mut per_vertex: BTreeMap<u32, (f32, f32)> = BTreeMap::new();
+        for (k, &v) in unavg.values.iter().enumerate() {
+            let vertex = field.tri_indices[k / 3][k % 3];
+            let e = per_vertex.entry(vertex).or_insert((v, v));
+            *e = (e.0.min(v), e.1.max(v));
+        }
+        let biggest_jump = per_vertex.values().map(|(lo, hi)| hi - lo).fold(0.0f32, f32::max);
+        assert!(biggest_jump > 1e3, "largest element-to-element jump {biggest_jump} Pa");
+        // The nodal average lies within the spread of the elements around it (up to elements not
+        // on the surface).
+        assert!(avg.max_val > 0.0 && unavg.max_val > 0.0);
+        let rel = (unavg.max_val - avg.max_val).abs() / avg.max_val;
+        assert!(rel < 0.5, "unaveraged peak {} vs averaged {}", unavg.max_val, avg.max_val);
     }
 
     #[test]
