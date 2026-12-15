@@ -174,6 +174,8 @@ pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSin
         body_summaries: count_body_summaries(&layout),
         thermal: None,
         nonlinear: None,
+        transient_thermal: None,
+        harmonic: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu })
 }

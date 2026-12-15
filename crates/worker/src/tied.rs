@@ -45,6 +45,7 @@ pub fn aluminium_no_poisson() -> WireMaterial {
         thermal_expansion_1_k: None,
         reference_temp_c: None,
         hardening_modulus_pa: None,
+        specific_heat_j_kg_k: None,
     }
 }
 

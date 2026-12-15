@@ -61,6 +61,7 @@ fn box_job(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
             thermal_expansion_1_k: None,
             reference_temp_c: None,
             hardening_modulus_pa: None,
+            specific_heat_j_kg_k: None,
         },
         mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000, layers_through_thickness: None, local_sizes: Vec::new() },
         constraints,
@@ -331,6 +332,7 @@ fn cube_body(id: &str, x0: f64, s: f64) -> WireBody {
             thermal_expansion_1_k: None,
             reference_temp_c: None,
             hardening_modulus_pa: None,
+            specific_heat_j_kg_k: None,
         },
         mesh: None,
     }

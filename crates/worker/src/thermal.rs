@@ -30,23 +30,42 @@
 //! - uniform generation with both ends held: `T_max = T_end + q‴ L² / (8 k)`;
 //! - free expansion `δ = α ΔT L` with no stress; a bar held at both ends `σ = E α ΔT`;
 //! - two walls in series: `T_i = T₀ − q″ L₁ / k₁` with `q″ = ΔT / (L₁/k₁ + L₂/k₂)`.
+//!
+//! # Transient thermal (Phase 4C)
+//!
+//! A transient thermal study solves one FieldCraft transient `HeatTransfer` step
+//! (`"transient_thermal"`): the generalized trapezoidal (θ) method with fixed increments from a
+//! uniform initial temperature (T. J. R. Hughes, *The Finite Element Method*, Dover 2000, §8.2),
+//! so every body needs a conductivity, a density and a specific heat. Heat storage determines the
+//! temperature level, so unlike a steady study no prescribed temperature or convection is needed:
+//! an insulated part with heat generation warms up steadily.
+//!
+//! Results: a [`WireTransientThermalSummary`] with the temperature range at every solved time,
+//! the steady-style [`WireThermalSummary`] of the final time (its heat balance accounts for the
+//! heat being stored), and up to [`MAX_TRANSIENT_FRAMES`] surface frames labelled `t = … s`
+//! (evenly thinned, always keeping `t = 0` and the end) with `temperature`; the last frame also
+//! carries the heat flux. `mesh.vtu` holds the final temperature and heat flux.
+//!
+//! Oracle (Incropera & DeWitt, 6th ed., §5.2, lumped capacitance, `Bi = h (V/A) / k ≪ 0.1`): a
+//! body cooling by convection follows `T(t) = T∞ + (T₀ − T∞) e^{−t/τ}`, `τ = ρ c V / (h A)`.
 
 use std::time::Instant;
 
-use fieldcraft_model::{Directional, Thermal};
+use fieldcraft_model::{Directional, ElementKind, Procedure, Thermal, Transient};
 use fieldcraft_solver::{HeatResult, solve_heat, solve_static};
 use fx_sim_wire::{
     FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_TEMPERATURE, FieldLocation,
     NamedScalarField, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireConstraint, WireErrorCode,
-    WireJob, WireLoad, WireMaterial, WireResultSummary, WireStage, WireSurfaceField, WireThermalSummary,
-    default_reference_temp_c,
+    WireJob, WireLoad, WireMaterial, WireResultSummary, WireStage, WireSurfaceField, WireThermalSummary, WireTimeTempPoint,
+    WireTransientThermalSummary, default_reference_temp_c,
 };
 
 use crate::assembly::{Assembly, BodyLayout};
 use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult, face_vertices, mean, node_field};
 use crate::{
-    Prepared, ProgressSink, SolveOutput, SurfaceMesh, THERMAL_STEP, THERMAL_STRESS_STEP, Timing, build_box_geometry_mm,
+    Prepared, ProgressSink, SolveOutput, SurfaceMesh, THERMAL_STEP, THERMAL_STRESS_STEP, TRANSIENT_THERMAL_STEP, Timing,
+    build_box_geometry_mm,
     check_rigid_body_restraint, count_body_summaries, diagnostics, label_index, rigid, scalar_field, solver_limits,
     static_results, steel, surface_tie_warnings, tied, validate_common, vec3_norm, vtu,
     worker_info,
@@ -140,17 +159,20 @@ pub fn validate_heat_load(load: &WireLoad, asm: &Assembly<'_>) -> Result<(), Wor
 /// study's.
 pub fn fieldcraft_thermal(analysis: &WireAnalysisType, m: &WireMaterial) -> Option<Thermal> {
     let study_reference_c = match analysis {
-        WireAnalysisType::Thermal => default_reference_temp_c(),
+        WireAnalysisType::Thermal | WireAnalysisType::TransientThermal { .. } => default_reference_temp_c(),
         WireAnalysisType::ThermalStress { reference_temp_c } => *reference_temp_c,
         WireAnalysisType::Static
         | WireAnalysisType::Modal { .. }
         | WireAnalysisType::Buckle { .. }
-        | WireAnalysisType::NonlinearStatic { .. } => return None,
+        | WireAnalysisType::NonlinearStatic { .. }
+        | WireAnalysisType::Harmonic { .. } => return None,
     };
+    // Only a transient study stores heat.
+    let specific_heat = if analysis.is_transient_thermal() { m.specific_heat_j_kg_k } else { None };
     let expansion = if analysis.is_thermal_stress() { m.thermal_expansion_1_k.map(Directional::Isotropic) } else { None };
     Some(Thermal {
         conductivity: m.conductivity_w_m_k.map(Directional::Isotropic),
-        specific_heat: None,
+        specific_heat,
         expansion,
         reference_temperature: kelvin(m.reference_temp_c.unwrap_or(study_reference_c)),
     })
@@ -240,6 +262,118 @@ pub fn validate_thermal_stress_job(job: &WireJob, asm: &Assembly<'_>, reference_
     }
     check_thermal_level(job, asm)?;
     check_rigid_body_restraint(job, asm)
+}
+
+/// Most time increments one transient thermal study may take.
+pub const MAX_TRANSIENT_STEPS: f64 = 1000.0;
+
+/// Most surface frames a transient thermal result carries.
+pub const MAX_TRANSIENT_FRAMES: usize = 32;
+
+/// The time integration settings of a transient thermal study.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransientSettings {
+    pub end_time_s: f64,
+    pub dt_s: f64,
+    pub initial_temp_c: f64,
+    pub theta: f64,
+}
+
+impl TransientSettings {
+    /// FieldCraft's transient heat transfer step (temperatures in kelvin).
+    pub fn transient(&self) -> Transient {
+        Transient {
+            end_time: self.end_time_s,
+            increment: self.dt_s,
+            theta: self.theta,
+            initial_temperature: kelvin(self.initial_temp_c),
+        }
+    }
+
+    pub fn procedure(&self) -> Procedure {
+        Procedure::HeatTransfer { transient: Some(self.transient()) }
+    }
+
+    /// The number of increments FieldCraft takes (the last one may be shorter).
+    pub fn increments(&self) -> usize {
+        self.transient().increments()
+    }
+
+    /// The value checks of the settings.
+    pub fn validate(&self) -> Result<(), WorkerError> {
+        let owner = Some("analysis");
+        if !(self.end_time_s.is_finite() && self.end_time_s > 0.0) {
+            return Err(WorkerError::invalid_hint(
+                owner,
+                format!("the end time must be a positive number of seconds, got {}", self.end_time_s),
+                "Enter how long the transient study runs, in seconds (above 0).",
+            ));
+        }
+        if !(self.dt_s.is_finite() && self.dt_s > 0.0) {
+            return Err(WorkerError::invalid_hint(
+                owner,
+                format!("the time step must be a positive number of seconds, got {}", self.dt_s),
+                "Enter a time step in seconds (above 0).",
+            ));
+        }
+        if self.dt_s > self.end_time_s {
+            return Err(WorkerError::invalid_hint(
+                owner,
+                format!("the time step ({} s) is longer than the end time ({} s)", self.dt_s, self.end_time_s),
+                "Use a time step no longer than the end time.",
+            ));
+        }
+        let steps = self.end_time_s / self.dt_s;
+        if steps > MAX_TRANSIENT_STEPS {
+            return Err(WorkerError::invalid_hint(
+                owner,
+                format!("the study takes {steps:.0} time steps; at most {MAX_TRANSIENT_STEPS:.0} are allowed"),
+                format!("Use a time step of at least {} s, or a shorter end time.", self.end_time_s / MAX_TRANSIENT_STEPS),
+            ));
+        }
+        check_celsius("analysis", "the initial temperature", self.initial_temp_c)?;
+        if !(self.theta.is_finite() && (0.5..=1.0).contains(&self.theta)) {
+            return Err(WorkerError::invalid_hint(
+                owner,
+                format!("theta must lie between 0.5 and 1.0, got {}", self.theta),
+                "Use 1.0 (backward Euler, the most robust) or 0.5 (Crank–Nicolson, the most accurate); values below 0.5 are not stable.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Every body's material stores heat: a positive, finite density and specific heat.
+fn require_heat_capacity(asm: &Assembly<'_>) -> Result<(), WorkerError> {
+    for body in &asm.bodies {
+        let m = body.material;
+        if !m.density_kg_m3.is_some_and(|d| d.is_finite() && d > 0.0) {
+            return Err(WorkerError::invalid_hint(
+                Some(&m.name),
+                format!("a transient thermal study needs the material's density, but material '{}' has none", m.name),
+                format!("Give material '{}' a positive density (kg/m³) for a transient thermal study.", m.name),
+            ));
+        }
+        if !m.specific_heat_j_kg_k.is_some_and(|c| c.is_finite() && c > 0.0) {
+            return Err(WorkerError::invalid_hint(
+                Some(&m.name),
+                format!("a transient thermal study needs the material's specific heat, but material '{}' has none", m.name),
+                format!("Give material '{}' a positive specific heat (J/kg·K) for a transient thermal study.", m.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks of a transient thermal job: the shared checks (elastic constants are not needed), the
+/// time settings and a conductivity, density and specific heat on every body. Heat storage fixes
+/// the temperature level, so no prescribed temperature or convection is needed, and there is no
+/// rigid-body motion to hold.
+pub fn validate_transient_thermal_job(job: &WireJob, asm: &Assembly<'_>, settings: &TransientSettings) -> Result<(), WorkerError> {
+    validate_common(job, asm)?;
+    settings.validate()?;
+    require_conductivity(asm)?;
+    require_heat_capacity(asm)
 }
 
 // ---------------------------------------------------------------- solving
@@ -392,6 +526,8 @@ pub fn solve_thermal_job(job: &WireJob, prepared: Prepared, progress: ProgressSi
         body_summaries,
         thermal: Some(thermal),
         nonlinear: None,
+        transient_thermal: None,
+        harmonic: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu })
 }
@@ -445,6 +581,214 @@ pub fn solve_thermal_stress_job(
     Ok(SolveOutput { summary, surface_field, volume_vtu })
 }
 
+// ---------------------------------------------------------------- transient thermal (Phase 4C)
+
+/// The temperatures (°C) of frame `frame` per mesh node (`NaN` where conduction did not reach).
+fn frame_celsius(nodes: usize, heat: &HeatResult, index: &std::collections::BTreeMap<u32, usize>, frame: usize) -> Vec<f64> {
+    let t = heat.frames.get(frame).map(Vec::as_slice).unwrap_or_default();
+    (0..nodes)
+        .map(|i| {
+            u32::try_from(i + 1).ok().and_then(|label| index.get(&label)).and_then(|&k| t.get(k)).map_or(f64::NAN, |&tk| celsius(tk))
+        })
+        .collect()
+}
+
+/// `(min, max)` of the finite values, or `None`.
+fn finite_min_max(values: &[f64]) -> Option<(f64, f64)> {
+    values
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite())
+        .fold(None, |acc, t| Some(acc.map_or((t, t), |(lo, hi): (f64, f64)| (lo.min(t), hi.max(t)))))
+}
+
+/// The volume weights `∫ N_j dV` of one element's nodes on its straight-sided corner geometry:
+/// `V/4` per corner of a linear tetrahedron; `−V/20` per corner and `V/5` per mid-side node of a
+/// quadratic one. `None` for any other element.
+fn nodal_volume_weights(kind: ElementKind, xyz: &[[f64; 3]]) -> Option<Vec<f64>> {
+    let (a, b, c, d) = (xyz.first()?, xyz.get(1)?, xyz.get(2)?, xyz.get(3)?);
+    let e = |p: &[f64; 3]| [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+    let (u, v, w) = (e(b), e(c), e(d));
+    let det = u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0]);
+    let volume = det.abs() / 6.0;
+    match kind {
+        ElementKind::Tet4 => Some(vec![volume / 4.0; 4]),
+        ElementKind::Tet10 => Some((0..10).map(|k| if k < 4 { -volume / 20.0 } else { volume / 5.0 }).collect()),
+        _ => None,
+    }
+}
+
+/// The rate of heat being stored at the end of a transient solve, `Σ ρ c ∫ Ṫ dV` (W), with `Ṫ`
+/// the change over the last frame interval (`None` when it cannot be measured).
+fn stored_heat_rate(qmesh: &fieldcraft_mesh::tet::QualityMesh, layout: &BodyLayout, previous: &[f64], last: &[f64], dt: f64) -> Option<f64> {
+    if !(dt.is_finite() && dt > 0.0) {
+        return None;
+    }
+    let mut total = 0.0;
+    for (e, conn) in qmesh.elements.iter().enumerate() {
+        let m = layout.material_of_element(e)?;
+        let rho_c = m.density_kg_m3? * m.specific_heat_j_kg_k?;
+        let xyz: Vec<[f64; 3]> = conn.iter().map(|&n| qmesh.points.get(n as usize).copied()).collect::<Option<_>>()?;
+        let weights = nodal_volume_weights(qmesh.kind, &xyz)?;
+        for (&n, w) in conn.iter().zip(weights) {
+            let (t1, t0) = (last.get(n as usize)?, previous.get(n as usize)?);
+            let rate = (t1 - t0) / dt;
+            if rate.is_finite() {
+                total += rho_c * w * rate;
+            }
+        }
+    }
+    Some(total)
+}
+
+/// The surface frame of one solved time: zero displacements and `temperature`, plus the heat
+/// flux when `flux` is given (the last frame).
+fn transient_frame(surface: &SurfaceMesh, time_s: f64, temperature_c: &[f64], flux: Option<&[[f64; 3]]>) -> SurfaceFrame {
+    let temperature: Vec<f32> =
+        surface.mesh_node.iter().map(|&n| temperature_c.get(n as usize).copied().unwrap_or(f64::NAN) as f32).collect();
+    let mut fields = vec![scalar_field(FIELD_TEMPERATURE, "C", FieldLocation::Node, temperature)];
+    if let Some(flux) = flux {
+        let q: Vec<[f64; 3]> = surface.mesh_node.iter().map(|&n| flux.get(n as usize).copied().unwrap_or_default()).collect();
+        let comp = |c: usize| q.iter().map(|v| v[c] as f32).collect::<Vec<f32>>();
+        fields.push(scalar_field(FIELD_HEAT_FLUX_MAG, "W/m^2", FieldLocation::Node, q.iter().map(|v| vec3_norm(*v) as f32).collect()));
+        fields.push(scalar_field(FIELD_HEAT_FLUX_X, "W/m^2", FieldLocation::Node, comp(0)));
+        fields.push(scalar_field(FIELD_HEAT_FLUX_Y, "W/m^2", FieldLocation::Node, comp(1)));
+        fields.push(scalar_field(FIELD_HEAT_FLUX_Z, "W/m^2", FieldLocation::Node, comp(2)));
+    }
+    SurfaceFrame {
+        label: transient_label(time_s),
+        displacements_m: vec![[0.0; 3]; surface.mesh_node.len()],
+        max_displacement_m: 0.0,
+        fields,
+    }
+}
+
+/// `t = 12.00 s`: the label of a frame at `time_s`.
+pub fn transient_label(time_s: f64) -> String {
+    format!("t = {time_s:.2} s")
+}
+
+/// Solve a prepared transient thermal study.
+pub fn solve_transient_thermal_job(
+    job: &WireJob,
+    prepared: Prepared,
+    settings: &TransientSettings,
+    progress: ProgressSink<'_>,
+) -> Result<SolveOutput, WorkerError> {
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
+    progress(WireStage::Solving, "Solving transient heat conduction", 0.55);
+    let solve_start = Instant::now();
+    let (limits, threads) = solver_limits(job);
+    let heat = fieldcraft_parallel::with_threads(threads, || solve_heat(&model, Some(TRANSIENT_THERMAL_STEP), &limits))?;
+    let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
+    warnings.extend(heat.warnings.iter().cloned());
+    surface_tie_warnings(&mut warnings, &tie_names);
+    if heat.frames.is_empty() || heat.frames.len() != heat.times.len() {
+        return Err(WorkerError::Internal(format!(
+            "the transient heat solve returned {} frames for {} times",
+            heat.frames.len(),
+            heat.times.len()
+        )));
+    }
+
+    progress(WireStage::RecoveringStress, "Recovering temperatures and heat flux", 0.85);
+    let n = qmesh.points.len();
+    let index = label_index(&heat.nodes);
+    let frames_c: Vec<Vec<f64>> = (0..heat.frames.len()).map(|k| frame_celsius(n, &heat, &index, k)).collect();
+    let history: Vec<WireTimeTempPoint> = heat
+        .times
+        .iter()
+        .zip(&frames_c)
+        .map(|(&time_s, t)| {
+            let (lo, hi) = finite_min_max(t).unwrap_or((f64::NAN, f64::NAN));
+            WireTimeTempPoint { time_s, min_temperature_c: lo, max_temperature_c: hi }
+        })
+        .collect();
+
+    // The final time: temperature, flux and the heat balance with the heat being stored.
+    let nodal = NodalHeat::new(n, &heat);
+    let mut thermal = thermal_summary(&heat, &nodal, None);
+    let last = frames_c.len().saturating_sub(1);
+    let stored = match (frames_c.get(last.saturating_sub(1)), frames_c.get(last), heat.times.get(last.saturating_sub(1)), heat.times.get(last)) {
+        (Some(prev), Some(end), Some(t0), Some(t1)) if last > 0 => stored_heat_rate(&qmesh, &layout, prev, end, t1 - t0),
+        _ => None,
+    };
+    if let Some(stored) = stored {
+        let gross_applied: f64 = heat.loads.iter().map(|l| l.heat.abs()).sum();
+        let gross_reaction: f64 = heat.reaction.iter().map(|r| r.abs()).sum();
+        let scale = gross_applied.max(gross_reaction).max(stored.abs()).max(MIN_HEAT_SCALE_W);
+        thermal.heat_balance_error_rel = (heat.applied_total + heat.reaction_total - stored).abs() / scale;
+    }
+    let (min_c, max_c) = (thermal.min_temperature_c, thermal.max_temperature_c);
+
+    let surface = SurfaceMesh::new(&qmesh);
+    let picks = crate::nonlinear::thin_indices(frames_c.len(), MAX_TRANSIENT_FRAMES);
+    let mut frames = Vec::with_capacity(picks.len());
+    for k in picks {
+        let (Some(t), Some(&time_s)) = (frames_c.get(k), heat.times.get(k)) else { continue };
+        let flux = (k == last).then_some(nodal.flux.as_slice());
+        frames.push(transient_frame(&surface, time_s, t, flux));
+    }
+    let surface_field = surface.into_field(&layout.faces, frames);
+    let volume_vtu = if job.export_volume_vtu {
+        Some(vtu::thermal_volume_vtu(&qmesh, &nodal.temperature_c, &nodal.flux, None, &layout.cell_body_ids())?)
+    } else {
+        None
+    };
+    let mut body_summaries = count_body_summaries(&layout);
+    add_body_temperatures(&mut body_summaries, &layout, &nodal);
+
+    let summary = WireResultSummary {
+        protocol_version: PROTOCOL_VERSION,
+        job_id: job.job_id.clone(),
+        study_id: job.study_id.clone(),
+        node_count: n,
+        element_count: qmesh.elements.len(),
+        dof_count: heat.stats.dofs,
+        equation_count: heat.stats.equations,
+        factor_entries: heat.stats.factor_entries,
+        mesh_volume_m3: qmesh.report.volume,
+        cad_volume_error_rel,
+        min_scaled_jacobian: qmesh.report.output.min_scaled_jacobian,
+        straightened_edges: qmesh.report.straightened,
+        unsnapped_vertices: qmesh.report.unsnapped,
+        max_displacement_m: 0.0,
+        max_von_mises_pa: 0.0,
+        min_safety_factor: None,
+        applied_force_n: [0.0; 3],
+        reaction_force_n: [0.0; 3],
+        equilibrium_error_rel: 0.0,
+        strain_energy_j: 0.0,
+        mesh_elapsed_ms,
+        solve_elapsed_ms,
+        warnings,
+        surface_field_file: Some("surface_field.bin".into()),
+        surface_max_von_mises_pa: 0.0,
+        stress_is_nodal_averaged: false,
+        worker_fingerprint: worker_info().cache_fingerprint(),
+        mesh_quality: Some(diagnostics::mesh_quality(&qmesh)),
+        stress_jump: None,
+        // Set once `results/mesh.vtu` is on disk (`run_job_folder`).
+        volume_vtu_file: None,
+        modal: None,
+        buckling: None,
+        body_summaries,
+        thermal: Some(thermal),
+        nonlinear: None,
+        transient_thermal: Some(WireTransientThermalSummary {
+            end_time_s: settings.end_time_s,
+            dt_s: settings.dt_s,
+            initial_temp_c: settings.initial_temp_c,
+            step_count: settings.increments(),
+            min_temperature_c: min_c,
+            max_temperature_c: max_c,
+            history,
+        }),
+        harmonic: None,
+    };
+    Ok(SolveOutput { summary, surface_field, volume_vtu })
+}
+
 // ---------------------------------------------------------------- oracles (self-test Gate 9)
 
 /// Slab length (m) along X; every thermal oracle bar is `100 × 10 × 10 mm`.
@@ -482,6 +826,7 @@ pub fn thermal_copper() -> WireMaterial {
         thermal_expansion_1_k: Some(17e-6),
         reference_temp_c: None,
         hardening_modulus_pa: None,
+        specific_heat_j_kg_k: None,
     }
 }
 
@@ -765,6 +1110,161 @@ pub fn flux_only_refused_oracle() -> OracleResult<Vec<Check>> {
         // Refused before meshing: far quicker than a mesh of the slab.
         Check::at_most("flux-only refusal time (ms, before meshing)", elapsed_ms, 50.0),
     ])
+}
+
+// ---------------------------------------------------------------- transient oracles (Gate 11)
+
+/// Copper's specific heat (J/kg·K) of the transient oracles.
+pub const COPPER_CP: f64 = 385.0;
+/// Copper's density (kg/m³) of the transient oracles.
+pub const COPPER_RHO: f64 = 8960.0;
+/// Edge (m) of the transient oracle cube (`10 × 10 × 10 mm`).
+pub const CUBE_L_M: f64 = 0.01;
+/// Film coefficient (W/m²·K) and ambient (°C) of the cooling cube.
+pub const CUBE_FILM: f64 = 50.0;
+pub const CUBE_AMBIENT_C: f64 = 20.0;
+/// Initial temperature (°C) of the cooling cube.
+pub const CUBE_T0_C: f64 = 100.0;
+/// End time and time step (s) of the cooling cube (Crank–Nicolson).
+pub const CUBE_END_S: f64 = 120.0;
+pub const CUBE_DT_S: f64 = 2.0;
+/// Mesh size (m) of the cube.
+const CUBE_MESH_M: f64 = 0.0025;
+
+/// Copper that stores heat (`c_p = 385 J/kg·K`).
+pub fn transient_copper() -> WireMaterial {
+    WireMaterial { specific_heat_j_kg_k: Some(COPPER_CP), ..thermal_copper() }
+}
+
+/// The `10 mm` copper cube as a transient thermal study.
+pub fn cube_job(id: &str, settings: TransientSettings, loads: Vec<WireLoad>) -> WireJob {
+    let l = CUBE_L_M * 1e3;
+    let mut job = oracles::job(id, build_box_geometry_mm(l, l, l), oracles::mesh(CUBE_MESH_M), Vec::new(), loads);
+    job.material = transient_copper();
+    job.analysis = WireAnalysisType::TransientThermal {
+        end_time_s: settings.end_time_s,
+        dt_s: settings.dt_s,
+        initial_temp_c: settings.initial_temp_c,
+        theta: settings.theta,
+    };
+    job
+}
+
+/// The cube at `100 °C` cooling by convection (`h = 50`, `20 °C`) on all six faces for `120 s`,
+/// Crank–Nicolson with `Δt = 2 s`.
+pub fn cooling_cube_job() -> WireJob {
+    cube_job(
+        "oracle-transient-cooling-cube",
+        TransientSettings { end_time_s: CUBE_END_S, dt_s: CUBE_DT_S, initial_temp_c: CUBE_T0_C, theta: 0.5 },
+        vec![convection("Air", &["X_MIN", "X_MAX", "Y_MIN", "Y_MAX", "Z_MIN", "Z_MAX"], CUBE_FILM, CUBE_AMBIENT_C)],
+    )
+}
+
+/// Lumped time constant `τ = ρ c V / (h A)` (s) of the cooling cube.
+pub fn cube_time_constant_s() -> f64 {
+    let volume = CUBE_L_M.powi(3);
+    let area = 6.0 * CUBE_L_M * CUBE_L_M;
+    COPPER_RHO * COPPER_CP * volume / (CUBE_FILM * area)
+}
+
+/// Lumped-capacitance temperature `T∞ + (T₀ − T∞) e^{−t/τ}` (°C) of the cooling cube at `t`.
+pub fn cube_lumped_c(t: f64) -> f64 {
+    CUBE_AMBIENT_C + (CUBE_T0_C - CUBE_AMBIENT_C) * (-t / cube_time_constant_s()).exp()
+}
+
+fn transient_of(out: &SolveOutput) -> OracleResult<&WireTransientThermalSummary> {
+    out.summary.transient_thermal.as_ref().ok_or_else(|| "a transient solve returned no transient summary".into())
+}
+
+/// Frame `k`'s `temperature` range of a surface field.
+fn frame_temperature(surface: &WireSurfaceField, k: usize) -> OracleResult<(f64, f64)> {
+    let f = surface.field(k, FIELD_TEMPERATURE).ok_or_else(|| format!("frame {k} has no temperature"))?;
+    Ok((f64::from(f.min_val), f64::from(f.max_val)))
+}
+
+/// Lumped-capacitance cooling (`Bi = h L / (6 k) ≈ 2e-4`): the end temperature against
+/// `T∞ + (T₀ − T∞) e^{−t/τ}`, `τ = 114.99 s`, the history at mid-time, and the first and last
+/// surface frames.
+pub fn cooling_cube_oracle() -> OracleResult<Vec<Check>> {
+    let out = solve(&cooling_cube_job())?;
+    let tr = transient_of(&out)?;
+    let t_end = cube_lumped_c(CUBE_END_S);
+    let mid = tr.history.iter().find(|p| (p.time_s - 60.0).abs() < 1e-9).ok_or("no history point at t = 60 s")?;
+    let frames = &out.surface_field.frames;
+    let last = frames.len().saturating_sub(1);
+    let (first_lo, first_hi) = frame_temperature(&out.surface_field, 0)?;
+    let (last_lo, last_hi) = frame_temperature(&out.surface_field, last)?;
+    let labels_ok = frames.first().is_some_and(|f| f.label == transient_label(0.0))
+        && frames.last().is_some_and(|f| f.label == transient_label(CUBE_END_S));
+    let heat = thermal_of(&out)?;
+    // At the end the cube loses h A (T − T∞) and stores the same.
+    let loss = CUBE_FILM * 6.0 * CUBE_L_M * CUBE_L_M * (t_end - CUBE_AMBIENT_C);
+    Ok(vec![
+        Check::new("cooling cube T(120 s) max (°C) vs lumped", tr.max_temperature_c, t_end, 5e-3),
+        Check::new("cooling cube T(120 s) min (°C) vs lumped", tr.min_temperature_c, t_end, 5e-3),
+        Check::new("cooling cube T(60 s) (°C) vs lumped", mid.max_temperature_c, cube_lumped_c(60.0), 5e-3),
+        Check::new("cooling cube time steps", tr.step_count as f64, CUBE_END_S / CUBE_DT_S, 0.0),
+        Check::new("cooling cube history points (t = 0 and every step)", tr.history.len() as f64, CUBE_END_S / CUBE_DT_S + 1.0, 0.0),
+        Check::new("cooling cube heat out at 120 s (W) vs h A (T − T∞)", heat.total_heat_out_w, loss, 5e-3),
+        Check::at_most("cooling cube heat balance error (with storage)", heat.heat_balance_error_rel, 0.02),
+        Check::new("FXSF frames (61 times thinned to 32)", frames.len() as f64, MAX_TRANSIENT_FRAMES as f64, 0.0),
+        Check::new("FXSF frame 0 min temperature (°C)", first_lo, CUBE_T0_C, 1e-6),
+        Check::new("FXSF frame 0 max temperature (°C)", first_hi, CUBE_T0_C, 1e-6),
+        Check::new("FXSF last frame min temperature (°C) vs lumped", last_lo, t_end, 5e-3),
+        Check::new("FXSF last frame max temperature (°C) vs lumped", last_hi, t_end, 5e-3),
+        Check::new("FXSF first/last labels t = 0.00 s / t = 120.00 s", f64::from(u8::from(labels_ok)), 1.0, 0.0),
+    ])
+}
+
+/// Heat generation in the insulated cube (no convection, no prescribed temperature).
+pub fn insulated_generation_job() -> WireJob {
+    cube_job(
+        "oracle-transient-insulated-generation",
+        TransientSettings { end_time_s: 60.0, dt_s: 5.0, initial_temp_c: 20.0, theta: 1.0 },
+        vec![heat_generation("Joule heating", 1e6)],
+    )
+}
+
+/// Insulated generation heats uniformly: `T(t) = T₀ + q‴ t / (ρ c)` (no sink is needed).
+pub fn insulated_generation_oracle() -> OracleResult<Vec<Check>> {
+    let out = solve(&insulated_generation_job())?;
+    let tr = transient_of(&out)?;
+    let expected = 20.0 + 1e6 * 60.0 / (COPPER_RHO * COPPER_CP);
+    let heat = thermal_of(&out)?;
+    Ok(vec![
+        Check::new("insulated generation T(60 s) max (°C) vs T₀ + q‴t/(ρc)", tr.max_temperature_c, expected, 1e-3),
+        Check::new("insulated generation T(60 s) min (°C) vs T₀ + q‴t/(ρc)", tr.min_temperature_c, expected, 1e-3),
+        Check::at_most("insulated generation heat balance error (with storage)", heat.heat_balance_error_rel, 1e-3),
+    ])
+}
+
+/// A transient study whose material has no specific heat (or density) is refused.
+pub fn transient_refusal_oracle() -> OracleResult<Vec<Check>> {
+    let code = |job: &WireJob| -> OracleResult<WireErrorCode> {
+        match solve(job) {
+            Ok(_) => Err(format!("{} solved although it is invalid", job.job_id).into()),
+            Err(e) => Ok(e.downcast::<WorkerError>().map_err(|e| format!("not a worker error: {e}"))?.to_wire().code),
+        }
+    };
+    let mut job = cooling_cube_job();
+    job.material.specific_heat_j_kg_k = None;
+    let no_cp = code(&job)? == WireErrorCode::InvalidInput;
+    let mut job = cooling_cube_job();
+    job.material.density_kg_m3 = None;
+    let no_rho = code(&job)? == WireErrorCode::InvalidInput;
+    Ok(vec![
+        Check::new("transient study without specific heat refused (invalid input)", f64::from(u8::from(no_cp)), 1.0, 0.0),
+        Check::new("transient study without density refused (invalid input)", f64::from(u8::from(no_rho)), 1.0, 0.0),
+    ])
+}
+
+/// The transient thermal oracles `fea-worker self-test` runs (Gate 11).
+pub fn all_transient_oracles() -> Vec<(&'static str, oracles::Oracle)> {
+    vec![
+        ("Lumped-capacitance cooling cube, Crank–Nicolson (τ = ρcV/hA)", cooling_cube_oracle),
+        ("Insulated cube with generation heats uniformly (no sink needed)", insulated_generation_oracle),
+        ("Transient study without specific heat or density refused", transient_refusal_oracle),
+    ]
 }
 
 /// The thermal oracles `fea-worker self-test` runs (Gate 9).
@@ -1086,6 +1586,131 @@ mod tests {
         let peak = vm.iter().copied().fold(0.0, f64::max);
         assert!((peak - 240e6).abs() < 240e3, "{peak}");
         assert!(!doc.contains("body_id"));
+    }
+
+    #[test]
+    fn cooling_cube_follows_the_lumped_exponential() {
+        assert!((cube_time_constant_s() - 114.986_666).abs() < 1e-3, "{}", cube_time_constant_s());
+        assert!((cube_lumped_c(120.0) - 48.174_78).abs() < 1e-4, "{}", cube_lumped_c(120.0));
+        assert_checks(&cooling_cube_oracle().expect("cooling cube"));
+    }
+
+    #[test]
+    fn insulated_generation_heats_without_a_sink() {
+        assert_checks(&insulated_generation_oracle().expect("insulated generation"));
+    }
+
+    #[test]
+    fn transient_frames_thin_and_carry_flux_last() {
+        let out = solve(&cooling_cube_job()).expect("solves");
+        let frames = &out.surface_field.frames;
+        assert_eq!(frames.len(), MAX_TRANSIENT_FRAMES);
+        let last = frames.len() - 1;
+        for (k, frame) in frames.iter().enumerate() {
+            assert!(frame.displacements_m.iter().all(|u| *u == [0.0; 3]));
+            assert_eq!(frame.max_displacement_m, 0.0);
+            let names: Vec<&str> = frame.fields.iter().map(|f| f.name.as_str()).collect();
+            if k == last {
+                assert_eq!(names, [FIELD_TEMPERATURE, FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z]);
+            } else {
+                assert_eq!(names, [FIELD_TEMPERATURE]);
+            }
+        }
+        // The frame times increase from 0 to the end and cooling never reverses.
+        let maxima: Vec<f32> = frames.iter().map(|f| f.fields[0].max_val).collect();
+        assert!(maxima.windows(2).all(|w| w[1] < w[0]), "{maxima:?}");
+        let s = &out.summary;
+        let tr = s.transient_thermal.as_ref().expect("transient summary");
+        assert!(tr.history.len() >= 60);
+        assert_eq!(tr.history.first().map(|p| p.time_s), Some(0.0));
+        assert_eq!(tr.history.last().map(|p| p.time_s), Some(CUBE_END_S));
+        assert!(tr.history.windows(2).all(|w| w[1].time_s > w[0].time_s));
+        assert_eq!((tr.end_time_s, tr.dt_s, tr.initial_temp_c), (CUBE_END_S, CUBE_DT_S, CUBE_T0_C));
+        let thermal = s.thermal.as_ref().expect("final thermal summary");
+        assert_eq!(thermal.max_temperature_c, tr.max_temperature_c);
+        assert!(thermal.max_heat_flux_w_m2 > 0.0);
+        assert!(s.body_summaries.is_empty());
+        assert!(s.harmonic.is_none() && s.nonlinear.is_none());
+        let bytes = out.surface_field.to_bytes().expect("encode");
+        assert_eq!(WireSurfaceField::from_bytes(&bytes).expect("FXSF"), out.surface_field);
+    }
+
+    #[test]
+    fn transient_inputs_are_checked() {
+        assert_checks(&transient_refusal_oracle().expect("refusals"));
+        for (material_edit, what) in [
+            (Box::new(|m: &mut WireMaterial| m.specific_heat_j_kg_k = None) as Box<dyn Fn(&mut WireMaterial)>, "specific heat"),
+            (Box::new(|m: &mut WireMaterial| m.specific_heat_j_kg_k = Some(-1.0)), "specific heat"),
+            (Box::new(|m: &mut WireMaterial| m.density_kg_m3 = None), "density"),
+            (Box::new(|m: &mut WireMaterial| m.conductivity_w_m_k = None), "thermal conductivity"),
+        ] {
+            let mut job = cooling_cube_job();
+            material_edit(&mut job.material);
+            let err = wire_error(&job);
+            assert_eq!(err.code, WireErrorCode::InvalidInput, "{what}");
+            assert!(err.hint.unwrap_or_default().contains(what), "{what}");
+        }
+        for (end, dt, t0, theta) in [
+            (0.0, 1.0, 20.0, 1.0),
+            (-10.0, 1.0, 20.0, 1.0),
+            (f64::NAN, 1.0, 20.0, 1.0),
+            (10.0, 0.0, 20.0, 1.0),
+            (10.0, 20.0, 20.0, 1.0),
+            (1001.0, 1.0, 20.0, 1.0),
+            (10.0, 1.0, -300.0, 1.0),
+            (10.0, 1.0, 20.0, 0.4),
+            (10.0, 1.0, 20.0, 1.1),
+            (10.0, 1.0, 20.0, f64::NAN),
+        ] {
+            let mut job = cooling_cube_job();
+            job.analysis = WireAnalysisType::TransientThermal { end_time_s: end, dt_s: dt, initial_temp_c: t0, theta };
+            let err = wire_error(&job);
+            assert_eq!(err.code, WireErrorCode::InvalidInput, "{end} {dt} {t0} {theta}");
+            assert_eq!(err.owner.as_deref(), Some("analysis"));
+        }
+        // Exactly 1000 steps is allowed.
+        let s = TransientSettings { end_time_s: 1000.0, dt_s: 1.0, initial_temp_c: 20.0, theta: 1.0 };
+        assert!(s.validate().is_ok());
+        assert_eq!(s.increments(), 1000);
+    }
+
+    #[test]
+    fn fieldcraft_thermal_carries_the_specific_heat_only_when_transient() {
+        let m = transient_copper();
+        let steady = fieldcraft_thermal(&WireAnalysisType::Thermal, &m).expect("steady");
+        assert_eq!(steady.specific_heat, None);
+        let tr = WireAnalysisType::TransientThermal { end_time_s: 1.0, dt_s: 0.1, initial_temp_c: 20.0, theta: 1.0 };
+        let transient = fieldcraft_thermal(&tr, &m).expect("transient");
+        assert_eq!(transient.specific_heat, Some(COPPER_CP));
+        assert_eq!(transient.expansion, None);
+        let settings = TransientSettings { end_time_s: 120.0, dt_s: 2.0, initial_temp_c: 100.0, theta: 0.5 };
+        let t = settings.transient();
+        assert_eq!((t.end_time, t.increment, t.theta), (120.0, 2.0, 0.5));
+        assert!((t.initial_temperature - 373.15).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tied_transient_assembly_reports_each_body_and_the_vtu() {
+        let mut job = tied_conduction_job();
+        for body in &mut job.bodies {
+            body.material.specific_heat_j_kg_k = Some(450.0);
+            if body.material.density_kg_m3.is_none() {
+                body.material.density_kg_m3 = Some(7850.0);
+            }
+        }
+        job.analysis = WireAnalysisType::TransientThermal { end_time_s: 20.0, dt_s: 1.0, initial_temp_c: 20.0, theta: 1.0 };
+        job.export_volume_vtu = true;
+        let (summary, doc) = run_folder(&job, "transient");
+        let tr = summary.transient_thermal.as_ref().expect("transient");
+        assert_eq!(tr.step_count, 20);
+        assert!(summary.thermal.is_some());
+        assert_eq!(summary.body_summaries.len(), 2);
+        let steel = summary.body_summaries.iter().find(|b| b.id == "Steel").expect("steel");
+        // The steel end is held at 100 °C; heat has not yet crossed to the copper's held 20 °C end.
+        assert!((steel.max_temperature_c.unwrap_or(f64::NAN) - 100.0).abs() < 1e-6);
+        assert!(doc.contains("<PointData Vectors=\"HeatFlux_W_m2\" Scalars=\"Temperature_C\">"));
+        let t = vtu_array(&doc, "Temperature_C");
+        assert!(t.iter().all(|t| (19.999..=100.001).contains(t)), "{:?}", t.iter().copied().fold(f64::NAN, f64::max));
     }
 
     #[test]

@@ -119,6 +119,51 @@ pub enum WireAnalysisType {
         #[serde(default)]
         line_search: bool,
     },
+    /// Transient heat conduction from a uniform initial temperature, integrated by the
+    /// generalized trapezoidal (θ) method with fixed time increments (Phase 4C).
+    TransientThermal {
+        /// End time of the study in seconds.
+        end_time_s: f64,
+        /// Time increment in seconds.
+        dt_s: f64,
+        /// Uniform initial temperature in degrees Celsius.
+        #[serde(default = "default_reference_temp_c")]
+        initial_temp_c: f64,
+        /// θ of the integration: `1.0` backward Euler, `0.5` Crank–Nicolson (`0.5..=1.0`).
+        #[serde(default = "default_theta")]
+        theta: f64,
+    },
+    /// Steady-state harmonic (frequency response) sweep of the mechanical loads (Phase 4C).
+    Harmonic {
+        /// First frequency of the sweep in Hz.
+        start_hz: f64,
+        /// Last frequency of the sweep in Hz.
+        stop_hz: f64,
+        /// Number of frequencies in the sweep.
+        #[serde(default = "default_harmonic_points")]
+        points: u32,
+        /// Modal damping ratio ζ (applied as the structural loss factor `η = 2 ζ`).
+        #[serde(default = "default_damping_ratio")]
+        damping_ratio: f64,
+        /// Space the frequencies evenly in their logarithm instead of linearly.
+        #[serde(default)]
+        log_spacing: bool,
+    },
+}
+
+/// Default θ of a transient thermal study (backward Euler).
+pub fn default_theta() -> f64 {
+    1.0
+}
+
+/// Default number of frequencies of a harmonic sweep.
+pub fn default_harmonic_points() -> u32 {
+    25
+}
+
+/// Default damping ratio ζ of a harmonic study.
+pub fn default_damping_ratio() -> f64 {
+    0.02
 }
 
 /// Default first load increment of a nonlinear static study (fraction of the full load).
@@ -159,9 +204,20 @@ impl WireAnalysisType {
         matches!(self, Self::ThermalStress { .. })
     }
 
-    /// `true` when the study solves a temperature field (thermal or thermal stress).
+    /// `true` for [`WireAnalysisType::TransientThermal`] (Phase 4C).
+    pub fn is_transient_thermal(&self) -> bool {
+        matches!(self, Self::TransientThermal { .. })
+    }
+
+    /// `true` for [`WireAnalysisType::Harmonic`] (Phase 4C).
+    pub fn is_harmonic(&self) -> bool {
+        matches!(self, Self::Harmonic { .. })
+    }
+
+    /// `true` when the study solves a temperature field (thermal, thermal stress or transient
+    /// thermal).
     pub fn uses_thermal(&self) -> bool {
-        self.is_thermal() || self.is_thermal_stress()
+        self.is_thermal() || self.is_thermal_stress() || self.is_transient_thermal()
     }
 
     /// `true` for [`WireAnalysisType::NonlinearStatic`] (Phase 4A).
@@ -179,9 +235,9 @@ impl WireAnalysisType {
         }
     }
 
-    /// `true` when the study solves displacements and stresses (every kind but pure thermal).
+    /// `true` when the study solves displacements (every kind but steady and transient thermal).
     pub fn uses_structural(&self) -> bool {
-        !self.is_thermal() || self.is_nonlinear()
+        !(self.is_thermal() || self.is_transient_thermal())
     }
 }
 
@@ -270,6 +326,9 @@ pub struct WireMaterial {
     /// `0.0` = perfectly plastic). Only nonlinear static studies use it; needs `yield_pa`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardening_modulus_pa: Option<f64>,
+    /// Specific heat capacity in J/(kg·K) (Phase 4C; transient thermal studies need it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specific_heat_j_kg_k: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -822,6 +881,58 @@ pub struct WireResultSummary {
     /// Nonlinear static results (Phase 4A); absent for every other analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonlinear: Option<WireNonlinearSummary>,
+    /// Transient thermal results (Phase 4C); absent for every other analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_thermal: Option<WireTransientThermalSummary>,
+    /// Harmonic frequency response results (Phase 4C); absent for every other analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harmonic: Option<WireHarmonicSummary>,
+}
+
+/// The temperature range at one solved time of a transient thermal study (Phase 4C).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireTimeTempPoint {
+    pub time_s: f64,
+    pub min_temperature_c: f64,
+    pub max_temperature_c: f64,
+}
+
+/// Transient thermal results block of [`WireResultSummary`] (Phase 4C).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireTransientThermalSummary {
+    pub end_time_s: f64,
+    pub dt_s: f64,
+    pub initial_temp_c: f64,
+    /// Number of time increments solved.
+    pub step_count: usize,
+    /// Temperature range at the end time.
+    pub min_temperature_c: f64,
+    pub max_temperature_c: f64,
+    /// One point per solved time, from `t = 0` to the end time.
+    pub history: Vec<WireTimeTempPoint>,
+}
+
+/// The peak response at one frequency of a harmonic sweep (Phase 4C).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireHarmonicPoint {
+    pub frequency_hz: f64,
+    /// Largest nodal complex displacement amplitude `|U|` in metres.
+    pub max_amplitude_m: f64,
+    /// Phase of the dominant component at the peak node, degrees in `[-180, 180]`.
+    pub phase_deg: f64,
+}
+
+/// Harmonic frequency response results block of [`WireResultSummary`] (Phase 4C).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireHarmonicSummary {
+    pub start_hz: f64,
+    pub stop_hz: f64,
+    pub damping_ratio: f64,
+    /// Frequency of the largest amplitude of the sweep.
+    pub peak_frequency_hz: f64,
+    pub peak_amplitude_m: f64,
+    /// One point per frequency of the sweep, in sweep order.
+    pub sweep: Vec<WireHarmonicPoint>,
 }
 
 /// One converged load increment of a nonlinear static solve (Phase 4A).

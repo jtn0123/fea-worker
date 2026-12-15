@@ -170,6 +170,8 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
         body_summaries: count_body_summaries(&layout),
         thermal: None,
         nonlinear: None,
+        transient_thermal: None,
+        harmonic: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu })
 }

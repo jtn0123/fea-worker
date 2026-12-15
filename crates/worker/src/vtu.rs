@@ -3,7 +3,9 @@
 //! stresses ([`volume_vtu`]); a modal study exports every peak-normalized mode shape
 //! ([`modal_volume_vtu`]); a thermal study exports its temperature and heat flux, plus the
 //! stresses of a thermal stress study ([`thermal_volume_vtu`]); a nonlinear static study adds
-//! its plastic strain and contact pressure ([`nonlinear_volume_vtu`]).
+//! its plastic strain and contact pressure ([`nonlinear_volume_vtu`]); a transient thermal study
+//! exports its final temperature and heat flux ([`thermal_volume_vtu`]); a harmonic study exports
+//! its peak frequency's response ([`harmonic_volume_vtu`]).
 //!
 //! # Node order
 //! FieldCraft's Tet10 node order is the four corners, then the mid-side nodes of edges
@@ -299,6 +301,44 @@ pub fn thermal_volume_vtu(
                 out.write_str("      </CellData>\n")?;
             }
             None => {}
+        }
+        Ok(())
+    })
+}
+
+/// The harmonic volume mesh as a VTK XML UnstructuredGrid document (SI metres).
+///
+/// `shape[i]` is the peak frequency's real response at the phase of its peak node and
+/// `amplitude[i]` the component amplitudes `|U_x|, |U_y|, |U_z|` at mesh node `i`. Point data:
+/// `Displacement` (vector, the default), `Amplitude_m` (`|U|`, the default scalar) and
+/// `ComponentAmplitude_m` (vector). A multi-body assembly (`body_ids` not empty) also has the
+/// cell data `body_id`.
+pub fn harmonic_volume_vtu(
+    qmesh: &QualityMesh,
+    shape: &[[f64; 3]],
+    amplitude: &[[f64; 3]],
+    body_ids: &[i32],
+) -> Result<String, WorkerError> {
+    check_body_ids(qmesh, body_ids)?;
+    let n = qmesh.points.len();
+    if shape.len() != n || amplitude.len() != n {
+        return Err(WorkerError::Internal(format!(
+            "{} response vectors and {} amplitudes for {n} nodes in mesh.vtu",
+            shape.len(),
+            amplitude.len()
+        )));
+    }
+    let magnitude: Vec<[f64; 1]> = amplitude.iter().map(|a| [(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()]).collect();
+    document(qmesh, |out| {
+        out.write_str("      <PointData Vectors=\"Displacement\" Scalars=\"Amplitude_m\">\n")?;
+        float_array(out, Some("Displacement"), shape)?;
+        float_array(out, Some("Amplitude_m"), &magnitude)?;
+        float_array(out, Some("ComponentAmplitude_m"), amplitude)?;
+        out.write_str("      </PointData>\n")?;
+        if !body_ids.is_empty() {
+            out.write_str("      <CellData Scalars=\"body_id\">\n")?;
+            body_id_array(out, body_ids)?;
+            out.write_str("      </CellData>\n")?;
         }
         Ok(())
     })

@@ -3,6 +3,7 @@ mod buckle;
 mod diagnostics;
 mod errors;
 mod face_area;
+mod harmonic;
 mod modal;
 mod nonlinear;
 mod oracles;
@@ -133,8 +134,10 @@ fn active_loads(job: &WireJob) -> Vec<&WireLoad> {
                 !l.is_thermal()
             }
             WireAnalysisType::Modal { .. } => false,
-            WireAnalysisType::Thermal => l.is_thermal(),
+            WireAnalysisType::Thermal | WireAnalysisType::TransientThermal { .. } => l.is_thermal(),
             WireAnalysisType::ThermalStress { .. } => true,
+            // A spin speed does not vary harmonically: only the mechanical loads that can.
+            WireAnalysisType::Harmonic { .. } => harmonic::is_harmonic_load(l),
         })
         .collect()
 }
@@ -145,12 +148,13 @@ fn active_constraints(job: &WireJob) -> Vec<&WireConstraint> {
     job.constraints
         .iter()
         .filter(|c| match job.analysis {
-            WireAnalysisType::Thermal => c.is_thermal(),
+            WireAnalysisType::Thermal | WireAnalysisType::TransientThermal { .. } => c.is_thermal(),
             WireAnalysisType::ThermalStress { .. } => true,
             WireAnalysisType::Static
             | WireAnalysisType::Modal { .. }
             | WireAnalysisType::Buckle { .. }
-            | WireAnalysisType::NonlinearStatic { .. } => !c.is_thermal(),
+            | WireAnalysisType::NonlinearStatic { .. }
+            | WireAnalysisType::Harmonic { .. } => !c.is_thermal(),
         })
         .collect()
 }
@@ -164,6 +168,8 @@ fn analysis_name(analysis: &WireAnalysisType) -> &'static str {
         WireAnalysisType::Thermal => "steady thermal",
         WireAnalysisType::ThermalStress { .. } => "thermal stress",
         WireAnalysisType::NonlinearStatic { .. } => "nonlinear static",
+        WireAnalysisType::TransientThermal { .. } => "transient thermal",
+        WireAnalysisType::Harmonic { .. } => "harmonic",
     }
 }
 
@@ -613,6 +619,10 @@ const BUCKLE_STEP: &str = "Buckle";
 const THERMAL_STEP: &str = "thermal";
 /// Name of the FieldCraft coupled temperature–displacement step of a thermal-stress study.
 const THERMAL_STRESS_STEP: &str = "thermal_stress";
+/// Name of the FieldCraft transient heat transfer step of a transient thermal study.
+const TRANSIENT_THERMAL_STEP: &str = "transient_thermal";
+/// Name of the FieldCraft harmonic step of a harmonic (frequency response) study.
+const HARMONIC_STEP: &str = "harmonic";
 
 /// A validated job's volume mesh and its supported (and, for a static or buckling study, loaded) model.
 struct Prepared {
@@ -642,6 +652,14 @@ impl SimBackend for FieldCraftBackend {
                 thermal::solve_thermal_stress_job(job, prepared, reference_temp_c, progress)
             }
             WireAnalysisType::NonlinearStatic { .. } => nonlinear::solve_nonlinear_job(job, prepared, progress),
+            WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } => {
+                let settings = thermal::TransientSettings { end_time_s, dt_s, initial_temp_c, theta };
+                thermal::solve_transient_thermal_job(job, prepared, &settings, progress)
+            }
+            WireAnalysisType::Harmonic { start_hz, stop_hz, points, damping_ratio, log_spacing } => {
+                let settings = harmonic::HarmonicSettings { start_hz, stop_hz, points, damping_ratio, log_spacing };
+                harmonic::solve_harmonic_job(job, prepared, &settings, progress)
+            }
         }
     }
 }
@@ -739,6 +757,18 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                 nonlinear::NONLINEAR_STEP,
                 nonlinear::procedure(nonlinear_geometry, initial_increment, max_increments, line_search),
             )]
+        }
+        WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } => {
+            // Like a steady study, but heat storage replaces the need for a temperature level.
+            let settings = thermal::TransientSettings { end_time_s, dt_s, initial_temp_c, theta };
+            thermal::validate_transient_thermal_job(job, &asm, &settings)?;
+            vec![(TRANSIENT_THERMAL_STEP, settings.procedure())]
+        }
+        WireAnalysisType::Harmonic { start_hz, stop_hz, points, damping_ratio, log_spacing } => {
+            // Inertia holds a free body at every frequency above zero, as in a modal study.
+            let settings = harmonic::HarmonicSettings { start_hz, stop_hz, points, damping_ratio, log_spacing };
+            harmonic::validate_harmonic_job(job, &asm, &settings)?;
+            vec![(HARMONIC_STEP, settings.procedure())]
         }
     };
     // Supports and loads a study does not apply (a modal study says so once, above).
@@ -1302,6 +1332,8 @@ fn static_results(
         body_summaries,
         thermal: None,
         nonlinear: None,
+        transient_thermal: None,
+        harmonic: None,
     };
 
     (summary, surface_field)
@@ -1853,6 +1885,7 @@ fn steel_no_poisson() -> WireMaterial {
         thermal_expansion_1_k: None,
         reference_temp_c: None,
         hardening_modulus_pa: None,
+        specific_heat_j_kg_k: None,
     }
 }
 
@@ -2222,6 +2255,20 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     // --- Gate 10: Phase 4A Nonlinear Static, Contact & Plasticity ---
     println!("=== Gate 10: Phase 4A Nonlinear Static, Contact & Plasticity vs Analytical Oracles ===");
     for (title, oracle) in nonlinear::all_nonlinear_oracles() {
+        let t0 = Instant::now();
+        let checks = oracle()?;
+        println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
+        for c in &checks {
+            println!("{}", c.line());
+        }
+        if let Some(bad) = checks.iter().find(|c| !c.passes()) {
+            return Err(format!("self-test failed: {title}: {}", bad.line().trim()).into());
+        }
+    }
+
+    // --- Gate 11: Phase 4C Transient Thermal & Harmonic Frequency Response ---
+    println!("=== Gate 11: Phase 4C Transient Thermal & Harmonic Response vs Analytical Oracles ===");
+    for (title, oracle) in thermal::all_transient_oracles().into_iter().chain(harmonic::all_harmonic_oracles()) {
         let t0 = Instant::now();
         let checks = oracle()?;
         println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);

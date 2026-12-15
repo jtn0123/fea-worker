@@ -70,6 +70,7 @@ fn golden_bundle() -> GoldenBundle {
             thermal_expansion_1_k: None,
             reference_temp_c: None,
             hardening_modulus_pa: None,
+            specific_heat_j_kg_k: None,
         },
         mesh: WireMeshSettings { target_size_m: Some(0.002), quadratic: true, max_tets: 500_000, layers_through_thickness: None, local_sizes: Vec::new() },
         constraints: vec![
@@ -132,6 +133,8 @@ fn golden_bundle() -> GoldenBundle {
         body_summaries: Vec::new(),
         thermal: None,
         nonlinear: None,
+        transient_thermal: None,
+        harmonic: None,
     };
     let error = WireError {
         protocol_version: PROTOCOL_VERSION,
@@ -703,4 +706,110 @@ fn phase_3c_bodies_ties_face_refs_and_suggestions_round_trip() {
     let parsed: WireSuggestTiesResponse = serde_json::from_str(&text).expect("response parses");
     assert_eq!(parsed, res);
     assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+}
+
+/// Phase 4C additions: the transient thermal and harmonic studies, the specific heat, and the
+/// two new summary blocks round-trip, take their defaults, and stay out of older requests.
+#[test]
+fn phase_4c_transient_thermal_and_harmonic_round_trip() {
+    // Both studies round-trip with their frozen tags.
+    let transient = WireAnalysisType::TransientThermal { end_time_s: 120.0, dt_s: 2.0, initial_temp_c: 100.0, theta: 0.5 };
+    let harmonic = WireAnalysisType::Harmonic { start_hz: 170.0, stop_hz: 250.0, points: 41, damping_ratio: 0.05, log_spacing: true };
+    for (analysis, kind) in [(transient.clone(), "transient_thermal"), (harmonic.clone(), "harmonic")] {
+        let mut job = golden_bundle().job;
+        job.analysis = analysis;
+        job.material.specific_heat_j_kg_k = Some(385.0);
+        let text = serde_json::to_string_pretty(&job).expect("job");
+        let parsed: WireJob = serde_json::from_str(&text).expect("job parses");
+        assert_eq!(parsed, job);
+        assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+        let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(v["analysis"]["kind"], kind);
+        assert_eq!(v["material"]["specific_heat_j_kg_k"], 385.0);
+    }
+    let v = serde_json::to_value(&transient).expect("transient");
+    assert_eq!(v, serde_json::json!({ "kind": "transient_thermal", "end_time_s": 120.0, "dt_s": 2.0, "initial_temp_c": 100.0, "theta": 0.5 }));
+    let v = serde_json::to_value(&harmonic).expect("harmonic");
+    assert_eq!(
+        v,
+        serde_json::json!({ "kind": "harmonic", "start_hz": 170.0, "stop_hz": 250.0, "points": 41, "damping_ratio": 0.05, "log_spacing": true })
+    );
+
+    // Defaults: initial 20 °C, θ = 1 (backward Euler), 25 points, ζ = 0.02, linear spacing.
+    let parsed: WireAnalysisType =
+        serde_json::from_value(serde_json::json!({ "kind": "transient_thermal", "end_time_s": 10.0, "dt_s": 1.0 })).expect("bare transient");
+    assert_eq!(parsed, WireAnalysisType::TransientThermal { end_time_s: 10.0, dt_s: 1.0, initial_temp_c: 20.0, theta: 1.0 });
+    let parsed: WireAnalysisType =
+        serde_json::from_value(serde_json::json!({ "kind": "harmonic", "start_hz": 10.0, "stop_hz": 100.0 })).expect("bare harmonic");
+    assert_eq!(parsed, WireAnalysisType::Harmonic { start_hz: 10.0, stop_hz: 100.0, points: 25, damping_ratio: 0.02, log_spacing: false });
+    assert_eq!((default_theta(), default_harmonic_points(), default_damping_ratio()), (1.0, 25, 0.02));
+    // The end time, time step and frequencies have no defaults.
+    assert!(serde_json::from_value::<WireAnalysisType>(serde_json::json!({ "kind": "transient_thermal", "dt_s": 1.0 })).is_err());
+    assert!(serde_json::from_value::<WireAnalysisType>(serde_json::json!({ "kind": "harmonic", "start_hz": 1.0 })).is_err());
+
+    // The helper truth table.
+    let reference = WireAnalysisType::ThermalStress { reference_temp_c: 20.0 };
+    let modal = WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None };
+    let buckle = WireAnalysisType::Buckle { modes: 4, shift: None };
+    let nonlinear = WireAnalysisType::nonlinear_default();
+    let table = [
+        (&WireAnalysisType::Static, false, false, false, true),
+        (&modal, false, false, false, true),
+        (&buckle, false, false, false, true),
+        (&WireAnalysisType::Thermal, false, false, true, false),
+        (&reference, false, false, true, true),
+        (&nonlinear, false, false, false, true),
+        (&transient, true, false, true, false),
+        (&harmonic, false, true, false, true),
+    ];
+    for (a, is_transient, is_harmonic, uses_thermal, uses_structural) in table {
+        assert_eq!(a.is_transient_thermal(), is_transient, "{a:?}");
+        assert_eq!(a.is_harmonic(), is_harmonic, "{a:?}");
+        assert_eq!(a.uses_thermal(), uses_thermal, "{a:?}");
+        assert_eq!(a.uses_structural(), uses_structural, "{a:?}");
+        assert!(!(a.is_thermal() && (is_transient || is_harmonic)));
+    }
+
+    // A material without a specific heat, and a summary without the new blocks, leave them out.
+    let base = golden_bundle();
+    let v = serde_json::to_value(&base.job).expect("job");
+    assert!(!v["material"].as_object().expect("material").contains_key("specific_heat_j_kg_k"));
+    let v = serde_json::to_value(&base.summary).expect("summary");
+    let obj = v.as_object().expect("summary");
+    assert!(!obj.contains_key("transient_thermal") && !obj.contains_key("harmonic"));
+
+    // Both summary blocks round-trip byte for byte.
+    let mut summary = base.summary;
+    summary.transient_thermal = Some(WireTransientThermalSummary {
+        end_time_s: 120.0,
+        dt_s: 2.0,
+        initial_temp_c: 100.0,
+        step_count: 60,
+        min_temperature_c: 48.17,
+        max_temperature_c: 48.18,
+        history: vec![
+            WireTimeTempPoint { time_s: 0.0, min_temperature_c: 100.0, max_temperature_c: 100.0 },
+            WireTimeTempPoint { time_s: 2.0, min_temperature_c: 98.6, max_temperature_c: 98.7 },
+        ],
+    });
+    summary.harmonic = Some(WireHarmonicSummary {
+        start_hz: 170.0,
+        stop_hz: 250.0,
+        damping_ratio: 0.05,
+        peak_frequency_hz: 204.0,
+        peak_amplitude_m: 2.6e-5,
+        sweep: vec![
+            WireHarmonicPoint { frequency_hz: 170.0, max_amplitude_m: 8.1e-6, phase_deg: -2.3 },
+            WireHarmonicPoint { frequency_hz: 204.0, max_amplitude_m: 2.6e-5, phase_deg: -90.0 },
+        ],
+    });
+    let text = serde_json::to_string_pretty(&summary).expect("summary");
+    let parsed: WireResultSummary = serde_json::from_str(&text).expect("summary parses");
+    assert_eq!(parsed, summary);
+    assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(v["transient_thermal"]["step_count"], 60);
+    assert_eq!(v["transient_thermal"]["history"][1]["time_s"], 2.0);
+    assert_eq!(v["harmonic"]["peak_frequency_hz"], 204.0);
+    assert_eq!(v["harmonic"]["sweep"][1]["phase_deg"], -90.0);
 }
