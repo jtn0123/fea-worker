@@ -101,6 +101,7 @@ pub fn job(id: &str, geometry: WireGeometry, mesh: WireMeshSettings, constraints
         constraints,
         loads,
         limits: WireLimits::default(),
+        export_volume_vtu: false,
     }
 }
 

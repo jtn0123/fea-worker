@@ -1,0 +1,237 @@
+//! Volumetric result export: a VTK XML UnstructuredGrid (`.vtu`, ASCII) of the whole solved
+//! mesh, for ParaView and other VTK readers.
+//!
+//! # Node order
+//! FieldCraft's Tet10 node order is the four corners, then the mid-side nodes of edges
+//! `0-1, 1-2, 2-0, 0-3, 1-3, 2-3` (`ElementKind::Tet10.edges()` and
+//! `fieldcraft_mesh::quality::jacobian::TET_EDGES`). VTK's `VTK_QUADRATIC_TETRA` (cell type 24)
+//! uses the same order, so [`FC_TO_VTK_TET10`] is the identity; it is kept explicit and checked
+//! by a test. Both number corners so `det(p1 - p0, p2 - p0, p3 - p0) > 0`.
+
+use std::fmt::Write;
+
+use fieldcraft_mesh::tet::QualityMesh;
+use fieldcraft_model::ElementKind;
+use fieldcraft_solver::StaticResult;
+
+use crate::errors::WorkerError;
+
+/// `VTK_TETRA`.
+pub const VTK_TETRA: u8 = 10;
+/// `VTK_QUADRATIC_TETRA`.
+pub const VTK_QUADRATIC_TETRA: u8 = 24;
+
+/// VTK slot `k` of a quadratic tetrahedron takes FieldCraft node `FC_TO_VTK_TET10[k]`.
+pub const FC_TO_VTK_TET10: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+/// VTK slot `k` of a linear tetrahedron takes FieldCraft node `FC_TO_VTK_TET4[k]`.
+pub const FC_TO_VTK_TET4: [usize; 4] = [0, 1, 2, 3];
+
+/// Write `v` in shortest round-trip scientific form, or `0` if it is not finite.
+fn num(out: &mut String, v: f64) -> std::fmt::Result {
+    if v.is_finite() { write!(out, "{v:e}") } else { out.write_char('0') }
+}
+
+fn open_array(out: &mut String, ty: &str, name: Option<&str>, components: usize) -> std::fmt::Result {
+    write!(out, "        <DataArray type=\"{ty}\"")?;
+    if let Some(name) = name {
+        write!(out, " Name=\"{name}\"")?;
+    }
+    if components > 1 {
+        write!(out, " NumberOfComponents=\"{components}\"")?;
+    }
+    out.write_str(" format=\"ascii\">\n")
+}
+
+fn close_array(out: &mut String) -> std::fmt::Result {
+    out.write_str("        </DataArray>\n")
+}
+
+/// One `Float64` array with one tuple per line.
+fn float_array<const N: usize>(out: &mut String, name: Option<&str>, values: &[[f64; N]]) -> std::fmt::Result {
+    open_array(out, "Float64", name, N)?;
+    for tuple in values {
+        out.write_str("          ")?;
+        for (k, &v) in tuple.iter().enumerate() {
+            if k > 0 {
+                out.write_char(' ')?;
+            }
+            num(out, v)?;
+        }
+        out.write_char('\n')?;
+    }
+    close_array(out)
+}
+
+/// The per-node and per-cell values of a solved mesh, in mesh order.
+struct VolumeFields {
+    displacement: Vec<[f64; 3]>,
+    von_mises_avg: Vec<[f64; 1]>,
+    principal_max: Vec<[f64; 1]>,
+    principal_min: Vec<[f64; 1]>,
+    elem_max_von_mises: Vec<[f64; 1]>,
+}
+
+fn volume_fields(qmesh: &QualityMesh, res: &StaticResult) -> VolumeFields {
+    let n = qmesh.points.len();
+    // Mesh node `i` is solver node label `i + 1`.
+    let mut solver_idx: Vec<Option<usize>> = vec![None; n];
+    for (k, &label) in res.nodes.iter().enumerate() {
+        if let Some(slot) = (label as usize).checked_sub(1).and_then(|i| solver_idx.get_mut(i)) {
+            *slot = Some(k);
+        }
+    }
+    let mut f = VolumeFields {
+        displacement: Vec::with_capacity(n),
+        von_mises_avg: Vec::with_capacity(n),
+        principal_max: Vec::with_capacity(n),
+        principal_min: Vec::with_capacity(n),
+        elem_max_von_mises: Vec::with_capacity(qmesh.elements.len()),
+    };
+    for idx in &solver_idx {
+        let u = idx.and_then(|k| res.displacement.get(k)).copied().unwrap_or_default();
+        let s = idx.and_then(|k| res.stress.get(k)).copied().unwrap_or_default();
+        let vm = idx.and_then(|k| res.von_mises.get(k)).copied().unwrap_or(0.0);
+        let [s1, _, s3] = fieldcraft_fem::principal(&s);
+        f.displacement.push(u);
+        f.von_mises_avg.push([vm]);
+        f.principal_max.push([s1]);
+        f.principal_min.push([s3]);
+    }
+    // Element label = mesh element index + 1; `res.elements` is sorted by label.
+    for i in 0..qmesh.elements.len() {
+        let es = u32::try_from(i + 1)
+            .ok()
+            .and_then(|label| res.elements.binary_search_by_key(&label, |e| e.label).ok())
+            .and_then(|at| res.elements.get(at));
+        let peak = es.map_or(0.0, |es| {
+            es.nodal.iter().map(fieldcraft_fem::von_mises).filter(|v| v.is_finite()).fold(0.0, f64::max)
+        });
+        f.elem_max_von_mises.push([peak]);
+    }
+    f
+}
+
+/// The VTK cell type and node map for a FieldCraft tetrahedron kind.
+fn cell_layout(kind: ElementKind) -> Result<(u8, &'static [usize]), WorkerError> {
+    match kind {
+        ElementKind::Tet10 => Ok((VTK_QUADRATIC_TETRA, &FC_TO_VTK_TET10)),
+        ElementKind::Tet4 => Ok((VTK_TETRA, &FC_TO_VTK_TET4)),
+        other => Err(WorkerError::Internal(format!("volume export does not support {} elements", other.name()))),
+    }
+}
+
+/// The solved volume mesh as a VTK XML UnstructuredGrid document (SI units: m, Pa).
+///
+/// Point data: `Displacement` (vector), `von_mises_avg_pa`, `principal_max_pa`,
+/// `principal_min_pa` (nodal averages). Cell data: `von_mises_elem_max_pa`, the largest von Mises
+/// stress at any node of the element's own (unaveraged) stress.
+pub fn volume_vtu(qmesh: &QualityMesh, res: &StaticResult) -> Result<String, WorkerError> {
+    let (cell_type, map) = cell_layout(qmesh.kind)?;
+    let mut connectivity = Vec::with_capacity(qmesh.elements.len() * map.len());
+    for (e, conn) in qmesh.elements.iter().enumerate() {
+        for &slot in map {
+            let node = conn.get(slot).copied().filter(|&n| (n as usize) < qmesh.points.len()).ok_or_else(|| {
+                WorkerError::Internal(format!("element {} has no valid node in slot {slot}", e + 1))
+            })?;
+            connectivity.push(node);
+        }
+    }
+    let fields = volume_fields(qmesh, res);
+    let mut out = String::new();
+    write_document(&mut out, qmesh, cell_type, map.len(), &connectivity, &fields)
+        .map_err(|e| WorkerError::Internal(format!("could not format mesh.vtu: {e}")))?;
+    Ok(out)
+}
+
+fn write_document(
+    out: &mut String,
+    qmesh: &QualityMesh,
+    cell_type: u8,
+    nodes_per_cell: usize,
+    connectivity: &[u32],
+    f: &VolumeFields,
+) -> std::fmt::Result {
+    let cells = qmesh.elements.len();
+    out.write_str("<?xml version=\"1.0\"?>\n")?;
+    out.write_str("<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n")?;
+    out.write_str("  <UnstructuredGrid>\n")?;
+    writeln!(out, "    <Piece NumberOfPoints=\"{}\" NumberOfCells=\"{cells}\">", qmesh.points.len())?;
+
+    out.write_str("      <PointData Vectors=\"Displacement\" Scalars=\"von_mises_avg_pa\">\n")?;
+    float_array(out, Some("Displacement"), &f.displacement)?;
+    float_array(out, Some("von_mises_avg_pa"), &f.von_mises_avg)?;
+    float_array(out, Some("principal_max_pa"), &f.principal_max)?;
+    float_array(out, Some("principal_min_pa"), &f.principal_min)?;
+    out.write_str("      </PointData>\n")?;
+
+    out.write_str("      <CellData Scalars=\"von_mises_elem_max_pa\">\n")?;
+    float_array(out, Some("von_mises_elem_max_pa"), &f.elem_max_von_mises)?;
+    out.write_str("      </CellData>\n")?;
+
+    out.write_str("      <Points>\n")?;
+    float_array(out, Some("Points"), &qmesh.points)?;
+    out.write_str("      </Points>\n")?;
+
+    out.write_str("      <Cells>\n")?;
+    open_array(out, "Int64", Some("connectivity"), 1)?;
+    for cell in connectivity.chunks(nodes_per_cell.max(1)) {
+        out.write_str("          ")?;
+        for (k, n) in cell.iter().enumerate() {
+            if k > 0 {
+                out.write_char(' ')?;
+            }
+            write!(out, "{n}")?;
+        }
+        out.write_char('\n')?;
+    }
+    close_array(out)?;
+    open_array(out, "Int64", Some("offsets"), 1)?;
+    for c in 1..=cells {
+        writeln!(out, "          {}", c * nodes_per_cell)?;
+    }
+    close_array(out)?;
+    open_array(out, "UInt8", Some("types"), 1)?;
+    for _ in 0..cells {
+        writeln!(out, "          {cell_type}")?;
+    }
+    close_array(out)?;
+    out.write_str("      </Cells>\n")?;
+
+    out.write_str("    </Piece>\n")?;
+    out.write_str("  </UnstructuredGrid>\n")?;
+    out.write_str("</VTKFile>\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The mid-side node of each edge of a `VTK_QUADRATIC_TETRA`, as `[corner, corner, mid-side]`
+    /// (VTK's `vtkQuadraticTetra`: points 4..9 on edges 0-1, 1-2, 2-0, 0-3, 1-3, 2-3).
+    const VTK_QUADRATIC_TETRA_EDGES: [[usize; 3]; 6] = [[0, 1, 4], [1, 2, 5], [2, 0, 6], [0, 3, 7], [1, 3, 8], [2, 3, 9]];
+
+    /// FieldCraft's Tet10 mid-side nodes sit on the same edges, in the same slots, as VTK's
+    /// quadratic tetrahedron, so the identity map renders curved elements correctly.
+    #[test]
+    fn fieldcraft_tet10_edges_map_onto_vtk_quadratic_tetra() {
+        let fc_edges = ElementKind::Tet10.edges();
+        assert_eq!(fc_edges.len(), VTK_QUADRATIC_TETRA_EDGES.len());
+        for (fc, vtk) in fc_edges.iter().zip(VTK_QUADRATIC_TETRA_EDGES) {
+            let mapped: Vec<usize> = vtk.iter().map(|&k| FC_TO_VTK_TET10[k]).collect();
+            assert_eq!(*fc, mapped.as_slice(), "FieldCraft edge {fc:?} vs VTK edge {vtk:?}");
+        }
+        assert_eq!(ElementKind::Tet10.node_count(), FC_TO_VTK_TET10.len());
+        assert_eq!(ElementKind::Tet4.node_count(), FC_TO_VTK_TET4.len());
+    }
+
+    #[test]
+    fn numbers_are_written_in_round_trip_form() {
+        let mut s = String::new();
+        for v in [0.0, 1e-5, 2.5e6, -3.25, f64::NAN, f64::INFINITY] {
+            num(&mut s, v).expect("format");
+            s.push(' ');
+        }
+        assert_eq!(s, "0e0 1e-5 2.5e6 -3.25e0 0 0 ");
+        assert_eq!("2.5e6".parse::<f64>().ok(), Some(2.5e6));
+    }
+}

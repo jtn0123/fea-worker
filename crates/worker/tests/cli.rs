@@ -66,6 +66,7 @@ fn box_job(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
             force_n: [1000.0, 0.0, 0.0],
         }],
         limits: WireLimits::default(),
+        export_volume_vtu: false,
     }
 }
 
@@ -131,6 +132,45 @@ fn run_streams_progress_and_writes_honest_summary() {
     assert!((summary.surface_max_von_mises_pa - 10e6).abs() / 10e6 < 1e-4);
     assert!(dir.join("results/surface_field.bin").exists());
     assert!(!dir.join("results/error.json").exists());
+    // Phase 2D: quality and stress-jump diagnostics always; the volume export only on request.
+    let quality = summary.mesh_quality.expect("mesh quality");
+    assert_eq!(quality.jacobian_bins.iter().sum::<usize>(), summary.element_count);
+    let jump = summary.stress_jump.expect("stress jump");
+    assert!(jump.max_jump_rel < 1e-3, "{jump:?}");
+    assert_eq!(summary.volume_vtu_file, None);
+    assert!(!dir.join("results/mesh.vtu").exists());
+}
+
+#[test]
+fn run_with_volume_export_writes_mesh_vtu() {
+    let dir = job_dir("volume-vtu");
+    let mut job = box_job("cli-vtu", vec![WireConstraint::Fixed { name: "Clamp".into(), face_names: vec!["X_MIN".into()] }]);
+    job.export_volume_vtu = true;
+    let request = serde_json::to_value(&job).expect("job");
+    assert_eq!(request["export_volume_vtu"], true);
+    let out = run_job(&dir, &request);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let summary: WireResultSummary =
+        serde_json::from_slice(&std::fs::read(dir.join("results/summary.json")).expect("summary")).expect("summary json");
+    assert_eq!(summary.volume_vtu_file.as_deref(), Some("mesh.vtu"));
+    let doc = std::fs::read_to_string(dir.join("results/mesh.vtu")).expect("mesh.vtu written");
+    assert!(doc.starts_with("<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\""));
+    assert!(doc.contains(&format!(
+        "<Piece NumberOfPoints=\"{}\" NumberOfCells=\"{}\">",
+        summary.node_count, summary.element_count
+    )));
+    let types_at = doc.find("Name=\"types\"").expect("types array");
+    let types: Vec<&str> = doc[types_at..]
+        .split_once('>')
+        .and_then(|(_, rest)| rest.split_once("</DataArray>"))
+        .map(|(body, _)| body.split_whitespace().collect())
+        .expect("types body");
+    assert_eq!(types.len(), summary.element_count);
+    assert!(types.iter().all(|t| *t == "24"), "quadratic tetrahedra are VTK cell type 24");
+    for name in ["Displacement", "von_mises_avg_pa", "principal_max_pa", "principal_min_pa", "von_mises_elem_max_pa"] {
+        assert!(doc.contains(&format!("Name=\"{name}\"")), "{name} missing");
+    }
+    assert!(doc.trim_end().ends_with("</VTKFile>"));
 }
 
 #[test]

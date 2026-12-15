@@ -1,8 +1,10 @@
+mod diagnostics;
 mod errors;
 mod face_area;
 mod oracles;
 mod rigid;
 mod supports;
+mod vtu;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -43,12 +45,25 @@ fn worker_info() -> WireWorkerInfo {
 /// Receives `(stage, message, overall fraction)` as a job advances.
 type ProgressSink<'a> = &'a mut dyn FnMut(WireStage, &str, f32);
 
+/// Everything one static solve produces.
+struct StaticOutput {
+    summary: WireResultSummary,
+    surface_field: WireSurfaceField,
+    /// The volumetric VTK XML document, when [`WireJob::export_volume_vtu`] asked for it.
+    volume_vtu: Option<String>,
+}
+
 trait SimBackend {
+    fn solve(&self, job: &WireJob, progress: ProgressSink<'_>) -> Result<StaticOutput, WorkerError>;
+
+    /// [`Self::solve`] without the optional volume export.
     fn run_static(
         &self,
         job: &WireJob,
         progress: ProgressSink<'_>,
-    ) -> Result<(WireResultSummary, WireSurfaceField), WorkerError>;
+    ) -> Result<(WireResultSummary, WireSurfaceField), WorkerError> {
+        self.solve(job, progress).map(|out| (out.summary, out.surface_field))
+    }
 }
 
 struct FieldCraftBackend;
@@ -358,11 +373,7 @@ impl BoundGroup {
 }
 
 impl SimBackend for FieldCraftBackend {
-    fn run_static(
-        &self,
-        job: &WireJob,
-        progress: ProgressSink<'_>,
-    ) -> Result<(WireResultSummary, WireSurfaceField), WorkerError> {
+    fn solve(&self, job: &WireJob, progress: ProgressSink<'_>) -> Result<StaticOutput, WorkerError> {
         progress(WireStage::Validating, "Checking the study", 0.05);
         let mut warnings = Vec::new();
         let name_to_face: BTreeMap<&str, u32> = job
@@ -740,6 +751,14 @@ impl SimBackend for FieldCraftBackend {
             ));
         }
 
+        // "Can I trust this number?": mesh shape quality and element-to-element stress jumps.
+        let mesh_quality = diagnostics::mesh_quality(&qmesh);
+        let stress_jump = diagnostics::stress_jump(&surface_field, &res.elements);
+        if let Some(warning) = stress_jump.as_ref().and_then(diagnostics::stress_jump_warning) {
+            warnings.push(warning);
+        }
+        let volume_vtu = if job.export_volume_vtu { Some(vtu::volume_vtu(&qmesh, &res)?) } else { None };
+
         let summary = WireResultSummary {
             protocol_version: PROTOCOL_VERSION,
             job_id: job.job_id.clone(),
@@ -768,9 +787,13 @@ impl SimBackend for FieldCraftBackend {
             surface_max_von_mises_pa,
             stress_is_nodal_averaged: true,
             worker_fingerprint: worker_info().cache_fingerprint(),
+            mesh_quality: Some(mesh_quality),
+            stress_jump,
+            // Set once `results/mesh.vtu` is on disk (`run_job_folder`).
+            volume_vtu_file: None,
         };
 
-        Ok((summary, surface_field))
+        Ok(StaticOutput { summary, surface_field, volume_vtu })
     }
 }
 
@@ -1217,6 +1240,7 @@ fn axial_bar_job() -> WireJob {
             force_n: [1000.0, 0.0, 0.0],
         }],
         limits: WireLimits::default(),
+        export_volume_vtu: false,
     }
 }
 
@@ -1242,6 +1266,7 @@ fn quarter_cylinder_job(job_id: &str, loads: Vec<WireLoad>) -> WireJob {
         ],
         loads,
         limits: WireLimits::default(),
+        export_volume_vtu: false,
     }
 }
 
@@ -1685,6 +1710,9 @@ fn run_benchmark(n_cells: usize, max_threads: Option<usize>) -> Result<(), Box<d
     Ok(())
 }
 
+/// File name of the volumetric export inside `results/`.
+const VOLUME_VTU_FILE: &str = "mesh.vtu";
+
 /// Write `bytes` to `path` via a sibling temporary file and a rename, so readers never see a
 /// partial file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1717,8 +1745,8 @@ fn emit_progress(stage: WireStage, message: &str, fraction: f32) {
     }
 }
 
-/// Run `<dir>/request.json`, writing `results/summary.json` and `results/surface_field.bin`.
-/// Stdout carries only progress lines.
+/// Run `<dir>/request.json`, writing `results/summary.json`, `results/surface_field.bin` and,
+/// when the job asks for it, `results/mesh.vtu`. Stdout carries only progress lines.
 fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(), WorkerError> {
     let req_bytes = std::fs::read(dir.join("request.json"))?;
     // Check the protocol before the full decode, so an old or new request reports a mismatch
@@ -1734,13 +1762,25 @@ fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(),
         job.limits.max_threads = Some(t);
     }
     let backend = FieldCraftBackend;
-    let (summary, surface_field) = backend.run_static(&job, &mut emit_progress)?;
+    let StaticOutput { mut summary, surface_field, volume_vtu } = backend.solve(&job, &mut emit_progress)?;
 
     emit_progress(WireStage::WritingResults, "Writing results", 0.95);
     let results_dir = dir.join("results");
     std::fs::create_dir_all(&results_dir)?;
     let sf_bytes = surface_field.to_bytes().map_err(WorkerError::Internal)?;
     write_atomic(&results_dir.join("surface_field.bin"), &sf_bytes)?;
+    let vtu_path = results_dir.join(VOLUME_VTU_FILE);
+    match volume_vtu {
+        Some(doc) => {
+            write_atomic(&vtu_path, doc.as_bytes())?;
+            summary.volume_vtu_file = Some(VOLUME_VTU_FILE.into());
+        }
+        // A rerun without the export must not leave an older run's volume behind.
+        None => match std::fs::remove_file(&vtu_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        },
+    }
     write_atomic(&results_dir.join("summary.json"), &serde_json::to_vec_pretty(&summary)?)?;
     eprintln!(
         "fea-worker: {} solved: {} nodes, {} elements, max von Mises {:.4} MPa, max displacement {:.6} mm",
@@ -2268,5 +2308,247 @@ mod tests {
             job.mesh.local_sizes = vec![control];
             assert_eq!(code_and_hint(&job).0, code);
         }
+    }
+
+    // ------------------------------------------------ Phase 2D: "Can I trust this number?"
+
+    /// Mesh a job's geometry exactly as the backend does (no solve).
+    fn mesh_only(job: &WireJob) -> fieldcraft_mesh::tet::QualityMesh {
+        let surf_opts = SurfaceOptions { weld_distance: job.geometry.weld_distance_m, ..SurfaceOptions::default() };
+        let surface =
+            BoundarySurface::new(&job.geometry.positions_m, &job.geometry.triangles, &job.geometry.tri_face, &surf_opts)
+                .expect("surface");
+        let cdt_mesh = cdt::tetrahedralize(&surface, &CdtOptions::default()).expect("cdt");
+        let analytics: Vec<Option<AnalyticSurface>> = job.geometry.faces.iter().map(|f| f.analytic.map(to_analytic)).collect();
+        let qopts = QualityOptions {
+            size: job.mesh.target_size_m,
+            order: if job.mesh.quadratic { Order::Quadratic } else { Order::Linear },
+            max_tets: job.mesh.max_tets,
+            proximity: DEFAULT_LAYERS_THROUGH_THICKNESS,
+            ..QualityOptions::default()
+        };
+        tet::quality_mesh(&surface, &cdt_mesh, analytics, &qopts).expect("quality mesh")
+    }
+
+    #[test]
+    fn mesh_quality_histogram_matches_report() {
+        for job in [axial_bar_job(), quarter_cylinder_job("quality-cyl", Vec::new())] {
+            let qmesh = mesh_only(&job);
+            let q = diagnostics::mesh_quality(&qmesh);
+            let out = &qmesh.report.output;
+            assert_eq!(q.jacobian_bins.iter().sum::<usize>(), qmesh.elements.len(), "{}", job.job_id);
+            // The per-element corner formula is the report's own: same minimum, same mean.
+            let sj: Vec<f64> = qmesh
+                .elements
+                .iter()
+                .map(|conn| diagnostics::corner_scaled_jacobian(&qmesh.points, conn).expect("measurable"))
+                .collect();
+            let min = sj.iter().copied().fold(f64::INFINITY, f64::min);
+            let mean = sj.iter().sum::<f64>() / sj.len() as f64;
+            assert_eq!(min, out.min_scaled_jacobian, "{}", job.job_id);
+            assert!((mean - out.mean_scaled_jacobian).abs() < 1e-12, "{mean} vs {}", out.mean_scaled_jacobian);
+            assert_eq!(q.min_scaled_jacobian, out.min_scaled_jacobian);
+            assert_eq!(q.mean_scaled_jacobian, out.mean_scaled_jacobian);
+            // Every element is in the bin of its own value.
+            let mut bins = [0usize; 5];
+            for v in &sj {
+                bins[diagnostics::jacobian_bin(*v)] += 1;
+            }
+            assert_eq!(bins, q.jacobian_bins);
+            // Sane, finite angles and counts for a good mesh.
+            assert!(q.min_dihedral_deg.is_finite() && q.max_dihedral_deg.is_finite());
+            assert!(0.0 < q.min_dihedral_deg && q.min_dihedral_deg <= 70.6, "{q:?}");
+            assert!(70.5 <= q.max_dihedral_deg && q.max_dihedral_deg < 180.0, "{q:?}");
+            assert!(q.min_radius_ratio > 0.0 && q.min_radius_ratio <= 1.0, "{q:?}");
+            assert!(q.min_scaled_jacobian > 0.0 && q.mean_scaled_jacobian <= 1.0, "{q:?}");
+            assert_eq!(q.sliver_count, out.slivers);
+            assert_eq!(q.inadmissible_count, 0);
+            assert!(q.sliver_count < qmesh.elements.len() / 10 + 1, "{q:?}");
+        }
+
+        // The solved summary carries the same quality.
+        let (out, _) = run(&axial_bar_job());
+        let (summary, _) = out.expect("axial bar solves");
+        let q = summary.mesh_quality.expect("mesh quality reported");
+        assert_eq!(q.jacobian_bins.iter().sum::<usize>(), summary.element_count);
+        assert_eq!(q.min_scaled_jacobian, summary.min_scaled_jacobian);
+    }
+
+    #[test]
+    fn stress_jump_is_zero_for_uniform_bar_and_nonzero_for_bending() {
+        let (out, _) = run(&axial_bar_job());
+        let (summary, _) = out.expect("axial bar solves");
+        let jump = summary.stress_jump.expect("stress jump reported");
+        println!("uniform bar stress jump: {jump:?}");
+        assert!(jump.max_jump_rel < 1e-3, "{jump:?}");
+        assert!(jump.rms_jump_rel < 1e-3, "{jump:?}");
+        assert!((jump.max_unaveraged_von_mises_pa - 10e6).abs() / 10e6 < 1e-4, "{jump:?}");
+        assert!(!summary.warnings.iter().any(|w| w.contains("stress jump")), "{:?}", summary.warnings);
+
+        let job = oracles::cantilever_job();
+        let (out, _) = run(&job);
+        let (summary, field) = out.expect("cantilever solves");
+        let jump = summary.stress_jump.clone().expect("stress jump reported");
+        println!("cantilever stress jump: {jump:?}");
+        assert!(jump.max_jump_rel > 0.0 && jump.max_jump_pa > 0.0, "{jump:?}");
+        assert!(jump.rms_jump_rel > 0.0 && jump.rms_jump_rel.is_finite(), "{jump:?}");
+        assert!(
+            jump.max_unaveraged_von_mises_pa >= summary.surface_max_von_mises_pa * 0.99,
+            "unaveraged {} vs surface {}",
+            jump.max_unaveraged_von_mises_pa,
+            summary.surface_max_von_mises_pa
+        );
+        assert!((jump.max_jump_rel - jump.max_jump_pa / summary.surface_max_von_mises_pa).abs() < 1e-9);
+        // The worst node is on the part's surface and on the faces it names.
+        let p = jump.max_jump_pos_m;
+        let inside = |v: f64, hi: f64| (-1e-9..=hi + 1e-9).contains(&v);
+        assert!(inside(p[0], 0.1) && inside(p[1], 0.01) && inside(p[2], 0.01), "{p:?}");
+        assert!(!jump.max_jump_faces.is_empty());
+        let mut sorted = jump.max_jump_faces.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted, jump.max_jump_faces);
+        assert!(jump.max_jump_faces.iter().all(|f| field.face_names.contains(f)));
+        // The warning appears exactly when the relative jump is large.
+        let warned = summary.warnings.iter().any(|w| w.contains("element-to-element stress jump"));
+        assert_eq!(warned, jump.max_jump_rel > diagnostics::STRESS_JUMP_WARN_REL, "{:?}", summary.warnings);
+    }
+
+    #[test]
+    fn stress_jump_warning_names_the_faces_or_the_point() {
+        let mut stats = fx_sim_wire::WireStressJumpStats {
+            max_jump_pa: 4e6,
+            max_jump_rel: 0.4,
+            rms_jump_rel: 0.05,
+            max_jump_pos_m: [0.0, 0.01, 0.002],
+            max_jump_faces: vec!["X_MIN".into(), "Y_MAX".into()],
+            max_unaveraged_von_mises_pa: 12e6,
+        };
+        let w = diagnostics::stress_jump_warning(&stats).expect("warns");
+        assert!(w.contains("40.0% of peak") && w.contains("'X_MIN', 'Y_MAX'"), "{w}");
+        stats.max_jump_faces.clear();
+        let w = diagnostics::stress_jump_warning(&stats).expect("warns");
+        assert!(w.contains("(0.000, 10.000, 2.000) mm"), "{w}");
+        stats.max_jump_rel = 0.35;
+        assert_eq!(diagnostics::stress_jump_warning(&stats), None);
+        stats.max_jump_rel = f64::NAN;
+        assert_eq!(diagnostics::stress_jump_warning(&stats), None);
+    }
+
+    /// The text of one named `DataArray` (or the `Points` array), split into numbers.
+    fn vtu_array(doc: &str, name: &str) -> Vec<f64> {
+        let open = format!("Name=\"{name}\"");
+        let start = doc.find(&open).unwrap_or_else(|| panic!("array {name} missing"));
+        let body_start = start + doc[start..].find('>').expect("tag end") + 1;
+        let body_end = body_start + doc[body_start..].find("</DataArray>").expect("array end");
+        doc[body_start..body_end].split_whitespace().map(|t| t.parse::<f64>().expect("number")).collect()
+    }
+
+    /// Every element opens and closes in order (no XML library: a tag-balance check).
+    fn assert_balanced_xml(doc: &str) {
+        let mut stack: Vec<String> = Vec::new();
+        let mut rest = doc;
+        while let Some(at) = rest.find('<') {
+            let end = rest[at..].find('>').expect("unterminated tag") + at;
+            let tag = &rest[at + 1..end];
+            rest = &rest[end + 1..];
+            if tag.starts_with('?') {
+                continue;
+            }
+            let name = tag.trim_start_matches('/').split_whitespace().next().unwrap_or_default().trim_end_matches('/').to_string();
+            if let Some(closing) = tag.strip_prefix('/') {
+                assert_eq!(stack.pop().as_deref(), Some(closing.trim()), "mismatched </{closing}>");
+            } else if !tag.ends_with('/') {
+                stack.push(name);
+            }
+        }
+        assert!(stack.is_empty(), "unclosed elements {stack:?}");
+    }
+
+    #[test]
+    fn volumetric_vtu_is_valid_xml_with_tet10_cells() {
+        for (quadratic, cell_type, per_cell) in [(true, 24.0, 10usize), (false, 10.0, 4usize)] {
+            let mut job = axial_bar_job();
+            job.export_volume_vtu = true;
+            job.mesh.quadratic = quadratic;
+            let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("bar solves");
+            let doc = out.volume_vtu.expect("volume exported");
+            let (nodes, cells) = (out.summary.node_count, out.summary.element_count);
+            assert!(doc.starts_with("<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">"));
+            assert!(doc.contains(&format!("<Piece NumberOfPoints=\"{nodes}\" NumberOfCells=\"{cells}\">")));
+            assert!(doc.contains("<PointData Vectors=\"Displacement\" Scalars=\"von_mises_avg_pa\">"));
+            assert!(doc.contains("<CellData Scalars=\"von_mises_elem_max_pa\">"));
+            assert_balanced_xml(&doc);
+
+            let points = vtu_array(&doc, "Points");
+            let conn = vtu_array(&doc, "connectivity");
+            let offsets = vtu_array(&doc, "offsets");
+            let types = vtu_array(&doc, "types");
+            assert_eq!(points.len(), nodes * 3);
+            assert_eq!(conn.len(), cells * per_cell);
+            assert_eq!(offsets.len(), cells);
+            assert_eq!(offsets.last().copied(), Some((cells * per_cell) as f64));
+            assert!(types.iter().all(|&t| t == cell_type) && types.len() == cells);
+            assert_eq!(vtu_array(&doc, "Displacement").len(), nodes * 3);
+            for name in ["von_mises_avg_pa", "principal_max_pa", "principal_min_pa"] {
+                assert_eq!(vtu_array(&doc, name).len(), nodes, "{name}");
+            }
+            let elem_vm = vtu_array(&doc, "von_mises_elem_max_pa");
+            assert_eq!(elem_vm.len(), cells);
+            // Uniform 10 MPa tension everywhere, in every element and at every node.
+            assert!(elem_vm.iter().all(|v| (v - 10e6).abs() / 10e6 < 1e-4));
+            assert!(vtu_array(&doc, "von_mises_avg_pa").iter().all(|v| (v - 10e6).abs() / 10e6 < 1e-4));
+
+            // Positive VTK orientation and (on this flat-sided bar) mid-side nodes at their edge
+            // midpoints in VTK's slots: no inverted or twisted cells.
+            let p = |n: f64| {
+                let i = n as usize * 3;
+                [points[i], points[i + 1], points[i + 2]]
+            };
+            let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+            for cell in conn.chunks(per_cell) {
+                let [a, b, c, d] = [p(cell[0]), p(cell[1]), p(cell[2]), p(cell[3])];
+                let (u, v, w) = (sub(b, a), sub(c, a), sub(d, a));
+                let det = u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0]);
+                assert!(det > 0.0, "inverted cell {cell:?}");
+                if per_cell == 10 {
+                    for (slot, (i, j)) in [(4, (0, 1)), (5, (1, 2)), (6, (2, 0)), (7, (0, 3)), (8, (1, 3)), (9, (2, 3))] {
+                        let (pi, pj, m) = (p(cell[i]), p(cell[j]), p(cell[slot]));
+                        let off = vec3_norm(sub(m, [(pi[0] + pj[0]) / 2.0, (pi[1] + pj[1]) / 2.0, (pi[2] + pj[2]) / 2.0]));
+                        assert!(off < 1e-9, "slot {slot} is not the midpoint of {i}-{j} ({off})");
+                    }
+                }
+            }
+        }
+
+        // Without the flag nothing is built.
+        let out = FieldCraftBackend.solve(&axial_bar_job(), &mut no_progress()).expect("bar solves");
+        assert!(out.volume_vtu.is_none());
+        assert_eq!(out.summary.volume_vtu_file, None);
+    }
+
+    #[test]
+    fn run_folder_writes_mesh_vtu_only_when_asked() {
+        let dir = std::env::temp_dir().join(format!("fea-worker-vtu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("job dir");
+        let summary_of = || -> WireResultSummary {
+            serde_json::from_slice(&std::fs::read(dir.join("results/summary.json")).expect("summary")).expect("summary json")
+        };
+        let mut job = axial_bar_job();
+        job.export_volume_vtu = true;
+        std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).expect("job")).expect("request");
+        run_job_folder(&dir, Some(2)).expect("run");
+        assert_eq!(summary_of().volume_vtu_file.as_deref(), Some("mesh.vtu"));
+        let doc = std::fs::read_to_string(dir.join("results/mesh.vtu")).expect("mesh.vtu written");
+        assert!(doc.contains("<VTKFile type=\"UnstructuredGrid\""));
+        assert!(!dir.join("results/mesh.vtu.tmp").exists());
+
+        job.export_volume_vtu = false;
+        std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).expect("job")).expect("request");
+        run_job_folder(&dir, Some(2)).expect("rerun");
+        assert_eq!(summary_of().volume_vtu_file, None);
+        assert!(!dir.join("results/mesh.vtu").exists(), "a stale volume export was left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

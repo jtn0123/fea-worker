@@ -82,6 +82,7 @@ fn golden_bundle() -> GoldenBundle {
             WireLoad::Gravity { name: "Gravity".into(), acceleration_m_s2: [0.0, 0.0, -9.80665] },
         ],
         limits: WireLimits { max_threads: Some(4), max_dofs: Some(2_000_000), max_factor_entries: Some(400_000_000) },
+        export_volume_vtu: false,
     };
     let progress = WireProgress { stage: WireStage::Solving, message: "Solving".into(), fraction: Some(0.55) };
     let summary = WireResultSummary {
@@ -115,6 +116,9 @@ fn golden_bundle() -> GoldenBundle {
         surface_max_von_mises_pa: 10e6,
         stress_is_nodal_averaged: true,
         worker_fingerprint: worker_info.cache_fingerprint(),
+        mesh_quality: None,
+        stress_jump: None,
+        volume_vtu_file: None,
     };
     let error = WireError {
         protocol_version: PROTOCOL_VERSION,
@@ -342,4 +346,68 @@ fn phase_2c_supports_loads_and_mesh_controls_round_trip() {
     // A Phase 2B mesh block (no new fields) serializes exactly as before.
     let old = WireMeshSettings { target_size_m: Some(0.002), quadratic: true, max_tets: 500_000, layers_through_thickness: None, local_sizes: Vec::new() };
     assert_eq!(serde_json::to_string(&old).expect("mesh"), r#"{"target_size_m":0.002,"quadratic":true,"max_tets":500000}"#);
+}
+
+/// Phase 2D additions: mesh quality, stress-jump stats and the volume VTU flag round-trip, and
+/// leave Phase 2C requests and summaries byte-identical when unset.
+#[test]
+fn phase_2d_mesh_quality_and_stress_jump_round_trip() {
+    let quality = WireMeshQuality {
+        min_scaled_jacobian: 0.328,
+        mean_scaled_jacobian: 0.71,
+        min_dihedral_deg: 18.5,
+        max_dihedral_deg: 151.25,
+        min_radius_ratio: 0.42,
+        sliver_count: 0,
+        inadmissible_count: 0,
+        jacobian_bins: [0, 0, 3, 41, 276],
+    };
+    let jump = WireStressJumpStats {
+        max_jump_pa: 1.25e6,
+        max_jump_rel: 0.125,
+        rms_jump_rel: 0.031,
+        max_jump_pos_m: [0.0, 0.005, 0.01],
+        max_jump_faces: vec!["Face_Base".into(), "Face_Side".into()],
+        max_unaveraged_von_mises_pa: 10.75e6,
+    };
+    for (q, j) in [(quality.clone(), jump.clone()), (quality.clone(), WireStressJumpStats { max_jump_faces: Vec::new(), ..jump.clone() })] {
+        let text = serde_json::to_string_pretty(&q).expect("quality");
+        assert_eq!(serde_json::from_str::<WireMeshQuality>(&text).expect("quality parses"), q);
+        let text = serde_json::to_string_pretty(&j).expect("jump");
+        let parsed: WireStressJumpStats = serde_json::from_str(&text).expect("jump parses");
+        assert_eq!(parsed, j);
+        assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+        assert_eq!(text.contains("max_jump_faces"), !j.max_jump_faces.is_empty());
+    }
+    let v = serde_json::to_value(&quality).expect("quality");
+    assert_eq!(v["jacobian_bins"], serde_json::json!([0, 0, 3, 41, 276]));
+
+    // A summary carrying every Phase 2D field round-trips byte for byte.
+    let mut summary = golden_bundle().summary;
+    summary.mesh_quality = Some(quality);
+    summary.stress_jump = Some(jump);
+    summary.volume_vtu_file = Some("mesh.vtu".into());
+    let text = serde_json::to_string_pretty(&summary).expect("summary");
+    let parsed: WireResultSummary = serde_json::from_str(&text).expect("summary parses");
+    assert_eq!(parsed, summary);
+    assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(v["volume_vtu_file"], "mesh.vtu");
+    assert_eq!(v["stress_jump"]["max_jump_faces"][1], "Face_Side");
+
+    // Unset, the new summary fields are left out and default back to `None`.
+    let bare = golden_bundle().summary;
+    let v = serde_json::to_value(&bare).expect("summary");
+    for key in ["mesh_quality", "stress_jump", "volume_vtu_file"] {
+        assert!(!v.as_object().expect("object").contains_key(key), "{key} serialized although unset");
+    }
+    assert_eq!(serde_json::from_value::<WireResultSummary>(v).expect("parses"), bare);
+
+    // The volume export flag is omitted when false and read back when true.
+    let mut job = golden_bundle().job;
+    assert!(!serde_json::to_value(&job).expect("job").as_object().expect("object").contains_key("export_volume_vtu"));
+    job.export_volume_vtu = true;
+    let v = serde_json::to_value(&job).expect("job");
+    assert_eq!(v["export_volume_vtu"], true);
+    assert_eq!(serde_json::from_value::<WireJob>(v).expect("job parses"), job);
 }

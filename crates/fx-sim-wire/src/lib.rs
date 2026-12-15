@@ -48,6 +48,14 @@ pub struct WireJob {
     pub loads: Vec<WireLoad>,
     #[serde(default)]
     pub limits: WireLimits,
+    /// When true, also write a full 3D volumetric VTK XML UnstructuredGrid (`results/mesh.vtu`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub export_volume_vtu: bool,
+}
+
+/// `skip_serializing_if` helper: leave a `false` flag out so older requests stay byte-identical.
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Face-tagged closed boundary triangulation in SI metres, plus exact analytic surfaces.
@@ -416,6 +424,50 @@ pub struct WireResultSummary {
     /// [`WireWorkerInfo::cache_fingerprint`] of the worker that produced this result.
     #[serde(default)]
     pub worker_fingerprint: String,
+    /// Output mesh quality: the corner shape metrics and a scaled-Jacobian histogram.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_quality: Option<WireMeshQuality>,
+    /// Element-to-element stress jumps on the surface (a discretization error indicator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stress_jump: Option<WireStressJumpStats>,
+    /// Optional relative path to the volumetric VTK XML UnstructuredGrid (`mesh.vtu`), written
+    /// only when [`WireJob::export_volume_vtu`] asks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_vtu_file: Option<String>,
+}
+
+/// Shape quality of the output volume mesh (metrics of each tetrahedron's four corners).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireMeshQuality {
+    pub min_scaled_jacobian: f64,
+    pub mean_scaled_jacobian: f64,
+    pub min_dihedral_deg: f64,
+    pub max_dihedral_deg: f64,
+    pub min_radius_ratio: f64,
+    pub sliver_count: usize,
+    pub inadmissible_count: usize,
+    /// 5-bin scaled-Jacobian histogram counts: `[0..0.1, 0.1..0.2, 0.2..0.4, 0.4..0.6, 0.6..1.0+]`.
+    pub jacobian_bins: [usize; 5],
+}
+
+/// Element-to-element stress jumps at exterior surface nodes: where the unaveraged stresses of
+/// the elements sharing a node disagree, the mesh is too coarse (or the stress is singular).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireStressJumpStats {
+    /// Largest nodal jump `(max_elem_vm - min_elem_vm)` across exterior surface nodes shared by >= 2 elements (Pa).
+    pub max_jump_pa: f64,
+    /// Relative stress-jump indicator `max_jump_pa / max(surface_max_von_mises_pa, 1e-12)`.
+    pub max_jump_rel: f64,
+    /// RMS nodal stress jump divided by RMS surface von Mises (global discretization error proxy).
+    pub rms_jump_rel: f64,
+    /// 3D coordinates (SI metres) of the surface node with the largest stress jump.
+    pub max_jump_pos_m: [f64; 3],
+    /// Persistent CAD face name(s) touching the worst stress-jump node, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub max_jump_faces: Vec<String>,
+    /// Unaveraged peak von Mises at any element node (Pa): each element's own extrapolated
+    /// stress, before nodal averaging.
+    pub max_unaveraged_von_mises_pa: f64,
 }
 
 pub const SURFACE_FIELD_MAGIC: [u8; 4] = *b"FXSF";
