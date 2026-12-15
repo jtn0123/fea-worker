@@ -1,5 +1,7 @@
 //! Volumetric result export: a VTK XML UnstructuredGrid (`.vtu`, ASCII) of the whole solved
-//! mesh, for ParaView and other VTK readers.
+//! mesh, for ParaView and other VTK readers. A static study exports its displacement and
+//! stresses ([`volume_vtu`]); a modal study exports every peak-normalized mode shape
+//! ([`modal_volume_vtu`]).
 //!
 //! # Node order
 //! FieldCraft's Tet10 node order is the four corners, then the mid-side nodes of edges
@@ -126,6 +128,49 @@ fn cell_layout(kind: ElementKind) -> Result<(u8, &'static [usize]), WorkerError>
 /// `principal_min_pa` (nodal averages). Cell data: `von_mises_elem_max_pa`, the largest von Mises
 /// stress at any node of the element's own (unaveraged) stress.
 pub fn volume_vtu(qmesh: &QualityMesh, res: &StaticResult) -> Result<String, WorkerError> {
+    let f = volume_fields(qmesh, res);
+    document(qmesh, |out| {
+        out.write_str("      <PointData Vectors=\"Displacement\" Scalars=\"von_mises_avg_pa\">\n")?;
+        float_array(out, Some("Displacement"), &f.displacement)?;
+        float_array(out, Some("von_mises_avg_pa"), &f.von_mises_avg)?;
+        float_array(out, Some("principal_max_pa"), &f.principal_max)?;
+        float_array(out, Some("principal_min_pa"), &f.principal_min)?;
+        out.write_str("      </PointData>\n")?;
+
+        out.write_str("      <CellData Scalars=\"von_mises_elem_max_pa\">\n")?;
+        float_array(out, Some("von_mises_elem_max_pa"), &f.elem_max_von_mises)?;
+        out.write_str("      </CellData>\n")
+    })
+}
+
+/// The modal volume mesh as a VTK XML UnstructuredGrid document (SI metres).
+///
+/// `shapes[k][i]` is mode `k + 1`'s peak-normalized (dimensionless) shape at mesh node `i`.
+/// Point data, per mode: `Mode_<k>_Shape` (vector) and `Mode_<k>_Mag` (its magnitude); the first
+/// mode is the default vector and scalar.
+pub fn modal_volume_vtu(qmesh: &QualityMesh, shapes: &[Vec<[f64; 3]>]) -> Result<String, WorkerError> {
+    let n = qmesh.points.len();
+    if let Some(k) = shapes.iter().position(|s| s.len() != n) {
+        return Err(WorkerError::Internal(format!("mode {} shape has the wrong node count for mesh.vtu", k + 1)));
+    }
+    document(qmesh, |out| {
+        if shapes.is_empty() {
+            out.write_str("      <PointData>\n")?;
+        } else {
+            out.write_str("      <PointData Vectors=\"Mode_1_Shape\" Scalars=\"Mode_1_Mag\">\n")?;
+        }
+        for (k, shape) in shapes.iter().enumerate() {
+            let mode = k + 1;
+            float_array(out, Some(&format!("Mode_{mode}_Shape")), shape)?;
+            let mag: Vec<[f64; 1]> = shape.iter().map(|u| [(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt()]).collect();
+            float_array(out, Some(&format!("Mode_{mode}_Mag")), &mag)?;
+        }
+        out.write_str("      </PointData>\n")
+    })
+}
+
+/// A whole `.vtu` document of `qmesh`; `data` writes its `<PointData>` / `<CellData>` sections.
+fn document(qmesh: &QualityMesh, data: impl FnOnce(&mut String) -> std::fmt::Result) -> Result<String, WorkerError> {
     let (cell_type, map) = cell_layout(qmesh.kind)?;
     let mut connectivity = Vec::with_capacity(qmesh.elements.len() * map.len());
     for (e, conn) in qmesh.elements.iter().enumerate() {
@@ -136,9 +181,8 @@ pub fn volume_vtu(qmesh: &QualityMesh, res: &StaticResult) -> Result<String, Wor
             connectivity.push(node);
         }
     }
-    let fields = volume_fields(qmesh, res);
     let mut out = String::new();
-    write_document(&mut out, qmesh, cell_type, map.len(), &connectivity, &fields)
+    write_document(&mut out, qmesh, cell_type, map.len(), &connectivity, data)
         .map_err(|e| WorkerError::Internal(format!("could not format mesh.vtu: {e}")))?;
     Ok(out)
 }
@@ -149,7 +193,7 @@ fn write_document(
     cell_type: u8,
     nodes_per_cell: usize,
     connectivity: &[u32],
-    f: &VolumeFields,
+    data: impl FnOnce(&mut String) -> std::fmt::Result,
 ) -> std::fmt::Result {
     let cells = qmesh.elements.len();
     out.write_str("<?xml version=\"1.0\"?>\n")?;
@@ -157,16 +201,7 @@ fn write_document(
     out.write_str("  <UnstructuredGrid>\n")?;
     writeln!(out, "    <Piece NumberOfPoints=\"{}\" NumberOfCells=\"{cells}\">", qmesh.points.len())?;
 
-    out.write_str("      <PointData Vectors=\"Displacement\" Scalars=\"von_mises_avg_pa\">\n")?;
-    float_array(out, Some("Displacement"), &f.displacement)?;
-    float_array(out, Some("von_mises_avg_pa"), &f.von_mises_avg)?;
-    float_array(out, Some("principal_max_pa"), &f.principal_max)?;
-    float_array(out, Some("principal_min_pa"), &f.principal_min)?;
-    out.write_str("      </PointData>\n")?;
-
-    out.write_str("      <CellData Scalars=\"von_mises_elem_max_pa\">\n")?;
-    float_array(out, Some("von_mises_elem_max_pa"), &f.elem_max_von_mises)?;
-    out.write_str("      </CellData>\n")?;
+    data(out)?;
 
     out.write_str("      <Points>\n")?;
     float_array(out, Some("Points"), &qmesh.points)?;

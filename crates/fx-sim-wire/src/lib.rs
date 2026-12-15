@@ -51,6 +51,38 @@ pub struct WireJob {
     /// When true, also write a full 3D volumetric VTK XML UnstructuredGrid (`results/mesh.vtu`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub export_volume_vtu: bool,
+    /// Which analysis to run; static jobs leave it out so older requests stay byte-identical.
+    #[serde(default, skip_serializing_if = "WireAnalysisType::is_static")]
+    pub analysis: WireAnalysisType,
+}
+
+/// The kind of analysis a [`WireJob`] asks for.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireAnalysisType {
+    #[default]
+    Static,
+    Modal {
+        /// Number of lowest natural frequencies to extract (`1..=64`, default `6`).
+        #[serde(default = "default_modal_modes")]
+        modes: u32,
+        /// Optional lower frequency bound in Hz.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_hz: Option<f64>,
+        /// Optional upper frequency bound in Hz.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_hz: Option<f64>,
+    },
+}
+
+fn default_modal_modes() -> u32 {
+    6
+}
+
+impl WireAnalysisType {
+    pub fn is_static(&self) -> bool {
+        matches!(self, Self::Static)
+    }
 }
 
 /// `skip_serializing_if` helper: leave a `false` flag out so older requests stay byte-identical.
@@ -434,6 +466,52 @@ pub struct WireResultSummary {
     /// only when [`WireJob::export_volume_vtu`] asks for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_vtu_file: Option<String>,
+    /// Natural frequencies, participation and effective mass of a modal analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal: Option<WireModalSummary>,
+}
+
+/// One extracted natural mode of a modal analysis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireModeInfo {
+    /// 1-based mode index.
+    pub mode_number: usize,
+    /// Natural frequency in Hz (`0.0` or near-zero for rigid-body modes).
+    pub frequency_hz: f64,
+    /// Eigenvalue `lambda = omega^2` in `(rad/s)^2`.
+    pub eigenvalue: f64,
+    /// True when `frequency_hz < 1e-2` (rigid-body mode on a free or partially constrained body).
+    #[serde(default)]
+    pub is_rigid_body: bool,
+    /// Translational participation factors `[Gamma_x, Gamma_y, Gamma_z]`.
+    pub participation: [f64; 3],
+    /// Translational effective mass `[M_eff_x, M_eff_y, M_eff_z]` in kg.
+    pub effective_mass_kg: [f64; 3],
+    /// Fraction of total translational mass `[0..1]` along `[X, Y, Z]`.
+    pub effective_mass_ratio: [f64; 3],
+    /// Rotational participation factors `[Gamma_rx, Gamma_ry, Gamma_rz]`.
+    #[serde(default)]
+    pub rotation_participation: [f64; 3],
+    /// Rotational effective mass `[I_eff_x, I_eff_y, I_eff_z]`.
+    #[serde(default)]
+    pub rotation_effective_mass: [f64; 3],
+}
+
+/// Modal analysis results carried in [`WireResultSummary::modal`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireModalSummary {
+    /// Total assembled model mass in kg.
+    pub total_mass_kg: f64,
+    /// Total translational mass along `[X, Y, Z]` in kg.
+    pub total_mass_axis_kg: [f64; 3],
+    /// Center of mass in SI metres.
+    pub center_of_mass_m: [f64; 3],
+    /// Extracted modes sorted by ascending frequency.
+    pub modes: Vec<WireModeInfo>,
+    /// Cumulative effective mass ratio summed over all extracted modes `[X, Y, Z]`.
+    pub cumulative_mass_ratio: [f64; 3],
+    /// Number of detected near-zero rigid-body modes.
+    pub rigid_body_mode_count: usize,
 }
 
 /// Shape quality of the output volume mesh (metrics of each tetrahedron's four corners).
@@ -549,7 +627,7 @@ pub struct WireSurfaceField {
     pub face_names: Vec<String>,
     /// Unique element boundary perimeter edges `[v0, v1]` (excluding internal 1->4 subdivision edges).
     pub element_edges: Vec<[u32; 2]>,
-    /// Result frames (frame 0 = static solve; future-proofs modal eigenmodes).
+    /// Result frames (frame 0 = static solve; one frame per eigenmode for a modal analysis).
     pub frames: Vec<SurfaceFrame>,
 }
 
@@ -667,6 +745,11 @@ impl WireSurfaceField {
     /// Frame 0 (the static solve), when present.
     pub fn frame0(&self) -> Option<&SurfaceFrame> {
         self.frames.first()
+    }
+
+    /// Frame `idx` (a modal analysis has one frame per mode), when present.
+    pub fn frame(&self, idx: usize) -> Option<&SurfaceFrame> {
+        self.frames.get(idx)
     }
 
     /// The field called `name` in frame `frame_idx`.

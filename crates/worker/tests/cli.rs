@@ -67,6 +67,7 @@ fn box_job(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
         }],
         limits: WireLimits::default(),
         export_volume_vtu: false,
+        analysis: WireAnalysisType::Static,
     }
 }
 

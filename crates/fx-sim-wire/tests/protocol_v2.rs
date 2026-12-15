@@ -83,6 +83,7 @@ fn golden_bundle() -> GoldenBundle {
         ],
         limits: WireLimits { max_threads: Some(4), max_dofs: Some(2_000_000), max_factor_entries: Some(400_000_000) },
         export_volume_vtu: false,
+        analysis: WireAnalysisType::Static,
     };
     let progress = WireProgress { stage: WireStage::Solving, message: "Solving".into(), fraction: Some(0.55) };
     let summary = WireResultSummary {
@@ -119,6 +120,7 @@ fn golden_bundle() -> GoldenBundle {
         mesh_quality: None,
         stress_jump: None,
         volume_vtu_file: None,
+        modal: None,
     };
     let error = WireError {
         protocol_version: PROTOCOL_VERSION,
@@ -410,4 +412,124 @@ fn phase_2d_mesh_quality_and_stress_jump_round_trip() {
     let v = serde_json::to_value(&job).expect("job");
     assert_eq!(v["export_volume_vtu"], true);
     assert_eq!(serde_json::from_value::<WireJob>(v).expect("job parses"), job);
+}
+
+/// Phase 3A additions: a modal job and a modal summary round-trip byte for byte, static jobs and
+/// summaries stay byte-identical (no `analysis` or `modal` key), and the defaults fill in.
+#[test]
+fn phase_3a_modal_job_and_summary_round_trip() {
+    // A static job leaves `analysis` out entirely.
+    let job = golden_bundle().job;
+    assert_eq!(job.analysis, WireAnalysisType::Static);
+    assert!(WireAnalysisType::default().is_static());
+    let v = serde_json::to_value(&job).expect("job");
+    assert!(!v.as_object().expect("object").contains_key("analysis"), "static analysis serialized");
+
+    // A modal job round-trips with its frozen tag and optional bounds.
+    for analysis in [
+        WireAnalysisType::Modal { modes: 10, min_hz: Some(5.0), max_hz: Some(2500.0) },
+        WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None },
+    ] {
+        let mut job = golden_bundle().job;
+        job.analysis = analysis.clone();
+        assert!(!job.analysis.is_static());
+        let text = serde_json::to_string_pretty(&job).expect("modal job");
+        let parsed: WireJob = serde_json::from_str(&text).expect("modal job parses");
+        assert_eq!(parsed, job);
+        assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+        let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(v["analysis"]["kind"], "modal");
+        let WireAnalysisType::Modal { min_hz, max_hz, .. } = analysis else { unreachable!() };
+        let a = v["analysis"].as_object().expect("analysis object");
+        assert_eq!(a.contains_key("min_hz"), min_hz.is_some());
+        assert_eq!(a.contains_key("max_hz"), max_hz.is_some());
+    }
+
+    // `modes` defaults to 6; an explicit static tag reads back as static.
+    let mut v = serde_json::to_value(golden_bundle().job).expect("job");
+    v["analysis"] = serde_json::json!({ "kind": "modal" });
+    let parsed: WireJob = serde_json::from_value(v.clone()).expect("bare modal parses");
+    assert_eq!(parsed.analysis, WireAnalysisType::Modal { modes: 6, min_hz: None, max_hz: None });
+    v["analysis"] = serde_json::json!({ "kind": "static" });
+    assert_eq!(serde_json::from_value::<WireJob>(v).expect("static parses").analysis, WireAnalysisType::Static);
+
+    // A modal summary round-trips byte for byte.
+    let rigid = WireModeInfo {
+        mode_number: 1,
+        frequency_hz: 0.0,
+        eigenvalue: -1.5e-7,
+        is_rigid_body: true,
+        participation: [0.0886, 0.0, 0.0],
+        effective_mass_kg: [0.00785, 0.0, 0.0],
+        effective_mass_ratio: [1.0, 0.0, 0.0],
+        rotation_participation: [0.0, 0.0, 0.0],
+        rotation_effective_mass: [0.0, 0.0, 0.0],
+    };
+    let bending = WireModeInfo {
+        mode_number: 7,
+        frequency_hz: 1299.25,
+        eigenvalue: 6.664e7,
+        is_rigid_body: false,
+        participation: [0.0, 1.25e-9, 0.0],
+        effective_mass_kg: [0.0, 1.5625e-18, 0.0],
+        effective_mass_ratio: [0.0, 1.99e-16, 0.0],
+        rotation_participation: [0.0, 0.0, 2.5e-5],
+        rotation_effective_mass: [0.0, 0.0, 6.25e-10],
+    };
+    let modal = WireModalSummary {
+        total_mass_kg: 0.157,
+        total_mass_axis_kg: [0.157, 0.157, 0.157],
+        center_of_mass_m: [0.1, 0.005, 0.005],
+        modes: vec![rigid.clone(), bending],
+        cumulative_mass_ratio: [1.0, 0.0, 0.0],
+        rigid_body_mode_count: 1,
+    };
+    let mut summary = golden_bundle().summary;
+    summary.modal = Some(modal.clone());
+    let text = serde_json::to_string_pretty(&summary).expect("summary");
+    let parsed: WireResultSummary = serde_json::from_str(&text).expect("modal summary parses");
+    assert_eq!(parsed, summary);
+    assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(v["modal"]["modes"][1]["mode_number"], 7);
+    assert_eq!(v["modal"]["modes"][0]["is_rigid_body"], true);
+    assert_eq!(v["modal"]["rigid_body_mode_count"], 1);
+
+    // The `#[serde(default)]` mode fields may be left out by an older writer.
+    let mut m = serde_json::to_value(&rigid).expect("mode");
+    for key in ["is_rigid_body", "rotation_participation", "rotation_effective_mass"] {
+        m.as_object_mut().expect("object").remove(key);
+    }
+    let read: WireModeInfo = serde_json::from_value(m).expect("mode parses without defaults");
+    assert!(!read.is_rigid_body);
+    assert_eq!(read.rotation_effective_mass, [0.0; 3]);
+
+    // A static summary leaves `modal` out.
+    let v = serde_json::to_value(golden_bundle().summary).expect("summary");
+    assert!(!v.as_object().expect("object").contains_key("modal"), "modal serialized although unset");
+}
+
+/// The multi-frame accessor returns every mode frame and `None` past the end.
+#[test]
+fn surface_field_frame_accessor_indexes_modal_frames() {
+    let frame = |label: &str| SurfaceFrame {
+        label: label.into(),
+        displacements_m: vec![[0.0, 0.0, 1.0]],
+        max_displacement_m: 1.0,
+        fields: Vec::new(),
+    };
+    let field = WireSurfaceField {
+        positions_m: vec![[0.0; 3]],
+        tri_indices: Vec::new(),
+        tri_face: Vec::new(),
+        face_names: Vec::new(),
+        element_edges: Vec::new(),
+        frames: vec![frame("Mode 1 (204.12 Hz)"), frame("Mode 2 (204.12 Hz)")],
+    };
+    assert_eq!(field.frame(0).map(|f| f.label.as_str()), Some("Mode 1 (204.12 Hz)"));
+    assert_eq!(field.frame(1).map(|f| f.label.as_str()), Some("Mode 2 (204.12 Hz)"));
+    assert!(field.frame(2).is_none());
+    assert_eq!(field.frame(0), field.frame0());
+    let bytes = field.to_bytes().expect("encode");
+    assert_eq!(WireSurfaceField::from_bytes(&bytes).expect("decode"), field);
 }

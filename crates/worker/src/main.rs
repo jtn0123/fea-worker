@@ -1,6 +1,7 @@
 mod diagnostics;
 mod errors;
 mod face_area;
+mod modal;
 mod oracles;
 mod rigid;
 mod supports;
@@ -15,14 +16,14 @@ use fieldcraft_mesh::cdt::{self, CdtOptions};
 use fieldcraft_mesh::size::{LocalSize, Region};
 use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
 use fieldcraft_mesh::tet::geometry::AnalyticSurface;
-use fieldcraft_mesh::tet::{self, Order, QualityOptions};
+use fieldcraft_mesh::tet::{self, Order, QualityMesh, QualityOptions};
 use fieldcraft_model::{
     BoundaryCondition, Elastic, ElementFace, ElementKind, Formulation, Load, Material, Model,
     Procedure, Section, SectionKind, Set, Step, Target,
 };
 use fieldcraft_solver::{Limits, solve_static};
 use fx_sim_wire::{
-    FIELDCRAFT_REV, FieldLocation, NamedScalarField, PROTOCOL_VERSION, SurfaceFrame, WireAnalyticSurface, WireConstraint, WireErrorCode, WireFace,
+    FIELDCRAFT_REV, FieldLocation, NamedScalarField, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireAnalyticSurface, WireConstraint, WireErrorCode, WireFace,
     WireGeometry, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireProgress,
     WireResultSummary, WireStage, WireSurfaceField, WireWorkerInfo, mm_to_m, mm2_to_m2, mm3_to_m3,
 };
@@ -45,8 +46,8 @@ fn worker_info() -> WireWorkerInfo {
 /// Receives `(stage, message, overall fraction)` as a job advances.
 type ProgressSink<'a> = &'a mut dyn FnMut(WireStage, &str, f32);
 
-/// Everything one static solve produces.
-struct StaticOutput {
+/// Everything one solve (static or modal) produces.
+struct SolveOutput {
     summary: WireResultSummary,
     surface_field: WireSurfaceField,
     /// The volumetric VTK XML document, when [`WireJob::export_volume_vtu`] asked for it.
@@ -54,7 +55,7 @@ struct StaticOutput {
 }
 
 trait SimBackend {
-    fn solve(&self, job: &WireJob, progress: ProgressSink<'_>) -> Result<StaticOutput, WorkerError>;
+    fn solve(&self, job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError>;
 
     /// [`Self::solve`] without the optional volume export.
     fn run_static(
@@ -113,13 +114,20 @@ fn sanitize_fc_name(prefix: &str, raw: &str) -> String {
     out
 }
 
-/// Names of the faces a job's constraints, loads and local mesh sizes refer to, in the order given.
+/// The loads a job applies: a modal analysis ignores them (natural frequencies do not depend on
+/// loads), so they are neither checked nor added to its model.
+fn active_loads(job: &WireJob) -> &[WireLoad] {
+    if job.analysis.is_static() { &job.loads } else { &[] }
+}
+
+/// Names of the faces a job's constraints, active loads and local mesh sizes refer to, in the
+/// order given.
 fn job_face_refs(job: &WireJob) -> Vec<(&str, &str)> {
     let mut refs = Vec::new();
     for c in &job.constraints {
         refs.extend(c.face_names().iter().map(|f| (c.name(), f.as_str())));
     }
-    for l in &job.loads {
+    for l in active_loads(job) {
         refs.extend(l.face_names().iter().map(|f| (l.name(), f.as_str())));
     }
     for local in &job.mesh.local_sizes {
@@ -146,7 +154,7 @@ fn require_density(job: &WireJob, owner: &str, what: &str) -> Result<f64, Worker
 
 /// Per-load and per-constraint value checks (finite numbers, required fields and density).
 fn validate_values(job: &WireJob) -> Result<(), WorkerError> {
-    for l in &job.loads {
+    for l in active_loads(job) {
         let name = l.name();
         let ok = match l {
             WireLoad::ForceOnFaces { force_n, .. } => all_finite(force_n),
@@ -240,6 +248,13 @@ fn validate_values(job: &WireJob) -> Result<(), WorkerError> {
 /// Cheap checks before meshing: protocol, finite inputs, material, face references and whether
 /// the supports hold all six rigid-body motions.
 fn validate_job(job: &WireJob, name_to_face: &BTreeMap<&str, u32>) -> Result<(), WorkerError> {
+    validate_common(job, name_to_face)?;
+    check_rigid_body_restraint(job, name_to_face)
+}
+
+/// The checks every analysis shares: protocol, geometry, material, finite values and face
+/// references (of the supports, active loads and local mesh sizes).
+fn validate_common(job: &WireJob, name_to_face: &BTreeMap<&str, u32>) -> Result<(), WorkerError> {
     if job.protocol_version != PROTOCOL_VERSION {
         return Err(WorkerError::ProtocolMismatch(job.protocol_version));
     }
@@ -273,7 +288,7 @@ fn validate_job(job: &WireJob, name_to_face: &BTreeMap<&str, u32>) -> Result<(),
             return Err(WorkerError::UnknownFace { owner: owner.to_string(), face: face.to_string() });
         }
     }
-    check_rigid_body_restraint(job, name_to_face)
+    Ok(())
 }
 
 /// Fails with [`WorkerError::UnderConstrained`] when the supports leave a rigid-body motion free.
@@ -372,429 +387,480 @@ impl BoundGroup {
     }
 }
 
+/// Name of the FieldCraft step of a static study.
+const STATIC_STEP: &str = "Static";
+/// Name of the FieldCraft step of a modal study.
+const MODAL_STEP: &str = "Modal";
+
+/// A validated job's volume mesh and its supported (and, for a static study, loaded) model.
+struct Prepared {
+    qmesh: QualityMesh,
+    model: Model,
+    warnings: Vec<String>,
+    mesh_elapsed_ms: u64,
+    cad_volume_error_rel: Option<f64>,
+}
+
 impl SimBackend for FieldCraftBackend {
-    fn solve(&self, job: &WireJob, progress: ProgressSink<'_>) -> Result<StaticOutput, WorkerError> {
-        progress(WireStage::Validating, "Checking the study", 0.05);
-        let mut warnings = Vec::new();
-        let name_to_face: BTreeMap<&str, u32> = job
-            .geometry
-            .faces
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.persistent_name.as_str(), i as u32))
-            .collect();
-        validate_job(job, &name_to_face)?;
+    fn solve(&self, job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
+        let prepared = prepare_model(job, progress)?;
+        match job.analysis {
+            WireAnalysisType::Static => solve_static_job(job, prepared, progress),
+            WireAnalysisType::Modal { .. } => modal::solve_modal_job(job, prepared, progress),
+        }
+    }
+}
 
-        // Flag any inferred faces used by BCs or loads.
-        let check_face = |owner: &str, name: &str, warnings: &mut Vec<String>| -> Result<u32, WorkerError> {
-            let &idx = name_to_face.get(name).ok_or_else(|| WorkerError::UnknownFace {
-                owner: owner.to_string(),
-                face: name.to_string(),
-            })?;
-            if job.geometry.faces.get(idx as usize).is_some_and(|f| f.inferred) {
-                warnings.push(format!(
-                    "{owner}: bound to inferred face '{name}' (topology may shift after CAD edits)"
-                ));
+/// Solver limits and the thread cap of a job.
+fn solver_limits(job: &WireJob) -> (Limits, usize) {
+    let mut limits = Limits::default();
+    if let Some(max_dofs) = job.limits.max_dofs {
+        limits.max_dofs = max_dofs;
+    }
+    if let Some(max_factor_entries) = job.limits.max_factor_entries {
+        limits.max_factor_entries = max_factor_entries;
+    }
+    (limits, job.limits.max_threads.unwrap_or_else(default_worker_threads))
+}
+
+/// Validate a job, mesh it (CDT + curved Tet10 quality pipeline) and build its FieldCraft model:
+/// the material, the supports and one analysis step (`Static` with the job's loads, or `Modal`
+/// without them). Static and modal studies share every line of this.
+fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, WorkerError> {
+    progress(WireStage::Validating, "Checking the study", 0.05);
+    let mut warnings = Vec::new();
+    let name_to_face: BTreeMap<&str, u32> = job
+        .geometry
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.persistent_name.as_str(), i as u32))
+        .collect();
+    let (step_name, procedure) = match job.analysis {
+        WireAnalysisType::Static => {
+            validate_job(job, &name_to_face)?;
+            (STATIC_STEP, Procedure::Static {})
+        }
+        WireAnalysisType::Modal { modes, min_hz, max_hz } => {
+            // A free or partly supported body is valid here: its rigid-body modes come out at
+            // (near) zero frequency, so the static six-motion check is skipped.
+            modal::validate_modal_job(job, &name_to_face, modes, min_hz, max_hz)?;
+            if !job.loads.is_empty() {
+                warnings.push(modal::LOADS_IGNORED_WARNING.to_string());
             }
-            Ok(idx)
-        };
-
-        // 1. Volume mesh (CDT + curved Tet10 quality pipeline).
-        progress(WireStage::Meshing, "Meshing the part", 0.15);
-        let mesh_start = Instant::now();
-        let surf_opts = SurfaceOptions {
-            weld_distance: job.geometry.weld_distance_m,
-            ..SurfaceOptions::default()
-        };
-        let surface = BoundarySurface::new(
-            &job.geometry.positions_m,
-            &job.geometry.triangles,
-            &job.geometry.tri_face,
-            &surf_opts,
-        )?;
-        let cdt_mesh = cdt::tetrahedralize(&surface, &CdtOptions::default())?;
-        let analytics: Vec<Option<AnalyticSurface>> =
-            job.geometry.faces.iter().map(|f| f.analytic.map(to_analytic)).collect();
-        let mut qopts = QualityOptions {
-            size: job.mesh.target_size_m,
-            order: if job.mesh.quadratic { Order::Quadratic } else { Order::Linear },
-            max_tets: job.mesh.max_tets,
-            proximity: job.mesh.layers_through_thickness.unwrap_or(DEFAULT_LAYERS_THROUGH_THICKNESS),
-            ..QualityOptions::default()
-        };
-        for local in &job.mesh.local_sizes {
-            let mut fids = Vec::with_capacity(local.face_names.len());
-            for fname in &local.face_names {
-                fids.push(check_face(&local.name, fname, &mut warnings)?);
-            }
-            let tris = supports::face_triangles(&job.geometry, &fids);
-            if tris.is_empty() {
-                return Err(WorkerError::invalid(Some(&local.name), "the local mesh size's faces have no triangles"));
-            }
-            qopts.locals.push(LocalSize { region: Region::Triangles(tris), size: local.target_size_m });
+            (MODAL_STEP, Procedure::Frequency { modes, min_hz, max_hz })
         }
-        let qmesh = tet::quality_mesh(&surface, &cdt_mesh, analytics, &qopts)?;
-        let mesh_elapsed_ms = mesh_start.elapsed().as_millis() as u64;
+    };
 
-        if qmesh.report.output.inadmissible > 0 {
-            return Err(WorkerError::MeshQuality(format!(
-                "{} inadmissible elements in output mesh",
-                qmesh.report.output.inadmissible
-            )));
-        }
-
-        // Check volume parity if CAD volume was supplied.
-        let cad_volume_error_rel = job.geometry.cad_volume_m3.map(|cad_v| {
-            ((qmesh.report.volume - cad_v) / cad_v.max(1e-30)).abs()
-        });
-        if let Some(err) = cad_volume_error_rel
-            && err > 0.05
-        {
-            warnings.push(format!("Mesh volume differs from CAD volume by {:.2}%", err * 100.0));
-        }
-
-        // 2. Assemble FieldCraft Model.
-        progress(WireStage::Assembling, "Building the analysis model", 0.45);
-        let mut model = Model::default();
-        for (i, &pt) in qmesh.points.iter().enumerate() {
-            model.set_node((i + 1) as u32, pt)?;
-        }
-        let mut all_elements = Vec::with_capacity(qmesh.elements.len());
-        for (i, conn) in qmesh.elements.iter().enumerate() {
-            let label = (i + 1) as u32;
-            let nodes_1based: Vec<u32> = conn.iter().map(|&n| n + 1).collect();
-            model.set_element(label, qmesh.kind, nodes_1based)?;
-            all_elements.push(label);
-        }
-
-        let mat_name = sanitize_fc_name("MAT", &job.material.name);
-        model.add_material(
-            &mat_name,
-            Material {
-                elastic: Some(Elastic::Isotropic {
-                    young: job.material.young_pa,
-                    poisson: job.material.poisson,
-                }),
-                density: job.material.density_kg_m3,
-                ..Material::default()
-            },
-        )?;
-        model.add_set("ALL_SOLIDS", Set { elements: all_elements, ..Set::default() })?;
-        model.add_section(
-            "SOLID_SEC",
-            Section {
-                set: "ALL_SOLIDS".into(),
-                material: mat_name,
-                kind: SectionKind::Solid {},
-                formulation: Formulation::default(),
-                reference_point: None,
-            },
-        )?;
-        model.add_step(Step::new("Static", Procedure::Static {}), None)?;
-
-        // Group mesh boundary nodes and element faces by B-rep face index. Face areas use the
-        // curved quadratic geometry (same rule as the solver's traction integral) so a total
-        // force spread as a uniform traction sums back to exactly the requested force.
-        let mut face_nodes: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        let mut face_elem_faces: BTreeMap<u32, Vec<ElementFace>> = BTreeMap::new();
-        let mut face_areas: BTreeMap<u32, f64> = BTreeMap::new();
-        let mut face_moments: BTreeMap<u32, ([f64; 3], f64)> = BTreeMap::new();
-        let kind_faces = qmesh.kind.faces();
-        for b in &qmesh.boundary {
-            let elem_idx = b.tet as usize;
-            let elem_label = b.tet + 1;
-            let Some(ef_num) = b.element_face() else {
-                continue;
-            };
-            let (Some(conn), Some(face_slots)) =
-                (qmesh.elements.get(elem_idx), kind_faces.get((ef_num as usize).wrapping_sub(1)))
-            else {
-                return Err(WorkerError::Internal(format!(
-                    "boundary face {ef_num} of element {elem_label} is outside the mesh"
-                )));
-            };
-            face_elem_faces
-                .entry(b.face)
-                .or_default()
-                .push(ElementFace { element: elem_label, face: ef_num });
-
-            let set = face_nodes.entry(b.face).or_default();
-            let mut xyz = Vec::with_capacity(face_slots.len());
-            for &slot in *face_slots {
-                let node = conn.get(slot).copied().ok_or_else(|| {
-                    WorkerError::Internal(format!("element {elem_label} has no node slot {slot}"))
-                })?;
-                set.insert(node + 1);
-                let p = qmesh.points.get(node as usize).copied().ok_or_else(|| {
-                    WorkerError::Internal(format!("element {elem_label} references missing node {node}"))
-                })?;
-                xyz.push(p);
-            }
-            *face_areas.entry(b.face).or_insert(0.0) += face_area::element_face_area(&xyz);
-            // First moment ∫ x dA on the face's own (curved) geometry, with the solver's rule.
-            let moment = face_moments.entry(b.face).or_insert(([0.0; 3], 0.0));
-            fieldcraft_model::nodal::integrate_face(&xyz, |shape, nda| {
-                let da = vec3_norm(nda);
-                for (n, x) in shape.iter().zip(&xyz) {
-                    for (acc, xk) in moment.0.iter_mut().zip(x) {
-                        *acc += n * xk * da;
-                    }
-                }
-                moment.1 += da;
-            })?;
-        }
-
-        // Mesh nodes and element faces of a list of B-rep faces.
-        let collect = |owner: &str, faces: &[String], warnings: &mut Vec<String>| -> Result<BoundGroup, WorkerError> {
-            let mut out = BoundGroup::default();
-            for fname in faces {
-                let fid = check_face(owner, fname, warnings)?;
-                let empty = || WorkerError::EmptyBoundaryFace { owner: owner.to_string(), face: fname.clone() };
-                out.nodes.extend(face_nodes.get(&fid).ok_or_else(empty)?.iter().copied());
-                out.faces.extend_from_slice(face_elem_faces.get(&fid).ok_or_else(empty)?);
-                out.area += face_areas.get(&fid).copied().unwrap_or(0.0);
-                if let Some((m, a)) = face_moments.get(&fid) {
-                    for (acc, mk) in out.first_moment.iter_mut().zip(m) {
-                        *acc += mk;
-                    }
-                    out.moment_area += a;
-                }
-                out.fids.push(fid);
-            }
-            Ok(out)
-        };
-
-        // Apply constraints.
-        for (idx, c) in job.constraints.iter().enumerate() {
-            let name = c.name();
-            let group = collect(name, c.face_names(), &mut warnings)?;
-            let set_name = format!("BC_SET_{idx}");
-            let bc_name = format!("BC_{idx}_{}", sanitize_fc_name("C", name));
-            let bc_name = &bc_name[..bc_name.len().min(64)];
-            let target = Target::Set(set_name.clone());
-            let node_set = || Set { nodes: group.nodes.iter().copied().collect(), ..Set::default() };
-            let (set, bc) = match c {
-                WireConstraint::Fixed { .. } => (
-                    node_set(),
-                    BoundaryCondition::Displacement { target, values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
-                ),
-                WireConstraint::Displacement { values_m, .. } => (
-                    node_set(),
-                    BoundaryCondition::Displacement {
-                        target,
-                        values: [values_m[0], values_m[1], values_m[2], None, None, None],
-                    },
-                ),
-                // FieldCraft holds each node along the averaged normal of the set's element faces
-                // around it; the face-node list only satisfies the "set has nodes" check.
-                WireConstraint::Frictionless { .. } => (
-                    Set { nodes: group.nodes.iter().copied().collect(), faces: group.faces.clone(), ..Set::default() },
-                    BoundaryCondition::Frictionless { target },
-                ),
-                WireConstraint::Symmetry { normal, .. } => {
-                    let n = supports::symmetry_normal(&job.geometry, name, &group.fids, *normal)?;
-                    let plane = fieldcraft_model::Symmetry::from_normal(n).ok_or_else(|| {
-                        WorkerError::invalid(Some(name), "the symmetry plane normal must be finite and not zero")
-                    })?;
-                    (node_set(), BoundaryCondition::Symmetry { target, plane })
-                }
-                WireConstraint::Cylindrical { origin_m, axis, radial_m, axial_m, tangential_m, .. } => {
-                    let (origin, axis) =
-                        supports::cylinder_axis(&job.geometry, name, "cylindrical support", &group.fids, *origin_m, *axis)?;
-                    (
-                        node_set(),
-                        BoundaryCondition::Cylindrical {
-                            target,
-                            origin,
-                            axis,
-                            radial: *radial_m,
-                            axial: *axial_m,
-                            tangential: *tangential_m,
-                        },
-                    )
-                }
-            };
-            model.add_set(&set_name, set)?;
-            model.add_boundary_condition(bc_name, bc)?;
-            model.set_boundary_condition_active("Static", bc_name, true)?;
-        }
-
-        // Apply loads.
-        for (idx, load) in job.loads.iter().enumerate() {
-            let name = load.name();
-            let set_name = format!("LOAD_SET_{idx}");
-            let load_name = format!("LD_{idx}_{}", sanitize_fc_name("L", name));
-            let load_name = &load_name[..load_name.len().min(64)];
-            let mut face_set = |group: &BoundGroup| model.add_set(&set_name, Set { faces: group.faces.clone(), ..Set::default() });
-            let fc_load = match load {
-                WireLoad::ForceOnFaces { face_names, force_n, .. } => {
-                    let group = collect(name, face_names, &mut warnings)?;
-                    if !(group.area.is_finite() && group.area > 0.0) {
-                        return Err(WorkerError::MeshQuality(format!("load '{name}' has zero face area")));
-                    }
-                    face_set(&group)?;
-                    let traction = force_n.map(|f| f / group.area);
-                    Load::Traction { set: set_name.clone(), vector: traction }
-                }
-                WireLoad::Pressure { face_names, pressure_pa, .. } => {
-                    face_set(&collect(name, face_names, &mut warnings)?)?;
-                    Load::Pressure { set: set_name.clone(), magnitude: *pressure_pa }
-                }
-                WireLoad::Gravity { acceleration_m_s2, .. } => {
-                    Load::Gravity { acceleration: *acceleration_m_s2, set: None }
-                }
-                WireLoad::RemoteLoad { face_names, point_m, force_n, moment_n_m, .. } => {
-                    let group = collect(name, face_names, &mut warnings)?;
-                    let point = match point_m {
-                        Some(p) => *p,
-                        None => group.centroid().ok_or_else(|| {
-                            WorkerError::MeshQuality(format!("load '{name}' has zero face area"))
-                        })?,
-                    };
-                    face_set(&group)?;
-                    Load::RemoteLoad { set: set_name.clone(), point, force: *force_n, moment: *moment_n_m }
-                }
-                WireLoad::BearingLoad { face_names, origin_m, axis, force_n, .. } => {
-                    let group = collect(name, face_names, &mut warnings)?;
-                    let (origin, axis) =
-                        supports::cylinder_axis(&job.geometry, name, "bearing load", &group.fids, *origin_m, *axis)?;
-                    let f = vec3_norm(*force_n);
-                    if supports::dot(axis, *force_n).abs() > BEARING_AXIAL_RELATIVE * f {
-                        return Err(WorkerError::invalid_hint(
-                            Some(name),
-                            "a bearing load's force must be perpendicular to the cylinder axis",
-                            "Apply the axial part of the force as a separate force on the faces.",
-                        ));
-                    }
-                    face_set(&group)?;
-                    Load::BearingLoad { set: set_name.clone(), origin, axis, force: *force_n }
-                }
-                WireLoad::Centrifugal { angular_velocity_rad_s, point_m, axis, .. } => Load::Centrifugal {
-                    angular_velocity: *angular_velocity_rad_s,
-                    point: *point_m,
-                    axis: *axis,
-                    set: None,
-                },
-            };
-            model.add_load(load_name, fc_load)?;
-            model.set_load_active("Static", load_name, true)?;
-        }
-
-        // 3. Solve static step (respecting thread cap).
-        progress(WireStage::Solving, "Solving", 0.55);
-        let solve_start = Instant::now();
-        let mut limits = Limits::default();
-        if let Some(max_dofs) = job.limits.max_dofs {
-            limits.max_dofs = max_dofs;
-        }
-        if let Some(max_factor_entries) = job.limits.max_factor_entries {
-            limits.max_factor_entries = max_factor_entries;
-        }
-        let threads = job.limits.max_threads.unwrap_or_else(default_worker_threads);
-        let res = fieldcraft_parallel::with_threads(threads, || {
-            solve_static(&model, Some("Static"), &limits)
+    // Flag any inferred faces used by BCs or loads.
+    let check_face = |owner: &str, name: &str, warnings: &mut Vec<String>| -> Result<u32, WorkerError> {
+        let &idx = name_to_face.get(name).ok_or_else(|| WorkerError::UnknownFace {
+            owner: owner.to_string(),
+            face: name.to_string(),
         })?;
-        let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
-
-        progress(WireStage::RecoveringStress, "Recovering stresses", 0.85);
-        warnings.extend(res.warnings.iter().cloned());
-
-        let max_displacement_m = res
-            .displacement
-            .iter()
-            .map(|u| vec3_norm(*u))
-            .fold(0.0_f64, f64::max);
-        let max_von_mises_pa = res.von_mises.iter().copied().fold(0.0_f64, f64::max);
-        let min_safety_factor = job.material.yield_pa.and_then(|sy| {
-            if max_von_mises_pa > 0.0 {
-                Some(sy / max_von_mises_pa)
-            } else {
-                None
-            }
-        });
-
-        let applied = res.applied_total;
-        let reaction = res.reaction_total;
-        let imbalance = [
-            applied[0] + reaction[0],
-            applied[1] + reaction[1],
-            applied[2] + reaction[2],
-        ];
-        let applied_norm = vec3_norm(applied);
-        let equilibrium_error_rel = if applied_norm > 1e-12 {
-            vec3_norm(imbalance) / applied_norm
-        } else {
-            vec3_norm(imbalance)
-        };
-
-        // Approximate external work U = 0.5 * sum(F_ext . u) using reaction + applied work check:
-        // For uniform end load / pressure, compute strain energy from nodal stress/displacement or
-        // directly from element integration points. Here compute 0.5 * sum(sigma : eps * dV) via
-        // nodal reaction/work isn't available without f_ext vector, so compute from elastic tensor.
-        let strain_energy_j = compute_strain_energy(
-            &qmesh.points,
-            &qmesh.elements,
-            qmesh.kind,
-            &res.elements,
-            job.material.young_pa,
-            job.material.poisson,
-        );
-
-        let surface_field = extract_surface_field(&qmesh, &res, &job.geometry.faces);
-        let surface_max_von_mises_pa = f64::from(surface_field.max_von_mises_pa());
-        if max_von_mises_pa > surface_max_von_mises_pa * 1.05 {
+        if job.geometry.faces.get(idx as usize).is_some_and(|f| f.inferred) {
             warnings.push(format!(
-                "Peak von Mises stress is inside the part ({:.4} MPa), {:.1}% above the highest surface value ({:.4} MPa); the surface contour does not show it",
-                max_von_mises_pa * 1e-6,
-                (max_von_mises_pa / surface_max_von_mises_pa.max(f64::MIN_POSITIVE) - 1.0) * 100.0,
-                surface_max_von_mises_pa * 1e-6
+                "{owner}: bound to inferred face '{name}' (topology may shift after CAD edits)"
             ));
         }
+        Ok(idx)
+    };
 
-        // "Can I trust this number?": mesh shape quality and element-to-element stress jumps.
-        let mesh_quality = diagnostics::mesh_quality(&qmesh);
-        let stress_jump = diagnostics::stress_jump(&surface_field, &res.elements);
-        if let Some(warning) = stress_jump.as_ref().and_then(diagnostics::stress_jump_warning) {
-            warnings.push(warning);
+    // 1. Volume mesh (CDT + curved Tet10 quality pipeline).
+    progress(WireStage::Meshing, "Meshing the part", 0.15);
+    let mesh_start = Instant::now();
+    let surf_opts = SurfaceOptions {
+        weld_distance: job.geometry.weld_distance_m,
+        ..SurfaceOptions::default()
+    };
+    let surface = BoundarySurface::new(
+        &job.geometry.positions_m,
+        &job.geometry.triangles,
+        &job.geometry.tri_face,
+        &surf_opts,
+    )?;
+    let cdt_mesh = cdt::tetrahedralize(&surface, &CdtOptions::default())?;
+    let analytics: Vec<Option<AnalyticSurface>> =
+        job.geometry.faces.iter().map(|f| f.analytic.map(to_analytic)).collect();
+    let mut qopts = QualityOptions {
+        size: job.mesh.target_size_m,
+        order: if job.mesh.quadratic { Order::Quadratic } else { Order::Linear },
+        max_tets: job.mesh.max_tets,
+        proximity: job.mesh.layers_through_thickness.unwrap_or(DEFAULT_LAYERS_THROUGH_THICKNESS),
+        ..QualityOptions::default()
+    };
+    for local in &job.mesh.local_sizes {
+        let mut fids = Vec::with_capacity(local.face_names.len());
+        for fname in &local.face_names {
+            fids.push(check_face(&local.name, fname, &mut warnings)?);
         }
-        let volume_vtu = if job.export_volume_vtu { Some(vtu::volume_vtu(&qmesh, &res)?) } else { None };
-
-        let summary = WireResultSummary {
-            protocol_version: PROTOCOL_VERSION,
-            job_id: job.job_id.clone(),
-            study_id: job.study_id.clone(),
-            node_count: qmesh.points.len(),
-            element_count: qmesh.elements.len(),
-            dof_count: res.stats.dofs,
-            equation_count: res.stats.equations,
-            factor_entries: res.stats.factor_entries,
-            mesh_volume_m3: qmesh.report.volume,
-            cad_volume_error_rel,
-            min_scaled_jacobian: qmesh.report.output.min_scaled_jacobian,
-            straightened_edges: qmesh.report.straightened,
-            unsnapped_vertices: qmesh.report.unsnapped,
-            max_displacement_m,
-            max_von_mises_pa,
-            min_safety_factor,
-            applied_force_n: applied,
-            reaction_force_n: reaction,
-            equilibrium_error_rel,
-            strain_energy_j,
-            mesh_elapsed_ms,
-            solve_elapsed_ms,
-            warnings,
-            surface_field_file: Some("surface_field.bin".into()),
-            surface_max_von_mises_pa,
-            stress_is_nodal_averaged: true,
-            worker_fingerprint: worker_info().cache_fingerprint(),
-            mesh_quality: Some(mesh_quality),
-            stress_jump,
-            // Set once `results/mesh.vtu` is on disk (`run_job_folder`).
-            volume_vtu_file: None,
-        };
-
-        Ok(StaticOutput { summary, surface_field, volume_vtu })
+        let tris = supports::face_triangles(&job.geometry, &fids);
+        if tris.is_empty() {
+            return Err(WorkerError::invalid(Some(&local.name), "the local mesh size's faces have no triangles"));
+        }
+        qopts.locals.push(LocalSize { region: Region::Triangles(tris), size: local.target_size_m });
     }
+    let qmesh = tet::quality_mesh(&surface, &cdt_mesh, analytics, &qopts)?;
+    let mesh_elapsed_ms = mesh_start.elapsed().as_millis() as u64;
+
+    if qmesh.report.output.inadmissible > 0 {
+        return Err(WorkerError::MeshQuality(format!(
+            "{} inadmissible elements in output mesh",
+            qmesh.report.output.inadmissible
+        )));
+    }
+
+    // Check volume parity if CAD volume was supplied.
+    let cad_volume_error_rel = job.geometry.cad_volume_m3.map(|cad_v| {
+        ((qmesh.report.volume - cad_v) / cad_v.max(1e-30)).abs()
+    });
+    if let Some(err) = cad_volume_error_rel
+        && err > 0.05
+    {
+        warnings.push(format!("Mesh volume differs from CAD volume by {:.2}%", err * 100.0));
+    }
+
+    // 2. Assemble FieldCraft Model.
+    progress(WireStage::Assembling, "Building the analysis model", 0.45);
+    let mut model = Model::default();
+    for (i, &pt) in qmesh.points.iter().enumerate() {
+        model.set_node((i + 1) as u32, pt)?;
+    }
+    let mut all_elements = Vec::with_capacity(qmesh.elements.len());
+    for (i, conn) in qmesh.elements.iter().enumerate() {
+        let label = (i + 1) as u32;
+        let nodes_1based: Vec<u32> = conn.iter().map(|&n| n + 1).collect();
+        model.set_element(label, qmesh.kind, nodes_1based)?;
+        all_elements.push(label);
+    }
+
+    let mat_name = sanitize_fc_name("MAT", &job.material.name);
+    model.add_material(
+        &mat_name,
+        Material {
+            elastic: Some(Elastic::Isotropic {
+                young: job.material.young_pa,
+                poisson: job.material.poisson,
+            }),
+            density: job.material.density_kg_m3,
+            ..Material::default()
+        },
+    )?;
+    model.add_set("ALL_SOLIDS", Set { elements: all_elements, ..Set::default() })?;
+    model.add_section(
+        "SOLID_SEC",
+        Section {
+            set: "ALL_SOLIDS".into(),
+            material: mat_name,
+            kind: SectionKind::Solid {},
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
+    )?;
+    model.add_step(Step::new(step_name, procedure), None)?;
+
+    // Group mesh boundary nodes and element faces by B-rep face index. Face areas use the
+    // curved quadratic geometry (same rule as the solver's traction integral) so a total
+    // force spread as a uniform traction sums back to exactly the requested force.
+    let mut face_nodes: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut face_elem_faces: BTreeMap<u32, Vec<ElementFace>> = BTreeMap::new();
+    let mut face_areas: BTreeMap<u32, f64> = BTreeMap::new();
+    let mut face_moments: BTreeMap<u32, ([f64; 3], f64)> = BTreeMap::new();
+    let kind_faces = qmesh.kind.faces();
+    for b in &qmesh.boundary {
+        let elem_idx = b.tet as usize;
+        let elem_label = b.tet + 1;
+        let Some(ef_num) = b.element_face() else {
+            continue;
+        };
+        let (Some(conn), Some(face_slots)) =
+            (qmesh.elements.get(elem_idx), kind_faces.get((ef_num as usize).wrapping_sub(1)))
+        else {
+            return Err(WorkerError::Internal(format!(
+                "boundary face {ef_num} of element {elem_label} is outside the mesh"
+            )));
+        };
+        face_elem_faces
+            .entry(b.face)
+            .or_default()
+            .push(ElementFace { element: elem_label, face: ef_num });
+
+        let set = face_nodes.entry(b.face).or_default();
+        let mut xyz = Vec::with_capacity(face_slots.len());
+        for &slot in *face_slots {
+            let node = conn.get(slot).copied().ok_or_else(|| {
+                WorkerError::Internal(format!("element {elem_label} has no node slot {slot}"))
+            })?;
+            set.insert(node + 1);
+            let p = qmesh.points.get(node as usize).copied().ok_or_else(|| {
+                WorkerError::Internal(format!("element {elem_label} references missing node {node}"))
+            })?;
+            xyz.push(p);
+        }
+        *face_areas.entry(b.face).or_insert(0.0) += face_area::element_face_area(&xyz);
+        // First moment ∫ x dA on the face's own (curved) geometry, with the solver's rule.
+        let moment = face_moments.entry(b.face).or_insert(([0.0; 3], 0.0));
+        fieldcraft_model::nodal::integrate_face(&xyz, |shape, nda| {
+            let da = vec3_norm(nda);
+            for (n, x) in shape.iter().zip(&xyz) {
+                for (acc, xk) in moment.0.iter_mut().zip(x) {
+                    *acc += n * xk * da;
+                }
+            }
+            moment.1 += da;
+        })?;
+    }
+
+    // Mesh nodes and element faces of a list of B-rep faces.
+    let collect = |owner: &str, faces: &[String], warnings: &mut Vec<String>| -> Result<BoundGroup, WorkerError> {
+        let mut out = BoundGroup::default();
+        for fname in faces {
+            let fid = check_face(owner, fname, warnings)?;
+            let empty = || WorkerError::EmptyBoundaryFace { owner: owner.to_string(), face: fname.clone() };
+            out.nodes.extend(face_nodes.get(&fid).ok_or_else(empty)?.iter().copied());
+            out.faces.extend_from_slice(face_elem_faces.get(&fid).ok_or_else(empty)?);
+            out.area += face_areas.get(&fid).copied().unwrap_or(0.0);
+            if let Some((m, a)) = face_moments.get(&fid) {
+                for (acc, mk) in out.first_moment.iter_mut().zip(m) {
+                    *acc += mk;
+                }
+                out.moment_area += a;
+            }
+            out.fids.push(fid);
+        }
+        Ok(out)
+    };
+
+    // Apply constraints.
+    for (idx, c) in job.constraints.iter().enumerate() {
+        let name = c.name();
+        let group = collect(name, c.face_names(), &mut warnings)?;
+        let set_name = format!("BC_SET_{idx}");
+        let bc_name = format!("BC_{idx}_{}", sanitize_fc_name("C", name));
+        let bc_name = &bc_name[..bc_name.len().min(64)];
+        let target = Target::Set(set_name.clone());
+        let node_set = || Set { nodes: group.nodes.iter().copied().collect(), ..Set::default() };
+        let (set, bc) = match c {
+            WireConstraint::Fixed { .. } => (
+                node_set(),
+                BoundaryCondition::Displacement { target, values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
+            ),
+            WireConstraint::Displacement { values_m, .. } => (
+                node_set(),
+                BoundaryCondition::Displacement {
+                    target,
+                    values: [values_m[0], values_m[1], values_m[2], None, None, None],
+                },
+            ),
+            // FieldCraft holds each node along the averaged normal of the set's element faces
+            // around it; the face-node list only satisfies the "set has nodes" check.
+            WireConstraint::Frictionless { .. } => (
+                Set { nodes: group.nodes.iter().copied().collect(), faces: group.faces.clone(), ..Set::default() },
+                BoundaryCondition::Frictionless { target },
+            ),
+            WireConstraint::Symmetry { normal, .. } => {
+                let n = supports::symmetry_normal(&job.geometry, name, &group.fids, *normal)?;
+                let plane = fieldcraft_model::Symmetry::from_normal(n).ok_or_else(|| {
+                    WorkerError::invalid(Some(name), "the symmetry plane normal must be finite and not zero")
+                })?;
+                (node_set(), BoundaryCondition::Symmetry { target, plane })
+            }
+            WireConstraint::Cylindrical { origin_m, axis, radial_m, axial_m, tangential_m, .. } => {
+                let (origin, axis) =
+                    supports::cylinder_axis(&job.geometry, name, "cylindrical support", &group.fids, *origin_m, *axis)?;
+                (
+                    node_set(),
+                    BoundaryCondition::Cylindrical {
+                        target,
+                        origin,
+                        axis,
+                        radial: *radial_m,
+                        axial: *axial_m,
+                        tangential: *tangential_m,
+                    },
+                )
+            }
+        };
+        model.add_set(&set_name, set)?;
+        model.add_boundary_condition(bc_name, bc)?;
+        model.set_boundary_condition_active(step_name, bc_name, true)?;
+    }
+
+    // Apply loads (a modal study has none: see `active_loads`).
+    for (idx, load) in active_loads(job).iter().enumerate() {
+        let name = load.name();
+        let set_name = format!("LOAD_SET_{idx}");
+        let load_name = format!("LD_{idx}_{}", sanitize_fc_name("L", name));
+        let load_name = &load_name[..load_name.len().min(64)];
+        let mut face_set = |group: &BoundGroup| model.add_set(&set_name, Set { faces: group.faces.clone(), ..Set::default() });
+        let fc_load = match load {
+            WireLoad::ForceOnFaces { face_names, force_n, .. } => {
+                let group = collect(name, face_names, &mut warnings)?;
+                if !(group.area.is_finite() && group.area > 0.0) {
+                    return Err(WorkerError::MeshQuality(format!("load '{name}' has zero face area")));
+                }
+                face_set(&group)?;
+                let traction = force_n.map(|f| f / group.area);
+                Load::Traction { set: set_name.clone(), vector: traction }
+            }
+            WireLoad::Pressure { face_names, pressure_pa, .. } => {
+                face_set(&collect(name, face_names, &mut warnings)?)?;
+                Load::Pressure { set: set_name.clone(), magnitude: *pressure_pa }
+            }
+            WireLoad::Gravity { acceleration_m_s2, .. } => {
+                Load::Gravity { acceleration: *acceleration_m_s2, set: None }
+            }
+            WireLoad::RemoteLoad { face_names, point_m, force_n, moment_n_m, .. } => {
+                let group = collect(name, face_names, &mut warnings)?;
+                let point = match point_m {
+                    Some(p) => *p,
+                    None => group.centroid().ok_or_else(|| {
+                        WorkerError::MeshQuality(format!("load '{name}' has zero face area"))
+                    })?,
+                };
+                face_set(&group)?;
+                Load::RemoteLoad { set: set_name.clone(), point, force: *force_n, moment: *moment_n_m }
+            }
+            WireLoad::BearingLoad { face_names, origin_m, axis, force_n, .. } => {
+                let group = collect(name, face_names, &mut warnings)?;
+                let (origin, axis) =
+                    supports::cylinder_axis(&job.geometry, name, "bearing load", &group.fids, *origin_m, *axis)?;
+                let f = vec3_norm(*force_n);
+                if supports::dot(axis, *force_n).abs() > BEARING_AXIAL_RELATIVE * f {
+                    return Err(WorkerError::invalid_hint(
+                        Some(name),
+                        "a bearing load's force must be perpendicular to the cylinder axis",
+                        "Apply the axial part of the force as a separate force on the faces.",
+                    ));
+                }
+                face_set(&group)?;
+                Load::BearingLoad { set: set_name.clone(), origin, axis, force: *force_n }
+            }
+            WireLoad::Centrifugal { angular_velocity_rad_s, point_m, axis, .. } => Load::Centrifugal {
+                angular_velocity: *angular_velocity_rad_s,
+                point: *point_m,
+                axis: *axis,
+                set: None,
+            },
+        };
+        model.add_load(load_name, fc_load)?;
+        model.set_load_active(step_name, load_name, true)?;
+    }
+
+    Ok(Prepared { qmesh, model, warnings, mesh_elapsed_ms, cad_volume_error_rel })
+}
+
+/// Solve a prepared static study and recover its stresses, surface field and summary.
+fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel } = prepared;
+    // 3. Solve static step (respecting thread cap).
+    progress(WireStage::Solving, "Solving", 0.55);
+    let solve_start = Instant::now();
+    let (limits, threads) = solver_limits(job);
+    let res = fieldcraft_parallel::with_threads(threads, || {
+        solve_static(&model, Some(STATIC_STEP), &limits)
+    })?;
+    let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
+
+    progress(WireStage::RecoveringStress, "Recovering stresses", 0.85);
+    warnings.extend(res.warnings.iter().cloned());
+
+    let max_displacement_m = res
+        .displacement
+        .iter()
+        .map(|u| vec3_norm(*u))
+        .fold(0.0_f64, f64::max);
+    let max_von_mises_pa = res.von_mises.iter().copied().fold(0.0_f64, f64::max);
+    let min_safety_factor = job.material.yield_pa.and_then(|sy| {
+        if max_von_mises_pa > 0.0 {
+            Some(sy / max_von_mises_pa)
+        } else {
+            None
+        }
+    });
+
+    let applied = res.applied_total;
+    let reaction = res.reaction_total;
+    let imbalance = [
+        applied[0] + reaction[0],
+        applied[1] + reaction[1],
+        applied[2] + reaction[2],
+    ];
+    let applied_norm = vec3_norm(applied);
+    let equilibrium_error_rel = if applied_norm > 1e-12 {
+        vec3_norm(imbalance) / applied_norm
+    } else {
+        vec3_norm(imbalance)
+    };
+
+    // Approximate external work U = 0.5 * sum(F_ext . u) using reaction + applied work check:
+    // For uniform end load / pressure, compute strain energy from nodal stress/displacement or
+    // directly from element integration points. Here compute 0.5 * sum(sigma : eps * dV) via
+    // nodal reaction/work isn't available without f_ext vector, so compute from elastic tensor.
+    let strain_energy_j = compute_strain_energy(
+        &qmesh.points,
+        &qmesh.elements,
+        qmesh.kind,
+        &res.elements,
+        job.material.young_pa,
+        job.material.poisson,
+    );
+
+    let surface_field = extract_surface_field(&qmesh, &res, &job.geometry.faces);
+    let surface_max_von_mises_pa = f64::from(surface_field.max_von_mises_pa());
+    if max_von_mises_pa > surface_max_von_mises_pa * 1.05 {
+        warnings.push(format!(
+            "Peak von Mises stress is inside the part ({:.4} MPa), {:.1}% above the highest surface value ({:.4} MPa); the surface contour does not show it",
+            max_von_mises_pa * 1e-6,
+            (max_von_mises_pa / surface_max_von_mises_pa.max(f64::MIN_POSITIVE) - 1.0) * 100.0,
+            surface_max_von_mises_pa * 1e-6
+        ));
+    }
+
+    // "Can I trust this number?": mesh shape quality and element-to-element stress jumps.
+    let mesh_quality = diagnostics::mesh_quality(&qmesh);
+    let stress_jump = diagnostics::stress_jump(&surface_field, &res.elements);
+    if let Some(warning) = stress_jump.as_ref().and_then(diagnostics::stress_jump_warning) {
+        warnings.push(warning);
+    }
+    let volume_vtu = if job.export_volume_vtu { Some(vtu::volume_vtu(&qmesh, &res)?) } else { None };
+
+    let summary = WireResultSummary {
+        protocol_version: PROTOCOL_VERSION,
+        job_id: job.job_id.clone(),
+        study_id: job.study_id.clone(),
+        node_count: qmesh.points.len(),
+        element_count: qmesh.elements.len(),
+        dof_count: res.stats.dofs,
+        equation_count: res.stats.equations,
+        factor_entries: res.stats.factor_entries,
+        mesh_volume_m3: qmesh.report.volume,
+        cad_volume_error_rel,
+        min_scaled_jacobian: qmesh.report.output.min_scaled_jacobian,
+        straightened_edges: qmesh.report.straightened,
+        unsnapped_vertices: qmesh.report.unsnapped,
+        max_displacement_m,
+        max_von_mises_pa,
+        min_safety_factor,
+        applied_force_n: applied,
+        reaction_force_n: reaction,
+        equilibrium_error_rel,
+        strain_energy_j,
+        mesh_elapsed_ms,
+        solve_elapsed_ms,
+        warnings,
+        surface_field_file: Some("surface_field.bin".into()),
+        surface_max_von_mises_pa,
+        stress_is_nodal_averaged: true,
+        worker_fingerprint: worker_info().cache_fingerprint(),
+        mesh_quality: Some(mesh_quality),
+        stress_jump,
+        // Set once `results/mesh.vtu` is on disk (`run_job_folder`).
+        volume_vtu_file: None,
+        modal: None,
+    };
+
+    Ok(SolveOutput { summary, surface_field, volume_vtu })
 }
 
 /// The frame 0 (`"Static"`) scalar fields of `FXSF` v2, in wire order.
@@ -831,12 +897,8 @@ fn scalar_field(name: &str, unit: &str, location: FieldLocation, values: Vec<f32
     NamedScalarField { name: name.into(), unit: unit.into(), location, min_val, max_val, values }
 }
 
-/// Extract a compact exterior boundary surface mesh with frame 0 (`"Static"`) result fields.
-///
-/// Quadratic Tet10 boundary faces (6 nodes: `[c0, c1, c2, m01, m12, m20]`) are subdivided 1 -> 4
-/// into outward-oriented linear triangles so curved boundaries and quadratic fields render smoothly;
-/// `element_edges` keeps only the six curved perimeter segments of each element face, never the
-/// three internal subdivision edges.
+/// Extract a compact exterior boundary surface mesh ([`SurfaceMesh`]) with frame 0 (`"Static"`)
+/// result fields.
 ///
 /// `von_mises_unavg` is per triangle corner: `res.elements[e].nodal` holds the parent element's own
 /// integration-point stress extrapolated to its nodes (in its node order), so each corner shows the
@@ -844,94 +906,21 @@ fn scalar_field(name: &str, unit: &str, location: FieldLocation, values: Vec<f32
 /// `principal_max` and `principal_min` come from `res.stress`, the nodal average over the elements
 /// sharing a node.
 fn extract_surface_field(
-    qmesh: &fieldcraft_mesh::tet::QualityMesh,
+    qmesh: &QualityMesh,
     res: &fieldcraft_solver::StaticResult,
     faces: &[WireFace],
 ) -> WireSurfaceField {
+    let surface = SurfaceMesh::new(qmesh);
     // Map 1-based solver node label -> index into `res.displacement` / `res.stress`.
-    let mut solver_idx_of: BTreeMap<u32, usize> = BTreeMap::new();
-    for (i, &label) in res.nodes.iter().enumerate() {
-        solver_idx_of.insert(label, i);
-    }
+    let solver_idx_of = label_index(&res.nodes);
 
-    let mut mesh_to_surf: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut surf_mesh_node: Vec<u32> = Vec::new();
-    let mut intern_node = |mesh_node_0: u32| -> u32 {
-        if let Some(&sidx) = mesh_to_surf.get(&mesh_node_0) {
-            return sidx;
-        }
-        let sidx = surf_mesh_node.len() as u32;
-        mesh_to_surf.insert(mesh_node_0, sidx);
-        surf_mesh_node.push(mesh_node_0);
-        sidx
-    };
-
-    let kind_faces = qmesh.kind.faces();
-    let mut tri_indices: Vec<[u32; 3]> = Vec::new();
-    let mut tri_face: Vec<u32> = Vec::new();
-    // Per display-triangle corner: (parent element index, node slot within that element).
-    let mut corner_src: Vec<(usize, usize)> = Vec::new();
-    let mut edges: BTreeSet<[u32; 2]> = BTreeSet::new();
-    let mut add_edge = |a: u32, b: u32| {
-        edges.insert([a.min(b), a.max(b)]);
-    };
-
-    for b in &qmesh.boundary {
-        let Some(ef_num) = b.element_face() else {
-            continue;
-        };
-        let elem = b.tet as usize;
-        let (Some(conn), Some(slots)) =
-            (qmesh.elements.get(elem), kind_faces.get((ef_num as usize).wrapping_sub(1)))
-        else {
-            continue;
-        };
-        let node_at = |k: usize| slots.get(k).and_then(|&s| conn.get(s).map(|&n| (s, n)));
-        if slots.len() == 6 {
-            let (Some(n0), Some(n1), Some(n2), Some(n01), Some(n12), Some(n20)) =
-                (node_at(0), node_at(1), node_at(2), node_at(3), node_at(4), node_at(5))
-            else {
-                continue;
-            };
-            let (c0, c1, c2) = (intern_node(n0.1), intern_node(n1.1), intern_node(n2.1));
-            let (m01, m12, m20) = (intern_node(n01.1), intern_node(n12.1), intern_node(n20.1));
-            for (tri, src) in [
-                ([c0, m01, m20], [n0.0, n01.0, n20.0]),
-                ([m01, c1, m12], [n01.0, n1.0, n12.0]),
-                ([m20, m12, c2], [n20.0, n12.0, n2.0]),
-                ([m01, m12, m20], [n01.0, n12.0, n20.0]),
-            ] {
-                tri_indices.push(tri);
-                tri_face.push(b.face);
-                corner_src.extend(src.map(|slot| (elem, slot)));
-            }
-            for (a, z) in [(c0, m01), (m01, c1), (c1, m12), (m12, c2), (c2, m20), (m20, c0)] {
-                add_edge(a, z);
-            }
-        } else if slots.len() >= 3 {
-            let (Some(n0), Some(n1), Some(n2)) = (node_at(0), node_at(1), node_at(2)) else {
-                continue;
-            };
-            let (c0, c1, c2) = (intern_node(n0.1), intern_node(n1.1), intern_node(n2.1));
-            tri_indices.push([c0, c1, c2]);
-            tri_face.push(b.face);
-            corner_src.extend([n0.0, n1.0, n2.0].map(|slot| (elem, slot)));
-            for (a, z) in [(c0, c1), (c1, c2), (c2, c0)] {
-                add_edge(a, z);
-            }
-        }
-    }
-
-    let nv = surf_mesh_node.len();
-    let mut positions_m = Vec::with_capacity(nv);
+    let nv = surface.mesh_node.len();
     let mut displacements_m = Vec::with_capacity(nv);
     let mut vm_avg = Vec::with_capacity(nv);
     let mut p_max = Vec::with_capacity(nv);
     let mut p_min = Vec::with_capacity(nv);
     let mut disp_mag = Vec::with_capacity(nv);
-    for &mesh_node in &surf_mesh_node {
-        let p = qmesh.points.get(mesh_node as usize).copied().unwrap_or_default();
-        positions_m.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+    for &mesh_node in &surface.mesh_node {
         let ri = solver_idx_of.get(&(mesh_node + 1)).copied();
         let u = ri.and_then(|ri| res.displacement.get(ri)).copied().unwrap_or_default();
         let s = ri.and_then(|ri| res.stress.get(ri)).copied().unwrap_or_default();
@@ -950,12 +939,12 @@ fn extract_surface_field(
         let at = res.elements.binary_search_by_key(&label, |e| e.label).ok()?;
         res.elements.get(at)
     };
-    let mut vm_unavg = Vec::with_capacity(corner_src.len());
-    for (k, &(elem, slot)) in corner_src.iter().enumerate() {
+    let mut vm_unavg = Vec::with_capacity(surface.corner_src.len());
+    for (k, &(elem, slot)) in surface.corner_src.iter().enumerate() {
         let own = elem_stress(elem).and_then(|es| es.nodal.get(slot)).map(fieldcraft_fem::von_mises);
         // Every solid element has its own nodal stresses; the averaged value is only a guard.
         let fallback = || {
-            let corner = tri_indices.get(k / 3).and_then(|t| t.get(k % 3)).copied().unwrap_or(0);
+            let corner = surface.tri_indices.get(k / 3).and_then(|t| t.get(k % 3)).copied().unwrap_or(0);
             vm_avg.get(corner as usize).copied().unwrap_or(0.0)
         };
         vm_unavg.push(own.map_or_else(fallback, |v| v as f32));
@@ -973,19 +962,134 @@ fn extract_surface_field(
         scalar_field("disp_y", "m", FieldLocation::Node, comp(1)),
         scalar_field("disp_z", "m", FieldLocation::Node, comp(2)),
     ];
+    let frame = SurfaceFrame {
+        label: "Static".into(),
+        displacements_m,
+        max_displacement_m: max_displacement_m.max(0.0),
+        fields,
+    };
+    surface.into_field(faces, vec![frame])
+}
 
-    WireSurfaceField {
-        positions_m,
-        tri_indices,
-        tri_face,
-        face_names: faces.iter().map(|f| f.persistent_name.clone()).collect(),
-        element_edges: edges.into_iter().collect(),
-        frames: vec![SurfaceFrame {
-            label: "Static".into(),
-            displacements_m,
-            max_displacement_m: max_displacement_m.max(0.0),
-            fields,
-        }],
+/// 1-based solver node label -> its index in a solver result's per-node arrays.
+fn label_index(labels: &[u32]) -> BTreeMap<u32, usize> {
+    labels.iter().enumerate().map(|(i, &label)| (label, i)).collect()
+}
+
+/// The exterior boundary of a volume mesh as linear display triangles, shared by every result
+/// frame of a [`WireSurfaceField`].
+///
+/// Quadratic Tet10 boundary faces (6 nodes: `[c0, c1, c2, m01, m12, m20]`) are subdivided 1 -> 4
+/// into outward-oriented linear triangles so curved boundaries and quadratic fields render smoothly;
+/// `element_edges` keeps only the six curved perimeter segments of each element face, never the
+/// three internal subdivision edges.
+struct SurfaceMesh {
+    /// The 0-based volume mesh node of each surface vertex.
+    mesh_node: Vec<u32>,
+    positions_m: Vec<[f32; 3]>,
+    tri_indices: Vec<[u32; 3]>,
+    tri_face: Vec<u32>,
+    /// Per display-triangle corner: (parent element index, node slot within that element).
+    corner_src: Vec<(usize, usize)>,
+    element_edges: Vec<[u32; 2]>,
+}
+
+impl SurfaceMesh {
+    fn new(qmesh: &QualityMesh) -> Self {
+        let mut mesh_to_surf: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut surf_mesh_node: Vec<u32> = Vec::new();
+        let mut intern_node = |mesh_node_0: u32| -> u32 {
+            if let Some(&sidx) = mesh_to_surf.get(&mesh_node_0) {
+                return sidx;
+            }
+            let sidx = surf_mesh_node.len() as u32;
+            mesh_to_surf.insert(mesh_node_0, sidx);
+            surf_mesh_node.push(mesh_node_0);
+            sidx
+        };
+
+        let kind_faces = qmesh.kind.faces();
+        let mut tri_indices: Vec<[u32; 3]> = Vec::new();
+        let mut tri_face: Vec<u32> = Vec::new();
+        let mut corner_src: Vec<(usize, usize)> = Vec::new();
+        let mut edges: BTreeSet<[u32; 2]> = BTreeSet::new();
+        let mut add_edge = |a: u32, b: u32| {
+            edges.insert([a.min(b), a.max(b)]);
+        };
+
+        for b in &qmesh.boundary {
+            let Some(ef_num) = b.element_face() else {
+                continue;
+            };
+            let elem = b.tet as usize;
+            let (Some(conn), Some(slots)) =
+                (qmesh.elements.get(elem), kind_faces.get((ef_num as usize).wrapping_sub(1)))
+            else {
+                continue;
+            };
+            let node_at = |k: usize| slots.get(k).and_then(|&s| conn.get(s).map(|&n| (s, n)));
+            if slots.len() == 6 {
+                let (Some(n0), Some(n1), Some(n2), Some(n01), Some(n12), Some(n20)) =
+                    (node_at(0), node_at(1), node_at(2), node_at(3), node_at(4), node_at(5))
+                else {
+                    continue;
+                };
+                let (c0, c1, c2) = (intern_node(n0.1), intern_node(n1.1), intern_node(n2.1));
+                let (m01, m12, m20) = (intern_node(n01.1), intern_node(n12.1), intern_node(n20.1));
+                for (tri, src) in [
+                    ([c0, m01, m20], [n0.0, n01.0, n20.0]),
+                    ([m01, c1, m12], [n01.0, n1.0, n12.0]),
+                    ([m20, m12, c2], [n20.0, n12.0, n2.0]),
+                    ([m01, m12, m20], [n01.0, n12.0, n20.0]),
+                ] {
+                    tri_indices.push(tri);
+                    tri_face.push(b.face);
+                    corner_src.extend(src.map(|slot| (elem, slot)));
+                }
+                for (a, z) in [(c0, m01), (m01, c1), (c1, m12), (m12, c2), (c2, m20), (m20, c0)] {
+                    add_edge(a, z);
+                }
+            } else if slots.len() >= 3 {
+                let (Some(n0), Some(n1), Some(n2)) = (node_at(0), node_at(1), node_at(2)) else {
+                    continue;
+                };
+                let (c0, c1, c2) = (intern_node(n0.1), intern_node(n1.1), intern_node(n2.1));
+                tri_indices.push([c0, c1, c2]);
+                tri_face.push(b.face);
+                corner_src.extend([n0.0, n1.0, n2.0].map(|slot| (elem, slot)));
+                for (a, z) in [(c0, c1), (c1, c2), (c2, c0)] {
+                    add_edge(a, z);
+                }
+            }
+        }
+
+        let positions_m = surf_mesh_node
+            .iter()
+            .map(|&n| {
+                let p = qmesh.points.get(n as usize).copied().unwrap_or_default();
+                [p[0] as f32, p[1] as f32, p[2] as f32]
+            })
+            .collect();
+        SurfaceMesh {
+            mesh_node: surf_mesh_node,
+            positions_m,
+            tri_indices,
+            tri_face,
+            corner_src,
+            element_edges: edges.into_iter().collect(),
+        }
+    }
+
+    /// The surface with its result frames and CAD face names.
+    fn into_field(self, faces: &[WireFace], frames: Vec<SurfaceFrame>) -> WireSurfaceField {
+        WireSurfaceField {
+            positions_m: self.positions_m,
+            tri_indices: self.tri_indices,
+            tri_face: self.tri_face,
+            face_names: faces.iter().map(|f| f.persistent_name.clone()).collect(),
+            element_edges: self.element_edges,
+            frames,
+        }
     }
 }
 
@@ -1241,6 +1345,7 @@ fn axial_bar_job() -> WireJob {
         }],
         limits: WireLimits::default(),
         export_volume_vtu: false,
+        analysis: WireAnalysisType::Static,
     }
 }
 
@@ -1267,6 +1372,7 @@ fn quarter_cylinder_job(job_id: &str, loads: Vec<WireLoad>) -> WireJob {
         loads,
         limits: WireLimits::default(),
         export_volume_vtu: false,
+        analysis: WireAnalysisType::Static,
     }
 }
 
@@ -1498,6 +1604,20 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     // --- Gate 5: Phase 2C Real Boundary Conditions Against Analytical Oracles ---
     println!("=== Gate 5: Phase 2C Supports & Loads vs Analytical Oracles ===");
     for (title, oracle) in oracles::all_oracles() {
+        let t0 = Instant::now();
+        let checks = oracle()?;
+        println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
+        for c in &checks {
+            println!("{}", c.line());
+        }
+        if let Some(bad) = checks.iter().find(|c| !c.passes()) {
+            return Err(format!("self-test failed: {title}: {}", bad.line().trim()).into());
+        }
+    }
+
+    // --- Gate 6: Phase 3A Modal Analysis Against Euler–Bernoulli ---
+    println!("=== Gate 6: Phase 3A Modal Analysis vs Euler–Bernoulli ===");
+    for (title, oracle) in modal::all_modal_oracles() {
         let t0 = Instant::now();
         let checks = oracle()?;
         println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
@@ -1762,7 +1882,7 @@ fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(),
         job.limits.max_threads = Some(t);
     }
     let backend = FieldCraftBackend;
-    let StaticOutput { mut summary, surface_field, volume_vtu } = backend.solve(&job, &mut emit_progress)?;
+    let SolveOutput { mut summary, surface_field, volume_vtu } = backend.solve(&job, &mut emit_progress)?;
 
     emit_progress(WireStage::WritingResults, "Writing results", 0.95);
     let results_dir = dir.join("results");
@@ -1782,14 +1902,25 @@ fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(),
         },
     }
     write_atomic(&results_dir.join("summary.json"), &serde_json::to_vec_pretty(&summary)?)?;
-    eprintln!(
-        "fea-worker: {} solved: {} nodes, {} elements, max von Mises {:.4} MPa, max displacement {:.6} mm",
-        summary.job_id,
-        summary.node_count,
-        summary.element_count,
-        summary.max_von_mises_pa * 1e-6,
-        summary.max_displacement_m * 1e3
-    );
+    match &summary.modal {
+        Some(modal) => eprintln!(
+            "fea-worker: {} solved: {} nodes, {} elements, {} modes ({} rigid-body): {} Hz",
+            summary.job_id,
+            summary.node_count,
+            summary.element_count,
+            modal.modes.len(),
+            modal.rigid_body_mode_count,
+            modal.modes.iter().map(|m| format!("{:.2}", m.frequency_hz)).collect::<Vec<_>>().join(", ")
+        ),
+        None => eprintln!(
+            "fea-worker: {} solved: {} nodes, {} elements, max von Mises {:.4} MPa, max displacement {:.6} mm",
+            summary.job_id,
+            summary.node_count,
+            summary.element_count,
+            summary.max_von_mises_pa * 1e-6,
+            summary.max_displacement_m * 1e3
+        ),
+    }
     Ok(())
 }
 

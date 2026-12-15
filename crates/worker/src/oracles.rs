@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
 use fx_sim_wire::{
-    WireAnalyticSurface, WireConstraint, WireFace, WireGeometry, WireJob, WireLimits, WireLoad, WireLocalMeshSize,
+    WireAnalysisType, WireAnalyticSurface, WireConstraint, WireFace, WireGeometry, WireJob, WireLimits, WireLoad, WireLocalMeshSize,
     WireMeshSettings, WireResultSummary, WireSurfaceField, mm_to_m,
 };
 
@@ -102,6 +102,7 @@ pub fn job(id: &str, geometry: WireGeometry, mesh: WireMeshSettings, constraints
         loads,
         limits: WireLimits::default(),
         export_volume_vtu: false,
+        analysis: WireAnalysisType::Static,
     }
 }
 
