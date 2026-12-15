@@ -301,12 +301,14 @@ impl SimBackend for FieldCraftBackend {
 
         // 3. Solve static step (respecting thread cap).
         let solve_start = Instant::now();
-        let limits = Limits::default();
-        let res = if let Some(threads) = job.limits.max_threads {
-            fieldcraft_parallel::with_threads(threads, || solve_static(&model, Some("Static"), &limits))?
-        } else {
-            solve_static(&model, Some("Static"), &limits)?
-        };
+        let mut limits = Limits::default();
+        if let Some(max_dofs) = job.limits.max_dofs {
+            limits.max_dofs = max_dofs;
+        }
+        let threads = job.limits.max_threads.unwrap_or_else(default_worker_threads);
+        let res = fieldcraft_parallel::with_threads(threads, || {
+            solve_static(&model, Some("Static"), &limits)
+        })?;
         let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
 
         warnings.extend(res.warnings.iter().cloned());
@@ -751,9 +753,217 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn run_job_folder(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+/// Default thread cap: on Apple Silicon use non-Efficiency cores (P-cores / Super cores),
+/// leaving headroom when >4 cores are available so the parent CAD UI remains responsive.
+fn default_worker_threads() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        let sysctl = |key: &str| -> Option<String> {
+            let out = std::process::Command::new("sysctl").args(["-n", key]).output().ok()?;
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let mut p_cores = 0usize;
+        for level in 0..=2 {
+            let name = sysctl(&format!("hw.perflevel{level}.name"));
+            let count = sysctl(&format!("hw.perflevel{level}.physicalcpu"))
+                .and_then(|s| s.parse::<usize>().ok());
+            match (name.as_deref(), count) {
+                (Some(n), Some(c)) if !n.eq_ignore_ascii_case("Efficiency") => p_cores += c,
+                (None, Some(c)) if level == 0 => p_cores += c,
+                _ => {}
+            }
+        }
+        if p_cores > 0 {
+            return if p_cores > 4 { p_cores - 1 } else { p_cores };
+        }
+    }
+    let avail = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+    if avail > 4 { avail - 1 } else { avail }
+}
+
+fn spawn_stdin_eof_watchdog() {
+    std::thread::spawn(|| {
+        use std::io::Read;
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = [0u8; 64];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    eprintln!("fea-worker: parent stdin closed (EOF); exiting");
+                    std::process::exit(130);
+                }
+                Ok(_) => continue,
+                Err(_) => {
+                    eprintln!("fea-worker: parent stdin read error; exiting");
+                    std::process::exit(130);
+                }
+            }
+        }
+    });
+}
+
+/// Build a structured `n x n x n` Tet10 unit cube (`(2n+1)^3` nodes, `6*n^3` Tet10 elements),
+/// clamped at `z = 0` with total lateral force `F_x = 1000 N` on `z = 1`.
+fn build_tet10_cube_model(n: usize) -> Result<Model, WorkerError> {
+    let m = 2 * n + 1;
+    let node_id = |i: usize, j: usize, k: usize| -> u32 { (1 + i + m * (j + m * k)) as u32 };
+    let mut model = Model::default();
+    let inv = 1.0 / (2 * n) as f64;
+    for k in 0..m {
+        for j in 0..m {
+            for i in 0..m {
+                model.set_node(node_id(i, j, k), [i as f64 * inv, j as f64 * inv, k as f64 * inv])?;
+            }
+        }
+    }
+
+    // Standard Kuhn 6-tet decomposition of each cube cell (positive orientation).
+    // Corner offsets in double-grid indices (0 or 2).
+    const TETS: [[[usize; 3]; 4]; 6] = [
+        [[0, 0, 0], [2, 0, 0], [2, 2, 0], [2, 2, 2]],
+        [[0, 0, 0], [2, 2, 0], [0, 2, 0], [2, 2, 2]],
+        [[0, 0, 0], [0, 2, 0], [0, 2, 2], [2, 2, 2]],
+        [[0, 0, 0], [0, 2, 2], [0, 0, 2], [2, 2, 2]],
+        [[0, 0, 0], [0, 0, 2], [2, 0, 2], [2, 2, 2]],
+        [[0, 0, 0], [2, 0, 2], [2, 0, 0], [2, 2, 2]],
+    ];
+    // Tet10 midside node edge pairs (CalculiX / FieldCraft C3D10 convention):
+    // 4: (0,1), 5: (1,2), 6: (2,0), 7: (0,3), 8: (1,3), 9: (2,3)
+    const EDGES: [(usize, usize); 6] = [(0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)];
+
+    let mut elements = Vec::with_capacity(6 * n * n * n);
+    let mut elem_label: u32 = 1;
+    for cz in 0..n {
+        for cy in 0..n {
+            for cx in 0..n {
+                let bx = 2 * cx;
+                let by = 2 * cy;
+                let bz = 2 * cz;
+                for tet in &TETS {
+                    let mut conn = Vec::with_capacity(10);
+                    for c in tet {
+                        conn.push(node_id(bx + c[0], by + c[1], bz + c[2]));
+                    }
+                    for &(a, b) in &EDGES {
+                        let ca = tet[a];
+                        let cb = tet[b];
+                        conn.push(node_id(
+                            bx + (ca[0] + cb[0]) / 2,
+                            by + (ca[1] + cb[1]) / 2,
+                            bz + (ca[2] + cb[2]) / 2,
+                        ));
+                    }
+                    model.set_element(elem_label, ElementKind::Tet10, conn)?;
+                    elements.push(elem_label);
+                    elem_label += 1;
+                }
+            }
+        }
+    }
+
+    let mut base_nodes = Vec::with_capacity(m * m);
+    let mut top_nodes = Vec::with_capacity(m * m);
+    for j in 0..m {
+        for i in 0..m {
+            base_nodes.push(node_id(i, j, 0));
+            top_nodes.push(node_id(i, j, m - 1));
+        }
+    }
+
+    model.add_material(
+        "Steel",
+        Material {
+            elastic: Some(Elastic::Isotropic { young: 210e9, poisson: 0.3 }),
+            density: Some(7850.0),
+            ..Material::default()
+        },
+    )?;
+    model.add_set("ALL", Set { elements, ..Set::default() })?;
+    model.add_set("BASE", Set { nodes: base_nodes, ..Set::default() })?;
+    model.add_set("TOP", Set { nodes: top_nodes, ..Set::default() })?;
+    model.add_section(
+        "SOLID",
+        Section {
+            set: "ALL".into(),
+            material: "Steel".into(),
+            kind: SectionKind::Solid {},
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
+    )?;
+    model.add_step(Step::new("Static", Procedure::Static {}), None)?;
+    model.add_boundary_condition(
+        "FixBase",
+        BoundaryCondition::Displacement {
+            target: Target::Set("BASE".into()),
+            values: [Some(0.0), Some(0.0), Some(0.0), None, None, None],
+        },
+    )?;
+    model.set_boundary_condition_active("Static", "FixBase", true)?;
+    model.add_load(
+        "PushTop",
+        Load::Force {
+            target: Target::Set("TOP".into()),
+            vector: [1000.0, 0.0, 0.0],
+            distribution: fieldcraft_model::Distribution::Total,
+        },
+    )?;
+    model.set_load_active("Static", "PushTop", true)?;
+    Ok(model)
+}
+
+fn run_benchmark(n_cells: usize, max_threads: Option<usize>) -> Result<(), Box<dyn std::error::Error>> {
+    let build_start = Instant::now();
+    let model = build_tet10_cube_model(n_cells)?;
+    let build_s = build_start.elapsed().as_secs_f64();
+    let nodes = (2 * n_cells + 1).pow(3);
+    let elems = 6 * n_cells.pow(3);
+    let threads = max_threads.unwrap_or_else(fieldcraft_parallel::default_threads);
+    println!(
+        "Benchmark: Tet10 {n_cells}x{n_cells}x{n_cells} cube ({nodes} nodes, {elems} elems, ~{} DOFs), threads={threads}, model_build={build_s:.3}s",
+        nodes * 3
+    );
+
+    let mut limits = Limits::default();
+    limits.max_dofs = usize::MAX;
+    limits.max_factor_entries = usize::MAX;
+
+    let solve_start = Instant::now();
+    let res = fieldcraft_parallel::with_threads(threads, || {
+        solve_static(&model, Some("Static"), &limits)
+    })?;
+    let solve_s = solve_start.elapsed().as_secs_f64();
+
+    let eq_err = vec3_norm([
+        res.applied_total[0] + res.reaction_total[0],
+        res.applied_total[1] + res.reaction_total[1],
+        res.applied_total[2] + res.reaction_total[2],
+    ]) / vec3_norm(res.applied_total).max(1e-12);
+    let factor_mb = (res.stats.factor_entries as f64 * 8.0) / (1024.0 * 1024.0);
+    println!(
+        "  dofs={} equations={} factor_entries={} ({factor_mb:.1} MiB L) solve_total={solve_s:.3}s eq_err={eq_err:.2e} R_x={:.4} N",
+        res.stats.dofs,
+        res.stats.equations,
+        res.stats.factor_entries,
+        res.reaction_total[0]
+    );
+    assert!(eq_err < 1e-8, "benchmark equilibrium failed: {eq_err:e}");
+    Ok(())
+}
+
+fn run_job_folder(
+    dir: &Path,
+    max_threads_override: Option<usize>,
+    watch_stdin: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if watch_stdin {
+        spawn_stdin_eof_watchdog();
+    }
     let req_bytes = std::fs::read(dir.join("request.json"))?;
-    let job: WireJob = serde_json::from_slice(&req_bytes)?;
+    let mut job: WireJob = serde_json::from_slice(&req_bytes)?;
+    if let Some(t) = max_threads_override {
+        job.limits.max_threads = Some(t);
+    }
     let backend = FieldCraftBackend;
     let summary = backend.run_static(&job)?;
     let results_dir = dir.join("results");
@@ -766,16 +976,42 @@ fn run_job_folder(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn parse_flag_usize(args: &[String], flag: &str) -> Result<Option<usize>, String> {
+    if let Some(pos) = args.iter().position(|a| a == flag) {
+        let val = args
+            .get(pos + 1)
+            .ok_or_else(|| format!("{flag} requires a positive integer"))?
+            .parse::<usize>()
+            .map_err(|_| format!("{flag} must be a positive integer"))?;
+        if val == 0 {
+            return Err(format!("{flag} must be >= 1"));
+        }
+        Ok(Some(val))
+    } else {
+        Ok(None)
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("self-test") => run_self_tests(),
         Some("run") => {
-            let dir = args.get(2).ok_or("usage: fea-worker run <job_dir>")?;
-            run_job_folder(Path::new(dir))
+            let dir = args.get(2).ok_or("usage: fea-worker run <job_dir> [--max-threads N] [--watch-stdin]")?;
+            let max_threads = parse_flag_usize(&args[3..], "--max-threads")?;
+            let watch_stdin = args[3..].iter().any(|a| a == "--watch-stdin");
+            run_job_folder(Path::new(dir), max_threads, watch_stdin)
+        }
+        Some("bench") => {
+            let n_cells = parse_flag_usize(&args[2..], "--cells")?.unwrap_or(23);
+            let max_threads = parse_flag_usize(&args[2..], "--max-threads")?;
+            if args[2..].iter().any(|a| a == "--watch-stdin") {
+                spawn_stdin_eof_watchdog();
+            }
+            run_benchmark(n_cells, max_threads)
         }
         _ => {
-            eprintln!("usage:\n  fea-worker self-test\n  fea-worker run <job_dir>");
+            eprintln!("usage:\n  fea-worker self-test\n  fea-worker run <job_dir> [--max-threads N] [--watch-stdin]\n  fea-worker bench [--cells N] [--max-threads N]");
             std::process::exit(2);
         }
     }
