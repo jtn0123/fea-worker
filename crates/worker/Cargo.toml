@@ -1,0 +1,19 @@
+[package]
+name = "fea-worker"
+description = "Out-of-process pure-Rust FEA worker driving FieldCraft numerical crates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fx-sim-wire = { workspace = true }
+fieldcraft-model = { workspace = true }
+fieldcraft-parallel = { workspace = true }
+fieldcraft-mesh = { workspace = true }
+fieldcraft-fem = { workspace = true }
+fieldcraft-solver = { workspace = true }
+fieldcraft-decks = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/fx-sim-wire", "crates/worker"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+
+[workspace.dependencies]
+fx-sim-wire = { path = "crates/fx-sim-wire" }
+
+# Pinned FieldCraft numerical crates by exact commit SHA (zero SolidCraft CAD deps).
+fieldcraft-model = { git = "https://github.com/tangency-labs/fieldcraft", rev = "cd61ee7077ff6554d1c80d130f92c19815473381" }
+fieldcraft-parallel = { git = "https://github.com/tangency-labs/fieldcraft", rev = "cd61ee7077ff6554d1c80d130f92c19815473381" }
+fieldcraft-mesh = { git = "https://github.com/tangency-labs/fieldcraft", rev = "cd61ee7077ff6554d1c80d130f92c19815473381" }
+fieldcraft-fem = { git = "https://github.com/tangency-labs/fieldcraft", rev = "cd61ee7077ff6554d1c80d130f92c19815473381" }
+fieldcraft-solver = { git = "https://github.com/tangency-labs/fieldcraft", rev = "cd61ee7077ff6554d1c80d130f92c19815473381" }
+fieldcraft-decks = { git = "https://github.com/tangency-labs/fieldcraft", rev = "cd61ee7077ff6554d1c80d130f92c19815473381" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
