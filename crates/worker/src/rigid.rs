@@ -69,6 +69,45 @@ pub fn jacobi_eigen(mut a: Mat6) -> ([f64; 6], Mat6) {
     (std::array::from_fn(|i| a[i][i]), v)
 }
 
+/// The groups of bodies `0..n` joined (directly or through others) by `links`, each sorted, in
+/// order of their lowest body (a union-find over the ties of an assembly). Links naming a body
+/// outside `0..n` are ignored.
+pub fn clusters(n: usize, links: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(parent: &mut [usize], mut x: usize) -> usize {
+        while let Some(&p) = parent.get(x) {
+            if p == x {
+                break;
+            }
+            // Path halving.
+            let grand = parent.get(p).copied().unwrap_or(p);
+            if let Some(slot) = parent.get_mut(x) {
+                *slot = grand;
+            }
+            x = grand;
+        }
+        x
+    }
+    for &(a, b) in links {
+        if a >= n || b >= n {
+            continue;
+        }
+        let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+        if ra != rb {
+            let (lo, hi) = (ra.min(rb), ra.max(rb));
+            if let Some(slot) = parent.get_mut(hi) {
+                *slot = lo;
+            }
+        }
+    }
+    let mut groups: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for b in 0..n {
+        let r = root(&mut parent, b);
+        groups.entry(r).or_default().push(b);
+    }
+    groups.into_values().collect()
+}
+
 /// The unit vector along `v`, or `None` for a zero or non-finite one.
 pub fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
     let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -235,6 +274,14 @@ mod tests {
                 assert!((ortho - if i == j { 1.0 } else { 0.0 }).abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn clusters_join_tied_bodies_transitively() {
+        assert_eq!(clusters(4, &[]), vec![vec![0], vec![1], vec![2], vec![3]]);
+        assert_eq!(clusters(4, &[(3, 1), (1, 2)]), vec![vec![0], vec![1, 2, 3]]);
+        assert_eq!(clusters(3, &[(0, 2), (2, 0), (1, 1), (7, 0)]), vec![vec![0, 2], vec![1]]);
+        assert_eq!(clusters(0, &[(0, 1)]), Vec::<Vec<usize>>::new());
     }
 
     #[test]

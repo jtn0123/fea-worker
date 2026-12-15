@@ -18,7 +18,6 @@
 //! `f_n = (β_n L)² / (2 π L²) · √(E I / (ρ A))`, with `β_1 L = 1.87510407` clamped–free and
 //! `β_1 L = 4.73004074` free–free.
 
-use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -29,11 +28,12 @@ use fx_sim_wire::{
     WireResultSummary, WireStage, WireSurfaceField,
 };
 
+use crate::assembly::{Assembly, BodyLayout};
 use crate::errors::WorkerError;
 use crate::oracles::{Check, OracleResult};
 use crate::{
-    MODAL_STEP, Prepared, ProgressSink, SolveOutput, SurfaceMesh, build_box_geometry_mm, diagnostics, label_index, oracles,
-    scalar_field, solver_limits, validate_common, vec3_norm, vtu, worker_info,
+    MODAL_STEP, Prepared, ProgressSink, SolveOutput, SurfaceMesh, build_box_geometry_mm, count_body_summaries, diagnostics,
+    label_index, oracles, scalar_field, solver_limits, surface_tie_warnings, validate_common, vec3_norm, vtu, worker_info,
 };
 
 /// Warning added when a modal job carries static loads.
@@ -52,12 +52,12 @@ const MIN_AXIS_MASS_KG: f64 = 1e-18;
 /// the density. The static six-motion support check is deliberately skipped.
 pub fn validate_modal_job(
     job: &WireJob,
-    name_to_face: &BTreeMap<&str, u32>,
+    asm: &Assembly<'_>,
     modes: u32,
     min_hz: Option<f64>,
     max_hz: Option<f64>,
 ) -> Result<(), WorkerError> {
-    validate_common(job, name_to_face)?;
+    validate_common(job, asm)?;
     if !(1..=MAX_MODES).contains(&modes) {
         return Err(WorkerError::invalid_hint(
             Some("analysis"),
@@ -84,17 +84,18 @@ pub fn validate_modal_job(
             "Make the lowest frequency smaller than the highest, or leave one of them out.",
         ));
     }
-    match job.material.density_kg_m3 {
-        Some(d) if d.is_finite() && d > 0.0 => Ok(()),
-        _ => Err(WorkerError::invalid_hint(
-            Some(&job.material.name),
-            format!("a modal analysis needs the material's mass, but material '{}' has no positive density", job.material.name),
-            format!(
-                "Modal analysis requires a positive material density (kg/m³); give material '{}' a density.",
-                job.material.name
-            ),
-        )),
+    // Every body's material needs a mass (each body of an assembly has its own).
+    for body in &asm.bodies {
+        let m = body.material;
+        if !m.density_kg_m3.is_some_and(|d| d.is_finite() && d > 0.0) {
+            return Err(WorkerError::invalid_hint(
+                Some(&m.name),
+                format!("a modal analysis needs the material's mass, but material '{}' has no positive density", m.name),
+                format!("Modal analysis requires a positive material density (kg/m³); give material '{}' a density.", m.name),
+            ));
+        }
     }
+    Ok(())
 }
 
 /// True for a rigid-body mode (free or partly supported body).
@@ -114,7 +115,7 @@ pub fn mode_label(index: usize, mode: &Mode) -> String {
 /// Solve a prepared modal study: natural frequencies, normalized mode shapes, the modal summary
 /// and (when asked for) the volume export.
 pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel } = prepared;
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names } = prepared;
     progress(WireStage::Solving, "Extracting natural frequencies", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
@@ -123,13 +124,14 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
     })?;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
     warnings.extend(freq.warnings.iter().cloned());
+    surface_tie_warnings(&mut warnings, &tie_names);
     if freq.modes.is_empty() {
         warnings.push("No natural frequencies were found in the requested range".into());
     }
 
     progress(WireStage::RecoveringStress, "Normalizing mode shapes", 0.85);
     let ModeShapes { surface_field, volume_vtu, max_displacement_m } =
-        mode_shapes(job, &qmesh, &freq.nodes, &freq.modes, mode_label)?;
+        mode_shapes(job, &qmesh, &layout, &freq.nodes, &freq.modes, mode_label)?;
 
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
@@ -165,6 +167,7 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
         volume_vtu_file: None,
         modal: Some(modal_summary(&freq)),
         buckling: None,
+        body_summaries: count_body_summaries(&layout),
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu })
 }
@@ -185,6 +188,7 @@ pub struct ModeShapes {
 pub fn mode_shapes(
     job: &WireJob,
     qmesh: &QualityMesh,
+    layout: &BodyLayout,
     solver_nodes: &[u32],
     modes: &[Mode],
     label: impl Fn(usize, &Mode) -> String,
@@ -212,8 +216,8 @@ pub fn mode_shapes(
         }
     }
     let max_displacement_m = if frames.iter().any(|f| f.max_displacement_m > 0.0) { 1.0 } else { 0.0 };
-    let volume_vtu = if job.export_volume_vtu { Some(vtu::modal_volume_vtu(qmesh, &volume_shapes)?) } else { None };
-    let surface_field = surface.into_field(&job.geometry.faces, frames);
+    let volume_vtu = if job.export_volume_vtu { Some(vtu::modal_volume_vtu(qmesh, &volume_shapes, &layout.cell_body_ids())?) } else { None };
+    let surface_field = surface.into_field(&layout.faces, frames);
     Ok(ModeShapes { surface_field, volume_vtu, max_displacement_m })
 }
 
@@ -590,8 +594,8 @@ mod tests {
         let mut job = small_modal_job("loaded");
         // Even a load on a face that does not exist is ignored, not refused.
         job.loads = vec![
-            WireLoad::ForceOnFaces { name: "Tip".into(), face_names: vec!["X_MAX".into()], force_n: [0.0, 0.0, -1e6] },
-            WireLoad::Pressure { name: "Stale".into(), face_names: vec!["GONE".into()], pressure_pa: 1e9 },
+            WireLoad::ForceOnFaces { name: "Tip".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], force_n: [0.0, 0.0, -1e6] },
+            WireLoad::Pressure { name: "Stale".into(), face_refs: Vec::new(), face_names: vec!["GONE".into()], pressure_pa: 1e9 },
         ];
         let loaded = solve(&job).expect("loads do not stop a modal study");
         assert!(loaded.summary.warnings.iter().any(|w| w == LOADS_IGNORED_WARNING), "{:?}", loaded.summary.warnings);

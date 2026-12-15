@@ -54,6 +54,14 @@ pub struct WireJob {
     /// Which analysis to run; static jobs leave it out so older requests stay byte-identical.
     #[serde(default, skip_serializing_if = "WireAnalysisType::is_static")]
     pub analysis: WireAnalysisType,
+    /// Phase 3C multi-body assembly: when not empty, these bodies replace `geometry` and
+    /// `material` (each meshed separately; `mesh` is the default of a body without its own), and
+    /// face references go through [`WireFaceRef`]. Single-body jobs leave it out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<WireBody>,
+    /// Bonded (mortar) ties between faces of different bodies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ties: Vec<WireTie>,
 }
 
 /// The kind of analysis a [`WireJob`] asks for.
@@ -192,7 +200,11 @@ pub struct WireMeshSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireLocalMeshSize {
     pub name: String,
+    #[serde(default)]
     pub face_names: Vec<String>,
+    /// Body-qualified faces (multi-body jobs); when not empty these replace `face_names`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub face_refs: Vec<WireFaceRef>,
     /// Target element edge length on these faces in SI metres.
     pub target_size_m: f64,
 }
@@ -210,30 +222,45 @@ fn default_max_tets() -> usize {
 pub enum WireConstraint {
     Fixed {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
     },
     Displacement {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
         /// Prescribed displacement in metres (`None` = free).
         values_m: [Option<f64>; 3],
     },
     /// Frictionless sliding support (normal displacement = 0, tangent & rotations free).
     Frictionless {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
     },
     /// Mirror symmetry plane (normal displacement = 0). If `normal` is `None`, inferred from planar face analytic/mesh.
     Symmetry {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         normal: Option<[f64; 3]>,
     },
     /// Cylindrical / pin support about an axis. If `origin_m`/`axis` are `None`, inferred from cylindrical face analytic.
     Cylindrical {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_m: Option<[f64; 3]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +296,23 @@ impl WireConstraint {
             | WireConstraint::Cylindrical { face_names, .. } => face_names,
         }
     }
+
+    /// The body-qualified face references the constraint is bound to, as given (may be empty).
+    pub fn face_refs(&self) -> &[WireFaceRef] {
+        match self {
+            WireConstraint::Fixed { face_refs, .. }
+            | WireConstraint::Displacement { face_refs, .. }
+            | WireConstraint::Frictionless { face_refs, .. }
+            | WireConstraint::Symmetry { face_refs, .. }
+            | WireConstraint::Cylindrical { face_refs, .. } => face_refs,
+        }
+    }
+
+    /// The faces the constraint is bound to: `face_refs` when given, otherwise `face_names` on
+    /// body 0.
+    pub fn resolved_face_refs(&self) -> Vec<WireFaceRef> {
+        resolve_face_refs(self.face_refs(), self.face_names())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -277,13 +321,19 @@ pub enum WireLoad {
     /// Total force distributed over faces in newtons (converted to uniform face traction = F / A).
     ForceOnFaces {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
         force_n: [f64; 3],
     },
     /// Uniform pressure in pascals (positive pushing inward against outward normal).
     Pressure {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
         pressure_pa: f64,
     },
     /// Body gravity acceleration in m/s².
@@ -294,7 +344,10 @@ pub enum WireLoad {
     /// Remote force & moment (torque) distributed onto face(s). If `point_m` is `None`, uses area-weighted face centroid.
     RemoteLoad {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point_m: Option<[f64; 3]>,
         #[serde(default)]
@@ -305,7 +358,10 @@ pub enum WireLoad {
     /// Bearing load distributed across the loaded half of a cylindrical face. If `origin_m`/`axis` are `None`, inferred from cylinder analytic.
     BearingLoad {
         name: String,
+        #[serde(default)]
         face_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        face_refs: Vec<WireFaceRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_m: Option<[f64; 3]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,6 +400,111 @@ impl WireLoad {
             WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => &[],
         }
     }
+
+    /// The body-qualified face references the load acts on, as given (empty for body loads).
+    pub fn face_refs(&self) -> &[WireFaceRef] {
+        match self {
+            WireLoad::ForceOnFaces { face_refs, .. }
+            | WireLoad::Pressure { face_refs, .. }
+            | WireLoad::RemoteLoad { face_refs, .. }
+            | WireLoad::BearingLoad { face_refs, .. } => face_refs,
+            WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. } => &[],
+        }
+    }
+
+    /// The faces the load acts on: `face_refs` when given, otherwise `face_names` on body 0
+    /// (empty for body loads).
+    pub fn resolved_face_refs(&self) -> Vec<WireFaceRef> {
+        resolve_face_refs(self.face_refs(), self.face_names())
+    }
+}
+
+impl WireLocalMeshSize {
+    /// The faces the size applies to: `face_refs` when given, otherwise `face_names` on body 0.
+    pub fn resolved_face_refs(&self) -> Vec<WireFaceRef> {
+        resolve_face_refs(&self.face_refs, &self.face_names)
+    }
+}
+
+/// `refs` when not empty, otherwise every name in `names` on body 0.
+fn resolve_face_refs(refs: &[WireFaceRef], names: &[String]) -> Vec<WireFaceRef> {
+    if refs.is_empty() {
+        names.iter().map(|n| WireFaceRef { body: 0, face: n.clone() }).collect()
+    } else {
+        refs.to_vec()
+    }
+}
+
+/// One solid body in a multi-body assembly job (SI units).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireBody {
+    /// World/display identifier for diagnostics, face tags, and per-body summaries.
+    pub id: String,
+    pub geometry: WireGeometry,
+    pub material: WireMaterial,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<WireMeshSettings>,
+}
+
+/// Body-qualified face reference in a multi-body `WireJob`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct WireFaceRef {
+    /// 0-based index into `WireJob.bodies`.
+    pub body: u32,
+    pub face: String,
+}
+
+/// Bonded mortar tie between two non-matching body surfaces (`fieldcraft_model::Tie`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireTie {
+    pub name: String,
+    pub main: Vec<WireFaceRef>,
+    pub secondary: Vec<WireFaceRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_tolerance_m: Option<f64>,
+}
+
+/// Per-body result summary for multi-body assemblies (zero cross-body stress averaging).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireBodySummary {
+    pub id: String,
+    pub node_count: usize,
+    pub element_count: usize,
+    pub max_displacement_m: f64,
+    pub max_von_mises_pa: f64,
+    pub min_safety_factor: Option<f64>,
+}
+
+fn default_suggest_tolerance_m() -> f64 {
+    1e-4
+}
+
+/// `<dir>/suggest_request.json` of `fea-worker suggest-ties <dir>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireSuggestTiesRequest {
+    pub protocol_version: u32,
+    pub bodies: Vec<WireBody>,
+    #[serde(default = "default_suggest_tolerance_m")]
+    pub tolerance_m: f64,
+}
+
+/// One face pair of two bodies that touch (a candidate [`WireTie`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireTieSuggestion {
+    pub main: WireFaceRef,
+    pub secondary: WireFaceRef,
+    pub main_body_id: String,
+    pub secondary_body_id: String,
+    pub gap_m: f64,
+    pub overlap_area_m2: f64,
+    pub exact: bool,
+}
+
+/// `<dir>/suggestions.json` written by `fea-worker suggest-ties <dir>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireSuggestTiesResponse {
+    pub protocol_version: u32,
+    pub suggestions: Vec<WireTieSuggestion>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -484,6 +645,9 @@ pub struct WireResultSummary {
     /// Buckling load factors of a linear buckling analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buckling: Option<WireBucklingSummary>,
+    /// Per-body results of a multi-body assembly (left out for a single body).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_summaries: Vec<WireBodySummary>,
 }
 
 /// One extracted natural mode of a modal analysis.

@@ -64,6 +64,28 @@ fn float_array<const N: usize>(out: &mut String, name: Option<&str>, values: &[[
     close_array(out)
 }
 
+/// The `Int32` cell array `body_id` (the 0-based body of each cell) of a multi-body mesh.
+fn body_id_array(out: &mut String, body_ids: &[i32]) -> std::fmt::Result {
+    open_array(out, "Int32", Some("body_id"), 1)?;
+    for id in body_ids {
+        writeln!(out, "          {id}")?;
+    }
+    close_array(out)
+}
+
+/// `Err` unless `body_ids` is empty (one body) or names the body of every cell.
+fn check_body_ids(qmesh: &QualityMesh, body_ids: &[i32]) -> Result<(), WorkerError> {
+    if body_ids.is_empty() || body_ids.len() == qmesh.elements.len() {
+        Ok(())
+    } else {
+        Err(WorkerError::Internal(format!(
+            "{} body ids for {} cells in mesh.vtu",
+            body_ids.len(),
+            qmesh.elements.len()
+        )))
+    }
+}
+
 /// The per-node and per-cell values of a solved mesh, in mesh order.
 struct VolumeFields {
     displacement: Vec<[f64; 3]>,
@@ -126,8 +148,10 @@ fn cell_layout(kind: ElementKind) -> Result<(u8, &'static [usize]), WorkerError>
 ///
 /// Point data: `Displacement` (vector), `von_mises_avg_pa`, `principal_max_pa`,
 /// `principal_min_pa` (nodal averages). Cell data: `von_mises_elem_max_pa`, the largest von Mises
-/// stress at any node of the element's own (unaveraged) stress.
-pub fn volume_vtu(qmesh: &QualityMesh, res: &StaticResult) -> Result<String, WorkerError> {
+/// stress at any node of the element's own (unaveraged) stress, and for a multi-body assembly
+/// (`body_ids` not empty) `body_id`, the 0-based body of each cell.
+pub fn volume_vtu(qmesh: &QualityMesh, res: &StaticResult, body_ids: &[i32]) -> Result<String, WorkerError> {
+    check_body_ids(qmesh, body_ids)?;
     let f = volume_fields(qmesh, res);
     document(qmesh, |out| {
         out.write_str("      <PointData Vectors=\"Displacement\" Scalars=\"von_mises_avg_pa\">\n")?;
@@ -139,6 +163,9 @@ pub fn volume_vtu(qmesh: &QualityMesh, res: &StaticResult) -> Result<String, Wor
 
         out.write_str("      <CellData Scalars=\"von_mises_elem_max_pa\">\n")?;
         float_array(out, Some("von_mises_elem_max_pa"), &f.elem_max_von_mises)?;
+        if !body_ids.is_empty() {
+            body_id_array(out, body_ids)?;
+        }
         out.write_str("      </CellData>\n")
     })
 }
@@ -147,8 +174,10 @@ pub fn volume_vtu(qmesh: &QualityMesh, res: &StaticResult) -> Result<String, Wor
 ///
 /// `shapes[k][i]` is mode `k + 1`'s peak-normalized (dimensionless) shape at mesh node `i`.
 /// Point data, per mode: `Mode_<k>_Shape` (vector) and `Mode_<k>_Mag` (its magnitude); the first
-/// mode is the default vector and scalar.
-pub fn modal_volume_vtu(qmesh: &QualityMesh, shapes: &[Vec<[f64; 3]>]) -> Result<String, WorkerError> {
+/// mode is the default vector and scalar. A multi-body assembly (`body_ids` not empty) also has
+/// the cell data `body_id`, the 0-based body of each cell.
+pub fn modal_volume_vtu(qmesh: &QualityMesh, shapes: &[Vec<[f64; 3]>], body_ids: &[i32]) -> Result<String, WorkerError> {
+    check_body_ids(qmesh, body_ids)?;
     let n = qmesh.points.len();
     if let Some(k) = shapes.iter().position(|s| s.len() != n) {
         return Err(WorkerError::Internal(format!("mode {} shape has the wrong node count for mesh.vtu", k + 1)));
@@ -165,7 +194,13 @@ pub fn modal_volume_vtu(qmesh: &QualityMesh, shapes: &[Vec<[f64; 3]>]) -> Result
             let mag: Vec<[f64; 1]> = shape.iter().map(|u| [(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt()]).collect();
             float_array(out, Some(&format!("Mode_{mode}_Mag")), &mag)?;
         }
-        out.write_str("      </PointData>\n")
+        out.write_str("      </PointData>\n")?;
+        if !body_ids.is_empty() {
+            out.write_str("      <CellData Scalars=\"body_id\">\n")?;
+            body_id_array(out, body_ids)?;
+            out.write_str("      </CellData>\n")?;
+        }
+        Ok(())
     })
 }
 

@@ -103,6 +103,8 @@ pub fn job(id: &str, geometry: WireGeometry, mesh: WireMeshSettings, constraints
         limits: WireLimits::default(),
         export_volume_vtu: false,
         analysis: WireAnalysisType::Static,
+        bodies: Vec::new(),
+        ties: Vec::new(),
     }
 }
 
@@ -111,25 +113,25 @@ fn faces_of(names: &[&str]) -> Vec<String> {
 }
 
 pub fn fixed(name: &str, faces: &[&str]) -> WireConstraint {
-    WireConstraint::Fixed { name: name.into(), face_names: faces_of(faces) }
+    WireConstraint::Fixed { name: name.into(), face_refs: Vec::new(), face_names: faces_of(faces) }
 }
 
 pub fn roller(name: &str, faces: &[&str], values_m: [Option<f64>; 3]) -> WireConstraint {
-    WireConstraint::Displacement { name: name.into(), face_names: faces_of(faces), values_m }
+    WireConstraint::Displacement { name: name.into(), face_refs: Vec::new(), face_names: faces_of(faces), values_m }
 }
 
 pub fn symmetry(name: &str, faces: &[&str]) -> WireConstraint {
-    WireConstraint::Symmetry { name: name.into(), face_names: faces_of(faces), normal: None }
+    WireConstraint::Symmetry { name: name.into(), face_refs: Vec::new(), face_names: faces_of(faces), normal: None }
 }
 
 pub fn frictionless(name: &str, faces: &[&str]) -> WireConstraint {
-    WireConstraint::Frictionless { name: name.into(), face_names: faces_of(faces) }
+    WireConstraint::Frictionless { name: name.into(), face_refs: Vec::new(), face_names: faces_of(faces) }
 }
 
 pub fn pin(name: &str, faces: &[&str], radial: Option<f64>, axial: Option<f64>, tangential: Option<f64>) -> WireConstraint {
     WireConstraint::Cylindrical {
         name: name.into(),
-        face_names: faces_of(faces),
+        face_refs: Vec::new(), face_names: faces_of(faces),
         origin_m: None,
         axis: None,
         radial_m: radial,
@@ -312,22 +314,22 @@ pub fn rotate_geometry_z(mut g: WireGeometry, angle: f64) -> WireGeometry {
 }
 
 /// The values of a frame-0 node field as `f64`.
-fn node_field(field: &WireSurfaceField, name: &str) -> OracleResult<Vec<f64>> {
+pub(crate) fn node_field(field: &WireSurfaceField, name: &str) -> OracleResult<Vec<f64>> {
     let f = field.field(0, name).ok_or_else(|| format!("surface field has no '{name}'"))?;
     Ok(f.values.iter().map(|v| f64::from(*v)).collect())
 }
 
-fn positions(field: &WireSurfaceField) -> Vec<[f64; 3]> {
+pub(crate) fn positions(field: &WireSurfaceField) -> Vec<[f64; 3]> {
     field.positions_m.iter().map(|p| p.map(f64::from)).collect()
 }
 
-fn displacements(field: &WireSurfaceField) -> OracleResult<Vec<[f64; 3]>> {
+pub(crate) fn displacements(field: &WireSurfaceField) -> OracleResult<Vec<[f64; 3]>> {
     let frame = field.frame0().ok_or("surface field has no frame 0")?;
     Ok(frame.displacements_m.iter().map(|u| u.map(f64::from)).collect())
 }
 
 /// Surface vertex indices on the CAD face `name`.
-fn face_vertices(field: &WireSurfaceField, name: &str) -> OracleResult<BTreeSet<usize>> {
+pub(crate) fn face_vertices(field: &WireSurfaceField, name: &str) -> OracleResult<BTreeSet<usize>> {
     let fid = field.face_names.iter().position(|n| n == name).ok_or_else(|| format!("no face '{name}'"))?;
     Ok(field
         .tri_indices
@@ -338,7 +340,7 @@ fn face_vertices(field: &WireSurfaceField, name: &str) -> OracleResult<BTreeSet<
         .collect())
 }
 
-fn mean(values: impl Iterator<Item = f64>) -> f64 {
+pub(crate) fn mean(values: impl Iterator<Item = f64>) -> f64 {
     let (sum, n) = values.fold((0.0, 0usize), |(s, n), v| (s + v, n + 1));
     if n == 0 { f64::NAN } else { sum / n as f64 }
 }
@@ -378,7 +380,7 @@ pub fn cantilever_job() -> WireJob {
         vec![fixed("Clamp", &["X_MIN"])],
         vec![WireLoad::ForceOnFaces {
             name: "Tip".into(),
-            face_names: faces_of(&["X_MAX"]),
+            face_refs: Vec::new(), face_names: faces_of(&["X_MAX"]),
             force_n: [0.0, 0.0, CANTILEVER_FORCE_N],
         }],
     )
@@ -435,7 +437,7 @@ pub fn torsion_job() -> WireJob {
         vec![fixed("Base", &["BOTTOM"])],
         vec![WireLoad::RemoteLoad {
             name: "Torque".into(),
-            face_names: faces_of(&["TOP"]),
+            face_refs: Vec::new(), face_names: faces_of(&["TOP"]),
             point_m: None,
             force_n: [0.0; 3],
             moment_n_m: [0.0, 0.0, SHAFT_TORQUE_N_M],
@@ -473,7 +475,7 @@ pub fn torsion_oracle() -> OracleResult<Vec<Check>> {
 pub const RING_PRESSURE_PA: f64 = 10e6;
 
 fn internal_pressure() -> Vec<WireLoad> {
-    vec![WireLoad::Pressure { name: "Bore".into(), face_names: faces_of(&["INNER_CYL"]), pressure_pa: RING_PRESSURE_PA }]
+    vec![WireLoad::Pressure { name: "Bore".into(), face_refs: Vec::new(), face_names: faces_of(&["INNER_CYL"]), pressure_pa: RING_PRESSURE_PA }]
 }
 
 fn plane_strain() -> Vec<WireConstraint> {
@@ -613,7 +615,7 @@ pub fn bearing_job() -> WireJob {
         vec![fixed("Housing", &["OUTER_CYL"])],
         vec![WireLoad::BearingLoad {
             name: "Shaft".into(),
-            face_names: faces_of(&["INNER_CYL"]),
+            face_refs: Vec::new(), face_names: faces_of(&["INNER_CYL"]),
             origin_m: None,
             axis: None,
             force_n: BEARING_FORCE_N,
@@ -638,14 +640,14 @@ pub fn bearing_oracle() -> OracleResult<Vec<Check>> {
 pub fn local_size_job(local: Option<f64>) -> WireJob {
     let mut m = mesh(0.005);
     if let Some(size) = local {
-        m.local_sizes.push(WireLocalMeshSize { name: "Fine end".into(), face_names: faces_of(&["X_MAX"]), target_size_m: size });
+        m.local_sizes.push(WireLocalMeshSize { name: "Fine end".into(), face_refs: Vec::new(), face_names: faces_of(&["X_MAX"]), target_size_m: size });
     }
     job(
         "oracle-local-size",
         build_box_geometry_mm(40.0, 20.0, 10.0),
         m,
         vec![fixed("Clamp", &["X_MIN"])],
-        vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_names: faces_of(&["X_MAX"]), force_n: [100.0, 0.0, 0.0] }],
+        vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_refs: Vec::new(), face_names: faces_of(&["X_MAX"]), force_n: [100.0, 0.0, 0.0] }],
     )
 }
 
@@ -658,7 +660,7 @@ pub fn thin_wall_job(layers: f64) -> WireJob {
         grid_box_mm(60.0, 40.0, 4.0, 4.0),
         m,
         vec![fixed("Clamp", &["X_MIN"])],
-        vec![WireLoad::Pressure { name: "Load".into(), face_names: faces_of(&["Z_MAX"]), pressure_pa: 1e5 }],
+        vec![WireLoad::Pressure { name: "Load".into(), face_refs: Vec::new(), face_names: faces_of(&["Z_MAX"]), pressure_pa: 1e5 }],
     )
 }
 

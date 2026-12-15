@@ -28,7 +28,6 @@
 //! Stability*, 2nd ed., 1961, §2.1): a column clamped at one end and free at the other buckles at
 //! `P_cr = π² E I / (4 L²)`.
 
-use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -39,12 +38,13 @@ use fx_sim_wire::{
     WireResultSummary, WireStage,
 };
 
+use crate::assembly::Assembly;
 use crate::errors::WorkerError;
 use crate::modal::{ModeShapes, mode_shapes};
 use crate::oracles::{Check, OracleResult};
 use crate::{
-    BUCKLE_STEP, Prepared, ProgressSink, SolveOutput, build_box_geometry_mm, check_rigid_body_restraint, diagnostics, oracles,
-    solver_limits, validate_common, worker_info,
+    BUCKLE_STEP, Prepared, ProgressSink, SolveOutput, build_box_geometry_mm, check_rigid_body_restraint, count_body_summaries,
+    diagnostics, oracles, solver_limits, surface_tie_warnings, validate_common, worker_info,
 };
 
 /// Added to every buckling result (summary warning and [`WireBucklingSummary::conservative_warning`]).
@@ -71,11 +71,11 @@ pub fn probe_vectors(modes: u32) -> usize {
 /// mode count, the shift and at least one load.
 pub fn validate_buckle_job(
     job: &WireJob,
-    name_to_face: &BTreeMap<&str, u32>,
+    asm: &Assembly<'_>,
     modes: u32,
     shift: Option<f64>,
 ) -> Result<(), WorkerError> {
-    validate_common(job, name_to_face)?;
+    validate_common(job, asm)?;
     if !(1..=MAX_MODES).contains(&modes) {
         return Err(WorkerError::invalid_hint(
             Some("analysis"),
@@ -95,7 +95,7 @@ pub fn validate_buckle_job(
             NO_LOADS_HINT,
         ));
     }
-    check_rigid_body_restraint(job, name_to_face)
+    check_rigid_body_restraint(job, asm)
 }
 
 /// The surface frame label of buckling mode `index` (0-based).
@@ -115,7 +115,7 @@ pub fn tension_warning(negative: f64) -> String {
 /// Solve a prepared buckling study: load factors, normalized mode shapes, the buckling summary
 /// and (when asked for) the volume export.
 pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel } = prepared;
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names } = prepared;
     progress(WireStage::Solving, "Extracting buckling load factors", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
@@ -123,6 +123,7 @@ pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSin
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
     res.modes.sort_by(|a, b| a.eigenvalue.total_cmp(&b.eigenvalue));
     warnings.extend(res.warnings.iter().cloned());
+    surface_tie_warnings(&mut warnings, &tie_names);
     warnings.push(CONSERVATIVE_WARNING.to_string());
     if res.modes.is_empty() {
         match res.found.negative.first() {
@@ -133,7 +134,7 @@ pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSin
 
     progress(WireStage::RecoveringStress, "Normalizing buckling mode shapes", 0.85);
     let ModeShapes { surface_field, volume_vtu, max_displacement_m } =
-        mode_shapes(job, &qmesh, &res.nodes, &res.modes, buckle_label)?;
+        mode_shapes(job, &qmesh, &layout, &res.nodes, &res.modes, buckle_label)?;
 
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
@@ -169,6 +170,7 @@ pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSin
         volume_vtu_file: None,
         modal: None,
         buckling: Some(buckling_summary(&res)),
+        body_summaries: count_body_summaries(&layout),
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu })
 }
@@ -294,7 +296,7 @@ pub fn euler_column_job(id: &str, force_n: [f64; 3]) -> WireJob {
         build_box_geometry_mm(COLUMN_L_M * 1e3, COLUMN_B_M * 1e3, COLUMN_H_M * 1e3),
         oracles::mesh(BUCKLE_MESH_M),
         vec![oracles::fixed("Clamp", &["X_MIN"])],
-        vec![WireLoad::ForceOnFaces { name: "End load".into(), face_names: vec!["X_MAX".into()], force_n }],
+        vec![WireLoad::ForceOnFaces { name: "End load".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], force_n }],
     );
     job.analysis = WireAnalysisType::Buckle { modes: 4, shift: None };
     job
@@ -504,7 +506,7 @@ mod tests {
             build_box_geometry_mm(100.0, 10.0, 10.0),
             oracles::mesh(0.01),
             vec![oracles::fixed("Clamp", &["X_MIN"])],
-            vec![WireLoad::ForceOnFaces { name: "Push".into(), face_names: vec!["X_MAX".into()], force_n: [-1000.0, 0.0, 0.0] }],
+            vec![WireLoad::ForceOnFaces { name: "Push".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], force_n: [-1000.0, 0.0, 0.0] }],
         );
         job.analysis = WireAnalysisType::Buckle { modes: 3, shift: None };
         job
@@ -547,7 +549,7 @@ mod tests {
         }
         // Load and support face names are checked (unlike a modal study, loads are used).
         let mut job = small_buckle_job("load-typo");
-        job.loads = vec![WireLoad::Pressure { name: "Stale".into(), face_names: vec!["GONE".into()], pressure_pa: 1e6 }];
+        job.loads = vec![WireLoad::Pressure { name: "Stale".into(), face_refs: Vec::new(), face_names: vec!["GONE".into()], pressure_pa: 1e6 }];
         let err = wire_error(&job);
         assert_eq!(err.code, WireErrorCode::UnknownFace);
         assert_eq!(err.owner.as_deref(), Some("Stale"));
@@ -599,7 +601,7 @@ mod tests {
         let plain = solve(&small_buckle_job("compressed")).expect("solves");
         let first = plain.summary.buckling.expect("buckling").modes[0].load_factor;
         let mut job = small_buckle_job("shifted-tension");
-        job.loads = vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_names: vec!["X_MAX".into()], force_n: [1000.0, 0.0, 0.0] }];
+        job.loads = vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], force_n: [1000.0, 0.0, 0.0] }];
         job.analysis = WireAnalysisType::Buckle { modes: 2, shift: Some(5.0) };
         let out = solve(&job).expect("a shifted study of a part in tension still solves");
         let b = out.summary.buckling.as_ref().expect("buckling");

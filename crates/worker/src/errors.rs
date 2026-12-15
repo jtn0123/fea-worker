@@ -150,12 +150,18 @@ fn node_owner(message: &str) -> Option<String> {
     (!digits.is_empty()).then(|| format!("node {digits}"))
 }
 
+/// A tie's secondary face meets a support that moves it by a nonzero amount.
+const TIE_PRESCRIBED_HINT: &str = "A support with a nonzero displacement touches the secondary faces of a tie. Apply the motion as a force or remote load instead, or move the support off the tied edge.";
+
 fn solver_code(e: &fieldcraft_solver::Error) -> (WireErrorCode, Option<String>, Option<&'static str>) {
     use fieldcraft_solver::Error;
     match e {
         Error::Model(m) => {
             let (code, hint) = model_code(m);
             (code, None, hint)
+        }
+        Error::Invalid(msg) if msg.starts_with("tie `") && msg.contains("contradicts the prescribed values") => {
+            (WireErrorCode::InvalidInput, None, Some(TIE_PRESCRIBED_HINT))
         }
         Error::Invalid(_) | Error::NotSupported(_) => (WireErrorCode::InvalidInput, None, None),
         Error::Element { label, .. } => (
@@ -185,6 +191,16 @@ mod tests {
         assert_eq!(w.code, WireErrorCode::SingularMatrix);
         assert_eq!(w.owner.as_deref(), Some("node 42"));
         assert!(w.hint.is_some());
+    }
+
+    #[test]
+    fn tie_against_a_prescribed_motion_has_advice() {
+        let e = WorkerError::Solver(fieldcraft_solver::Error::Invalid(
+            "tie `TIE_0_Bond` contradicts the prescribed values (boundary conditions or couplings hold its nodes in a way it cannot follow)".into(),
+        ));
+        let w = e.to_wire();
+        assert_eq!(w.code, WireErrorCode::InvalidInput);
+        assert!(w.hint.unwrap_or_default().contains("secondary faces of a tie"));
     }
 
     #[test]

@@ -62,12 +62,14 @@ fn box_job(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
         constraints,
         loads: vec![WireLoad::ForceOnFaces {
             name: "Pull".into(),
-            face_names: vec!["X_MAX".into()],
+            face_refs: Vec::new(), face_names: vec!["X_MAX".into()],
             force_n: [1000.0, 0.0, 0.0],
         }],
         limits: WireLimits::default(),
         export_volume_vtu: false,
         analysis: WireAnalysisType::Static,
+        bodies: Vec::new(),
+        ties: Vec::new(),
     }
 }
 
@@ -109,7 +111,7 @@ fn version_json_is_worker_info() {
 #[test]
 fn run_streams_progress_and_writes_honest_summary() {
     let dir = job_dir("solves");
-    let job = box_job("cli-ok", vec![WireConstraint::Fixed { name: "Clamp".into(), face_names: vec!["X_MIN".into()] }]);
+    let job = box_job("cli-ok", vec![WireConstraint::Fixed { name: "Clamp".into(), face_refs: Vec::new(), face_names: vec!["X_MIN".into()] }]);
     let out = run_job(&dir, &serde_json::to_value(&job).expect("job"));
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stages: Vec<WireStage> = progress_lines(&out).iter().map(|p| p.stage).collect();
@@ -145,7 +147,7 @@ fn run_streams_progress_and_writes_honest_summary() {
 #[test]
 fn run_with_volume_export_writes_mesh_vtu() {
     let dir = job_dir("volume-vtu");
-    let mut job = box_job("cli-vtu", vec![WireConstraint::Fixed { name: "Clamp".into(), face_names: vec!["X_MIN".into()] }]);
+    let mut job = box_job("cli-vtu", vec![WireConstraint::Fixed { name: "Clamp".into(), face_refs: Vec::new(), face_names: vec!["X_MIN".into()] }]);
     job.export_volume_vtu = true;
     let request = serde_json::to_value(&job).expect("job");
     assert_eq!(request["export_volume_vtu"], true);
@@ -208,4 +210,136 @@ fn garbage_request_is_invalid_input() {
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert_eq!(read_error(&dir).code, WireErrorCode::InvalidInput);
+}
+
+/// A cube of side `s` metres at `[x0, 0, 0]`, faces `X_MIN` … `Z_MAX` with their analytic planes.
+fn cube_body(id: &str, x0: f64, s: f64) -> WireBody {
+    let positions_m = vec![
+        [x0, 0.0, 0.0],
+        [x0 + s, 0.0, 0.0],
+        [x0 + s, s, 0.0],
+        [x0, s, 0.0],
+        [x0, 0.0, s],
+        [x0 + s, 0.0, s],
+        [x0 + s, s, s],
+        [x0, s, s],
+    ];
+    let triangles = vec![
+        [0, 4, 7], [0, 7, 3],
+        [1, 2, 6], [1, 6, 5],
+        [0, 1, 5], [0, 5, 4],
+        [3, 7, 6], [3, 6, 2],
+        [0, 3, 2], [0, 2, 1],
+        [4, 5, 6], [4, 6, 7],
+    ];
+    let planes = [
+        ("X_MIN", [x0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+        ("X_MAX", [x0 + s, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ("Y_MIN", [x0, 0.0, 0.0], [0.0, -1.0, 0.0]),
+        ("Y_MAX", [x0, s, 0.0], [0.0, 1.0, 0.0]),
+        ("Z_MIN", [x0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+        ("Z_MAX", [x0, 0.0, s], [0.0, 0.0, 1.0]),
+    ];
+    let faces = planes
+        .iter()
+        .map(|(name, point_m, normal)| WireFace {
+            persistent_name: (*name).into(),
+            inferred: false,
+            cad_area_m2: Some(s * s),
+            analytic: Some(WireAnalyticSurface::Plane { point_m: *point_m, normal: *normal }),
+        })
+        .collect();
+    WireBody {
+        id: id.into(),
+        geometry: WireGeometry {
+            positions_m,
+            triangles,
+            tri_face: vec![0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
+            faces,
+            cad_volume_m3: Some(s * s * s),
+            weld_distance_m: 1e-9,
+        },
+        material: WireMaterial {
+            name: "Steel".into(),
+            young_pa: 200e9,
+            poisson: 0.0,
+            density_kg_m3: Some(7850.0),
+            yield_pa: Some(250e6),
+        },
+        mesh: None,
+    }
+}
+
+#[test]
+fn suggest_ties_writes_the_touching_pair() {
+    let dir = job_dir("suggest-ties");
+    let req = WireSuggestTiesRequest {
+        protocol_version: PROTOCOL_VERSION,
+        bodies: vec![cube_body("A", 0.0, 0.01), cube_body("B", 0.01, 0.01), cube_body("C", 0.03, 0.01)],
+        tolerance_m: 1e-4,
+    };
+    std::fs::write(dir.join("suggest_request.json"), serde_json::to_vec_pretty(&req).expect("request")).expect("write");
+    let out = worker().arg("suggest-ties").arg(&dir).stdin(Stdio::null()).output().expect("run worker");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.stdout.is_empty(), "stdout: {}", String::from_utf8_lossy(&out.stdout));
+    let res: WireSuggestTiesResponse =
+        serde_json::from_slice(&std::fs::read(dir.join("suggestions.json")).expect("suggestions.json")).expect("decode");
+    assert_eq!(res.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(res.suggestions.len(), 1, "{res:#?}");
+    let s = &res.suggestions[0];
+    assert!(s.exact && s.gap_m < 1e-9, "{s:?}");
+    assert!((s.overlap_area_m2 - 1e-4).abs() < 1e-7, "{s:?}");
+    let mut ids = [s.main_body_id.as_str(), s.secondary_body_id.as_str()];
+    ids.sort();
+    assert_eq!(ids, ["A", "B"]);
+    assert!(!dir.join("error.json").exists());
+}
+
+#[test]
+fn suggest_ties_with_an_old_protocol_writes_error_json() {
+    let dir = job_dir("suggest-ties-old");
+    let req = serde_json::json!({ "protocol_version": 1, "bodies": [] });
+    std::fs::write(dir.join("suggest_request.json"), serde_json::to_vec(&req).expect("request")).expect("write");
+    let out = worker().arg("suggest-ties").arg(&dir).stdin(Stdio::null()).output().expect("run worker");
+    assert_eq!(out.status.code(), Some(1));
+    let err: WireError = serde_json::from_slice(&std::fs::read(dir.join("error.json")).expect("error.json")).expect("decode");
+    assert_eq!(err.code, WireErrorCode::ProtocolMismatch);
+    assert!(!dir.join("suggestions.json").exists());
+}
+
+#[test]
+fn run_tied_assembly_writes_body_summaries() {
+    let dir = job_dir("tied-assembly");
+    let mut job = box_job("tied-assembly", Vec::new());
+    job.geometry = WireGeometry {
+        positions_m: Vec::new(),
+        triangles: Vec::new(),
+        tri_face: Vec::new(),
+        faces: Vec::new(),
+        cad_volume_m3: None,
+        weld_distance_m: 1e-9,
+    };
+    job.mesh.target_size_m = Some(0.004);
+    job.bodies = vec![cube_body("Left", 0.0, 0.01), cube_body("Right", 0.01, 0.01)];
+    let r = |body: u32, face: &str| WireFaceRef { body, face: face.into() };
+    job.ties = vec![WireTie { name: "Glue".into(), main: vec![r(1, "X_MIN")], secondary: vec![r(0, "X_MAX")], position_tolerance_m: None }];
+    job.constraints = vec![WireConstraint::Fixed { name: "Clamp".into(), face_refs: vec![r(0, "X_MIN")], face_names: Vec::new() }];
+    job.loads = vec![WireLoad::ForceOnFaces {
+        name: "Pull".into(),
+        face_refs: vec![r(1, "X_MAX")],
+        face_names: Vec::new(),
+        force_n: [1000.0, 0.0, 0.0],
+    }];
+    let out = run_job(&dir, &serde_json::to_value(&job).expect("job"));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let summary: WireResultSummary =
+        serde_json::from_slice(&std::fs::read(dir.join("results").join("summary.json")).expect("summary")).expect("decode");
+    let ids: Vec<&str> = summary.body_summaries.iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(ids, ["Left", "Right"]);
+    // 1000 N over 100 mm² is 10 MPa in each cube.
+    for b in &summary.body_summaries {
+        assert!((b.max_von_mises_pa - 10e6).abs() < 1e-3 * 10e6, "{b:?}");
+    }
+    let nodes: usize = summary.body_summaries.iter().map(|b| b.node_count).sum();
+    assert_eq!(nodes, summary.node_count);
 }
