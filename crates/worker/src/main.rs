@@ -1,3 +1,4 @@
+mod buckle;
 mod diagnostics;
 mod errors;
 mod face_area;
@@ -117,7 +118,10 @@ fn sanitize_fc_name(prefix: &str, raw: &str) -> String {
 /// The loads a job applies: a modal analysis ignores them (natural frequencies do not depend on
 /// loads), so they are neither checked nor added to its model.
 fn active_loads(job: &WireJob) -> &[WireLoad] {
-    if job.analysis.is_static() { &job.loads } else { &[] }
+    match job.analysis {
+        WireAnalysisType::Static | WireAnalysisType::Buckle { .. } => &job.loads,
+        WireAnalysisType::Modal { .. } => &[],
+    }
 }
 
 /// Names of the faces a job's constraints, active loads and local mesh sizes refer to, in the
@@ -391,8 +395,10 @@ impl BoundGroup {
 const STATIC_STEP: &str = "Static";
 /// Name of the FieldCraft step of a modal study.
 const MODAL_STEP: &str = "Modal";
+/// Name of the FieldCraft step of a linear buckling study.
+const BUCKLE_STEP: &str = "Buckle";
 
-/// A validated job's volume mesh and its supported (and, for a static study, loaded) model.
+/// A validated job's volume mesh and its supported (and, for a static or buckling study, loaded) model.
 struct Prepared {
     qmesh: QualityMesh,
     model: Model,
@@ -407,6 +413,7 @@ impl SimBackend for FieldCraftBackend {
         match job.analysis {
             WireAnalysisType::Static => solve_static_job(job, prepared, progress),
             WireAnalysisType::Modal { .. } => modal::solve_modal_job(job, prepared, progress),
+            WireAnalysisType::Buckle { .. } => buckle::solve_buckle_job(job, prepared, progress),
         }
     }
 }
@@ -424,8 +431,8 @@ fn solver_limits(job: &WireJob) -> (Limits, usize) {
 }
 
 /// Validate a job, mesh it (CDT + curved Tet10 quality pipeline) and build its FieldCraft model:
-/// the material, the supports and one analysis step (`Static` with the job's loads, or `Modal`
-/// without them). Static and modal studies share every line of this.
+/// the material, the supports and one analysis step (`Static` or `Buckle` with the job's loads,
+/// or `Modal` without them). Static, modal and buckling studies share every line of this.
 fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, WorkerError> {
     progress(WireStage::Validating, "Checking the study", 0.05);
     let mut warnings = Vec::new();
@@ -449,6 +456,11 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                 warnings.push(modal::LOADS_IGNORED_WARNING.to_string());
             }
             (MODAL_STEP, Procedure::Frequency { modes, min_hz, max_hz })
+        }
+        WireAnalysisType::Buckle { modes, shift } => {
+            // The preload is a static solve, so the same six-motion support check applies.
+            buckle::validate_buckle_job(job, &name_to_face, modes, shift)?;
+            (BUCKLE_STEP, Procedure::Buckle { modes, shift })
         }
     };
 
@@ -686,7 +698,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         model.set_boundary_condition_active(step_name, bc_name, true)?;
     }
 
-    // Apply loads (a modal study has none: see `active_loads`).
+    // Apply loads (a modal study has none: see `active_loads`; a buckling study's are its preload).
     for (idx, load) in active_loads(job).iter().enumerate() {
         let name = load.name();
         let set_name = format!("LOAD_SET_{idx}");
@@ -858,6 +870,7 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
         // Set once `results/mesh.vtu` is on disk (`run_job_folder`).
         volume_vtu_file: None,
         modal: None,
+        buckling: None,
     };
 
     Ok(SolveOutput { summary, surface_field, volume_vtu })
@@ -1629,6 +1642,20 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // --- Gate 7: Phase 3B Linear Buckling Against Euler Columns ---
+    println!("=== Gate 7: Phase 3B Linear Buckling vs Euler Column Theory ===");
+    for (title, oracle) in buckle::all_buckle_oracles() {
+        let t0 = Instant::now();
+        let checks = oracle()?;
+        println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
+        for c in &checks {
+            println!("{}", c.line());
+        }
+        if let Some(bad) = checks.iter().find(|c| !c.passes()) {
+            return Err(format!("self-test failed: {title}: {}", bad.line().trim()).into());
+        }
+    }
+
     println!("\nALL WORKER SELF-TESTS PASSED.");
     Ok(())
 }
@@ -1902,8 +1929,16 @@ fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(),
         },
     }
     write_atomic(&results_dir.join("summary.json"), &serde_json::to_vec_pretty(&summary)?)?;
-    match &summary.modal {
-        Some(modal) => eprintln!(
+    match (&summary.modal, &summary.buckling) {
+        (_, Some(b)) => eprintln!(
+            "fea-worker: {} solved: {} nodes, {} elements, {} buckling modes: load factors {}",
+            summary.job_id,
+            summary.node_count,
+            summary.element_count,
+            b.modes.len(),
+            b.modes.iter().map(|m| format!("{:.4}", m.load_factor)).collect::<Vec<_>>().join(", ")
+        ),
+        (Some(modal), None) => eprintln!(
             "fea-worker: {} solved: {} nodes, {} elements, {} modes ({} rigid-body): {} Hz",
             summary.job_id,
             summary.node_count,
@@ -1912,7 +1947,7 @@ fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(),
             modal.rigid_body_mode_count,
             modal.modes.iter().map(|m| format!("{:.2}", m.frequency_hz)).collect::<Vec<_>>().join(", ")
         ),
-        None => eprintln!(
+        (None, None) => eprintln!(
             "fea-worker: {} solved: {} nodes, {} elements, max von Mises {:.4} MPa, max displacement {:.6} mm",
             summary.job_id,
             summary.node_count,

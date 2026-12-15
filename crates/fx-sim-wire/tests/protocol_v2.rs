@@ -121,6 +121,7 @@ fn golden_bundle() -> GoldenBundle {
         stress_jump: None,
         volume_vtu_file: None,
         modal: None,
+        buckling: None,
     };
     let error = WireError {
         protocol_version: PROTOCOL_VERSION,
@@ -532,4 +533,66 @@ fn surface_field_frame_accessor_indexes_modal_frames() {
     assert_eq!(field.frame(0), field.frame0());
     let bytes = field.to_bytes().expect("encode");
     assert_eq!(WireSurfaceField::from_bytes(&bytes).expect("decode"), field);
+}
+
+/// Phase 3B additions: a buckling job and a buckling summary round-trip byte for byte, the
+/// defaults fill in, and static jobs and summaries stay byte-identical (no `buckling` key).
+#[test]
+fn phase_3b_buckle_job_and_summary_round_trip() {
+    // A buckling job round-trips with its frozen tag and optional shift.
+    for analysis in [WireAnalysisType::Buckle { modes: 8, shift: Some(2.5) }, WireAnalysisType::Buckle { modes: 4, shift: None }] {
+        let mut job = golden_bundle().job;
+        job.analysis = analysis.clone();
+        assert!(!job.analysis.is_static());
+        let text = serde_json::to_string_pretty(&job).expect("buckle job");
+        let parsed: WireJob = serde_json::from_str(&text).expect("buckle job parses");
+        assert_eq!(parsed, job);
+        assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+        let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(v["analysis"]["kind"], "buckle");
+        let WireAnalysisType::Buckle { modes, shift } = analysis else { unreachable!() };
+        assert_eq!(v["analysis"]["modes"], modes);
+        assert_eq!(v["analysis"].as_object().expect("analysis object").contains_key("shift"), shift.is_some());
+    }
+
+    // `modes` defaults to 4 and `shift` to none.
+    let mut v = serde_json::to_value(golden_bundle().job).expect("job");
+    v["analysis"] = serde_json::json!({ "kind": "buckle" });
+    let parsed: WireJob = serde_json::from_value(v).expect("bare buckle parses");
+    assert_eq!(parsed.analysis, WireAnalysisType::Buckle { modes: 4, shift: None });
+
+    // A buckling summary round-trips byte for byte, every optional field set.
+    let full = WireBucklingSummary {
+        modes: vec![
+            WireBuckleModeInfo { mode_number: 1, load_factor: 10.2915 },
+            WireBuckleModeInfo { mode_number: 2, load_factor: 10.2917 },
+        ],
+        negative_load_factors: vec![-10.2915, -10.2917],
+        shift: Some(5.0),
+        below_shift: Some(0),
+        conservative_warning: "Linear eigenvalue buckling is an upper bound.".into(),
+    };
+    let mut summary = golden_bundle().summary;
+    summary.buckling = Some(full.clone());
+    let text = serde_json::to_string_pretty(&summary).expect("summary");
+    let parsed: WireResultSummary = serde_json::from_str(&text).expect("buckling summary parses");
+    assert_eq!(parsed, summary);
+    assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(v["buckling"]["modes"][1]["mode_number"], 2);
+    assert_eq!(v["buckling"]["modes"][0]["load_factor"], 10.2915);
+    assert_eq!(v["buckling"]["negative_load_factors"][0], -10.2915);
+    assert_eq!(v["buckling"]["shift"], 5.0);
+    assert_eq!(v["buckling"]["below_shift"], 0);
+
+    // Empty negatives and no shift are left out, and an older writer may leave them out.
+    let bare = WireBucklingSummary { negative_load_factors: Vec::new(), shift: None, below_shift: None, ..full };
+    let v = serde_json::to_value(&bare).expect("bare");
+    let keys: Vec<&str> = v.as_object().expect("object").keys().map(String::as_str).collect();
+    assert_eq!(keys, ["conservative_warning", "modes"]);
+    assert_eq!(serde_json::from_value::<WireBucklingSummary>(v).expect("bare parses"), bare);
+
+    // A static summary leaves `buckling` out.
+    let v = serde_json::to_value(golden_bundle().summary).expect("summary");
+    assert!(!v.as_object().expect("object").contains_key("buckling"), "buckling serialized although unset");
 }

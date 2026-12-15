@@ -73,10 +73,22 @@ pub enum WireAnalysisType {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_hz: Option<f64>,
     },
+    Buckle {
+        /// Number of lowest positive buckling modes to extract (`1..=64`, default `4`).
+        #[serde(default = "default_buckle_modes")]
+        modes: u32,
+        /// Optional spectral shift `sigma` (extracts load factors nearest above `shift`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shift: Option<f64>,
+    },
 }
 
 fn default_modal_modes() -> u32 {
     6
+}
+
+fn default_buckle_modes() -> u32 {
+    4
 }
 
 impl WireAnalysisType {
@@ -469,6 +481,9 @@ pub struct WireResultSummary {
     /// Natural frequencies, participation and effective mass of a modal analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<WireModalSummary>,
+    /// Buckling load factors of a linear buckling analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckling: Option<WireBucklingSummary>,
 }
 
 /// One extracted natural mode of a modal analysis.
@@ -512,6 +527,34 @@ pub struct WireModalSummary {
     pub cumulative_mass_ratio: [f64; 3],
     /// Number of detected near-zero rigid-body modes.
     pub rigid_body_mode_count: usize,
+}
+
+/// One extracted buckling mode of a linear buckling analysis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireBuckleModeInfo {
+    /// 1-based mode index.
+    pub mode_number: usize,
+    /// Buckling Load Factor (BLF, dimensionless `lambda`): applied loads multiplied by `load_factor`
+    /// reach the linear bifurcation point `(K + lambda * K_sigma) phi = 0`.
+    pub load_factor: f64,
+}
+
+/// Linear buckling results carried in [`WireResultSummary::buckling`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireBucklingSummary {
+    /// Lowest positive buckling load factors and mode indices, sorted ascending.
+    pub modes: Vec<WireBuckleModeInfo>,
+    /// Converged negative load factors (if applied loads were reversed, buckling occurs at `|lambda|`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub negative_load_factors: Vec<f64>,
+    /// Optional shift used during extraction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift: Option<f64>,
+    /// Number of load factors strictly between `0` and `shift` (Sylvester inertia count), when shifted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub below_shift: Option<usize>,
+    /// Conservative engineering warning: linear eigenvalue buckling is an upper bound.
+    pub conservative_warning: String,
 }
 
 /// Shape quality of the output volume mesh (metrics of each tetrahedron's four corners).

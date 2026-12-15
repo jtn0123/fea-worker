@@ -23,9 +23,10 @@ use std::f64::consts::PI;
 use std::time::Instant;
 
 use fieldcraft_solver::{FrequencyOptions, FrequencyResult, Mode, solve_frequency};
+use fieldcraft_mesh::tet::QualityMesh;
 use fx_sim_wire::{
     FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireConstraint, WireJob, WireModalSummary, WireModeInfo,
-    WireResultSummary, WireStage,
+    WireResultSummary, WireStage, WireSurfaceField,
 };
 
 use crate::errors::WorkerError;
@@ -127,31 +128,8 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
     }
 
     progress(WireStage::RecoveringStress, "Normalizing mode shapes", 0.85);
-    let solver_idx = label_index(&freq.nodes);
-    // Mesh node `i` is solver node label `i + 1`.
-    let shape_at = |mode: &Mode, mesh_node: usize| -> [f64; 3] {
-        u32::try_from(mesh_node + 1)
-            .ok()
-            .and_then(|label| solver_idx.get(&label))
-            .and_then(|&k| mode.shape.get(k))
-            .copied()
-            .unwrap_or_default()
-    };
-    let surface = SurfaceMesh::new(&qmesh);
-    let mut frames = Vec::with_capacity(freq.modes.len());
-    let mut volume_shapes = Vec::new();
-    for (k, mode) in freq.modes.iter().enumerate() {
-        let shape: Vec<[f64; 3]> = surface.mesh_node.iter().map(|&n| shape_at(mode, n as usize)).collect();
-        let peak = shape.iter().map(|u| vec3_norm(*u)).filter(|v| v.is_finite()).fold(0.0, f64::max);
-        let scale = if peak > 0.0 { 1.0 / peak } else { 1.0 };
-        frames.push(mode_frame(k, mode, &shape, scale, peak > 0.0));
-        if job.export_volume_vtu {
-            volume_shapes.push((0..qmesh.points.len()).map(|i| shape_at(mode, i).map(|c| c * scale)).collect::<Vec<_>>());
-        }
-    }
-    let max_displacement_m = if frames.iter().any(|f| f.max_displacement_m > 0.0) { 1.0 } else { 0.0 };
-    let volume_vtu = if job.export_volume_vtu { Some(vtu::modal_volume_vtu(&qmesh, &volume_shapes)?) } else { None };
-    let surface_field = surface.into_field(&job.geometry.faces, frames);
+    let ModeShapes { surface_field, volume_vtu, max_displacement_m } =
+        mode_shapes(job, &qmesh, &freq.nodes, &freq.modes, mode_label)?;
 
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
@@ -186,19 +164,68 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
         // Set once `results/mesh.vtu` is on disk (`run_job_folder`).
         volume_vtu_file: None,
         modal: Some(modal_summary(&freq)),
+        buckling: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu })
 }
 
-/// One `FXSF` frame of mode `index`: its surface shape times `scale` (unit peak amplitude), with
+/// The normalized mode shapes of an eigen solve (modal or buckling), ready to write.
+pub struct ModeShapes {
+    /// One `FXSF` frame per mode.
+    pub surface_field: WireSurfaceField,
+    /// Every mode shape on the whole volume mesh, when the job asks for it.
+    pub volume_vtu: Option<String>,
+    /// `1.0` when any shape is not zero (unit peak amplitude), else `0.0`.
+    pub max_displacement_m: f64,
+}
+
+/// Scale each of `modes` (shapes per node in `solver_nodes` order) to unit peak surface
+/// amplitude and build its `FXSF` frame (labelled by `label(index, mode)`), plus the volume
+/// export when the job asks for it.
+pub fn mode_shapes(
+    job: &WireJob,
+    qmesh: &QualityMesh,
+    solver_nodes: &[u32],
+    modes: &[Mode],
+    label: impl Fn(usize, &Mode) -> String,
+) -> Result<ModeShapes, WorkerError> {
+    let solver_idx = label_index(solver_nodes);
+    // Mesh node `i` is solver node label `i + 1`.
+    let shape_at = |mode: &Mode, mesh_node: usize| -> [f64; 3] {
+        u32::try_from(mesh_node + 1)
+            .ok()
+            .and_then(|label| solver_idx.get(&label))
+            .and_then(|&k| mode.shape.get(k))
+            .copied()
+            .unwrap_or_default()
+    };
+    let surface = SurfaceMesh::new(qmesh);
+    let mut frames = Vec::with_capacity(modes.len());
+    let mut volume_shapes = Vec::new();
+    for (k, mode) in modes.iter().enumerate() {
+        let shape: Vec<[f64; 3]> = surface.mesh_node.iter().map(|&n| shape_at(mode, n as usize)).collect();
+        let peak = shape.iter().map(|u| vec3_norm(*u)).filter(|v| v.is_finite()).fold(0.0, f64::max);
+        let scale = if peak > 0.0 { 1.0 / peak } else { 1.0 };
+        frames.push(mode_frame(label(k, mode), &shape, scale, peak > 0.0));
+        if job.export_volume_vtu {
+            volume_shapes.push((0..qmesh.points.len()).map(|i| shape_at(mode, i).map(|c| c * scale)).collect::<Vec<_>>());
+        }
+    }
+    let max_displacement_m = if frames.iter().any(|f| f.max_displacement_m > 0.0) { 1.0 } else { 0.0 };
+    let volume_vtu = if job.export_volume_vtu { Some(vtu::modal_volume_vtu(qmesh, &volume_shapes)?) } else { None };
+    let surface_field = surface.into_field(&job.geometry.faces, frames);
+    Ok(ModeShapes { surface_field, volume_vtu, max_displacement_m })
+}
+
+/// One `FXSF` frame of a mode: its surface shape times `scale` (unit peak amplitude), with
 /// dimensionless `disp_mag`, `disp_x`, `disp_y`, `disp_z` node fields.
-fn mode_frame(index: usize, mode: &Mode, shape: &[[f64; 3]], scale: f64, nonzero: bool) -> SurfaceFrame {
+fn mode_frame(label: String, shape: &[[f64; 3]], scale: f64, nonzero: bool) -> SurfaceFrame {
     let scaled: Vec<[f64; 3]> = shape.iter().map(|u| u.map(|c| c * scale)).collect();
     let displacements_m: Vec<[f32; 3]> = scaled.iter().map(|u| u.map(|c| c as f32)).collect();
     let magnitude: Vec<f32> = scaled.iter().map(|u| vec3_norm(*u) as f32).collect();
     let comp = |c: usize| scaled.iter().map(|u| u[c] as f32).collect::<Vec<f32>>();
     SurfaceFrame {
-        label: mode_label(index, mode),
+        label,
         displacements_m,
         max_displacement_m: if nonzero { 1.0 } else { 0.0 },
         fields: vec![
