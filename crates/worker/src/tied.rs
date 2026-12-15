@@ -44,6 +44,7 @@ pub fn aluminium_no_poisson() -> WireMaterial {
         conductivity_w_m_k: None,
         thermal_expansion_1_k: None,
         reference_temp_c: None,
+        hardening_modulus_pa: None,
     }
 }
 
@@ -77,11 +78,11 @@ pub fn tie(name: &str, main: WireFaceRef, secondary: WireFaceRef) -> WireTie {
     WireTie { name: name.into(), main: vec![main], secondary: vec![secondary], position_tolerance_m: None }
 }
 
-fn fixed_refs(name: &str, refs: Vec<WireFaceRef>) -> WireConstraint {
+pub fn fixed_refs(name: &str, refs: Vec<WireFaceRef>) -> WireConstraint {
     WireConstraint::Fixed { name: name.into(), face_refs: refs, face_names: Vec::new() }
 }
 
-fn force_refs(name: &str, refs: Vec<WireFaceRef>, force_n: [f64; 3]) -> WireLoad {
+pub fn force_refs(name: &str, refs: Vec<WireFaceRef>, force_n: [f64; 3]) -> WireLoad {
     WireLoad::ForceOnFaces { name: name.into(), face_refs: refs, face_names: Vec::new(), force_n }
 }
 

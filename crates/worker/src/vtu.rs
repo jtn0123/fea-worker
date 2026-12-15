@@ -2,7 +2,8 @@
 //! mesh, for ParaView and other VTK readers. A static study exports its displacement and
 //! stresses ([`volume_vtu`]); a modal study exports every peak-normalized mode shape
 //! ([`modal_volume_vtu`]); a thermal study exports its temperature and heat flux, plus the
-//! stresses of a thermal stress study ([`thermal_volume_vtu`]).
+//! stresses of a thermal stress study ([`thermal_volume_vtu`]); a nonlinear static study adds
+//! its plastic strain and contact pressure ([`nonlinear_volume_vtu`]).
 //!
 //! # Node order
 //! FieldCraft's Tet10 node order is the four corners, then the mid-side nodes of edges
@@ -152,6 +153,41 @@ fn cell_layout(kind: ElementKind) -> Result<(u8, &'static [usize]), WorkerError>
 /// stress at any node of the element's own (unaveraged) stress, and for a multi-body assembly
 /// (`body_ids` not empty) `body_id`, the 0-based body of each cell.
 pub fn volume_vtu(qmesh: &QualityMesh, res: &StaticResult, body_ids: &[i32]) -> Result<String, WorkerError> {
+    static_document(qmesh, res, body_ids, &[])
+}
+
+/// The solved volume mesh of a nonlinear static study: everything [`volume_vtu`] writes, then the
+/// point data `PlasticStrain_PEEQ` (equivalent plastic strain averaged at the nodes,
+/// dimensionless; `peeq[i]` at mesh node `i`) and, with contact pairs, `ContactPressure_Pa`
+/// (`contact_pressure[i]`, zero off the contacts' secondary faces).
+pub fn nonlinear_volume_vtu(
+    qmesh: &QualityMesh,
+    res: &StaticResult,
+    body_ids: &[i32],
+    peeq: &[f64],
+    contact_pressure: Option<&[f64]>,
+) -> Result<String, WorkerError> {
+    let n = qmesh.points.len();
+    let column = |what: &str, values: &[f64]| -> Result<Vec<[f64; 1]>, WorkerError> {
+        if values.len() != n {
+            return Err(WorkerError::Internal(format!("{} {what} values for {n} nodes in mesh.vtu", values.len())));
+        }
+        Ok(values.iter().map(|&v| [v]).collect())
+    };
+    let mut extra = vec![("PlasticStrain_PEEQ", column("plastic strain", peeq)?)];
+    if let Some(p) = contact_pressure {
+        extra.push(("ContactPressure_Pa", column("contact pressure", p)?));
+    }
+    static_document(qmesh, res, body_ids, &extra)
+}
+
+/// [`volume_vtu`]'s document with `extra` scalar point arrays after the stresses.
+fn static_document(
+    qmesh: &QualityMesh,
+    res: &StaticResult,
+    body_ids: &[i32],
+    extra: &[(&str, Vec<[f64; 1]>)],
+) -> Result<String, WorkerError> {
     check_body_ids(qmesh, body_ids)?;
     let f = volume_fields(qmesh, res);
     document(qmesh, |out| {
@@ -160,6 +196,9 @@ pub fn volume_vtu(qmesh: &QualityMesh, res: &StaticResult, body_ids: &[i32]) -> 
         float_array(out, Some("von_mises_avg_pa"), &f.von_mises_avg)?;
         float_array(out, Some("principal_max_pa"), &f.principal_max)?;
         float_array(out, Some("principal_min_pa"), &f.principal_min)?;
+        for (name, values) in extra {
+            float_array(out, Some(name), values)?;
+        }
         out.write_str("      </PointData>\n")?;
 
         out.write_str("      <CellData Scalars=\"von_mises_elem_max_pa\">\n")?;

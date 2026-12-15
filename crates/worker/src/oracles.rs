@@ -105,6 +105,7 @@ pub fn job(id: &str, geometry: WireGeometry, mesh: WireMeshSettings, constraints
         analysis: WireAnalysisType::Static,
         bodies: Vec::new(),
         ties: Vec::new(),
+        contacts: Vec::new(),
     }
 }
 

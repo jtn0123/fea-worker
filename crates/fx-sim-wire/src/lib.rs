@@ -62,6 +62,10 @@ pub struct WireJob {
     /// Bonded (mortar) ties between faces of different bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ties: Vec<WireTie>,
+    /// Unilateral (frictional penalty) contact pairs between faces of different bodies
+    /// (Phase 4A, nonlinear static only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<WireContact>,
 }
 
 /// The kind of analysis a [`WireJob`] asks for.
@@ -99,6 +103,32 @@ pub enum WireAnalysisType {
         #[serde(default = "default_reference_temp_c")]
         reference_temp_c: f64,
     },
+    /// Incremental-iterative (Newton–Raphson) static solve with optional large deformation,
+    /// elastic–plastic materials and unilateral contact (Phase 4A).
+    NonlinearStatic {
+        /// Large-deformation (total Lagrangian) kinematics.
+        #[serde(default = "default_true")]
+        nonlinear_geometry: bool,
+        /// First load increment as a fraction of the full load (0..=1).
+        #[serde(default = "default_initial_increment")]
+        initial_increment: f64,
+        /// Maximum number of load increments, cut-backs included.
+        #[serde(default = "default_max_increments")]
+        max_increments: u32,
+        /// Backtracking line search on each Newton step.
+        #[serde(default)]
+        line_search: bool,
+    },
+}
+
+/// Default first load increment of a nonlinear static study (fraction of the full load).
+pub fn default_initial_increment() -> f64 {
+    0.25
+}
+
+/// Default maximum number of load increments of a nonlinear static study.
+pub fn default_max_increments() -> u32 {
+    40
 }
 
 /// Default stress-free reference temperature of a thermal-stress study (degrees Celsius).
@@ -134,9 +164,24 @@ impl WireAnalysisType {
         self.is_thermal() || self.is_thermal_stress()
     }
 
+    /// `true` for [`WireAnalysisType::NonlinearStatic`] (Phase 4A).
+    pub fn is_nonlinear(&self) -> bool {
+        matches!(self, Self::NonlinearStatic { .. })
+    }
+
+    /// A nonlinear static study with the default increment settings.
+    pub fn nonlinear_default() -> Self {
+        Self::NonlinearStatic {
+            nonlinear_geometry: default_true(),
+            initial_increment: default_initial_increment(),
+            max_increments: default_max_increments(),
+            line_search: false,
+        }
+    }
+
     /// `true` when the study solves displacements and stresses (every kind but pure thermal).
     pub fn uses_structural(&self) -> bool {
-        !self.is_thermal()
+        !self.is_thermal() || self.is_nonlinear()
     }
 }
 
@@ -221,6 +266,10 @@ pub struct WireMaterial {
     /// Material reference (stress-free) temperature in degrees Celsius (Phase 3D).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_temp_c: Option<f64>,
+    /// Linear isotropic hardening modulus `H` in pascals for von Mises plasticity (Phase 4A;
+    /// `0.0` = perfectly plastic). Only nonlinear static studies use it; needs `yield_pa`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardening_modulus_pa: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -563,6 +612,20 @@ pub struct WireTie {
     pub position_tolerance_m: Option<f64>,
 }
 
+/// Unilateral (no-tension) penalty contact between two body surfaces (Phase 4A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireContact {
+    pub name: String,
+    pub main: Vec<WireFaceRef>,
+    pub secondary: Vec<WireFaceRef>,
+    /// Coulomb friction coefficient (`0.0` = frictionless).
+    #[serde(default)]
+    pub friction: f64,
+    /// Multiplier on the automatic penalty stiffness (`None` = 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub penalty_scale: Option<f64>,
+}
+
 /// Per-body result summary for multi-body assemblies (zero cross-body stress averaging).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireBodySummary {
@@ -756,6 +819,55 @@ pub struct WireResultSummary {
     /// Steady thermal results (Phase 3D); absent for non-thermal solves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal: Option<WireThermalSummary>,
+    /// Nonlinear static results (Phase 4A); absent for every other analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear: Option<WireNonlinearSummary>,
+}
+
+/// One converged load increment of a nonlinear static solve (Phase 4A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireIncrementPoint {
+    /// Fraction of the full applied load reached (0..=1).
+    pub load_factor: f64,
+    pub max_displacement_m: f64,
+    pub max_von_mises_pa: f64,
+    pub reaction_force_mag_n: f64,
+    /// Newton iterations this increment took to converge.
+    pub iterations: usize,
+}
+
+/// Per-pair result of a unilateral contact (Phase 4A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireContactSummary {
+    pub name: String,
+    /// Secondary nodes in contact at the final increment.
+    pub closed_nodes: usize,
+    /// Secondary nodes that stayed open (a gap) at the final increment.
+    pub open_nodes: usize,
+    pub max_pressure_pa: f64,
+    /// Total normal contact force in newtons.
+    pub normal_force_n: f64,
+    /// Largest remaining penalty penetration in metres.
+    pub max_penetration_m: f64,
+}
+
+/// Nonlinear static results block of [`WireResultSummary`] (Phase 4A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireNonlinearSummary {
+    pub nonlinear_geometry: bool,
+    pub converged_increments: usize,
+    pub total_iterations: usize,
+    pub cutbacks: usize,
+    /// Load factor of the last converged increment (`1.0` when the full load was reached).
+    pub final_load_factor: f64,
+    /// Largest equivalent plastic strain (PEEQ, dimensionless).
+    pub max_plastic_strain: f64,
+    /// One point per converged increment. The surface frames are these increments (thinned
+    /// evenly to at most [`MAX_SURFACE_FRAMES`], each labelled `λ = …`); the last frame is the
+    /// final state and carries every field.
+    pub history: Vec<WireIncrementPoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<WireContactSummary>,
 }
 
 /// Steady thermal results block of [`WireResultSummary`] (Phase 3D).
@@ -901,6 +1013,10 @@ pub const FIELD_HEAT_FLUX_MAG: &str = "heat_flux_mag";
 pub const FIELD_HEAT_FLUX_X: &str = "heat_flux_x";
 pub const FIELD_HEAT_FLUX_Y: &str = "heat_flux_y";
 pub const FIELD_HEAT_FLUX_Z: &str = "heat_flux_z";
+/// Phase 4A nonlinear surface fields: equivalent plastic strain (PEEQ, dimensionless, `""`)
+/// and contact pressure (`"Pa"`), both [`FieldLocation::Node`].
+pub const FIELD_PLASTIC_STRAIN: &str = "plastic_strain";
+pub const FIELD_CONTACT_PRESSURE: &str = "contact_pressure";
 
 /// Byte length of the fixed `FXSF` header.
 const SURFACE_HEADER_BYTES: usize = 28;

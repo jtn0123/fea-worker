@@ -60,6 +60,7 @@ fn box_job(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
             conductivity_w_m_k: None,
             thermal_expansion_1_k: None,
             reference_temp_c: None,
+            hardening_modulus_pa: None,
         },
         mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000, layers_through_thickness: None, local_sizes: Vec::new() },
         constraints,
@@ -73,6 +74,7 @@ fn box_job(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
         analysis: WireAnalysisType::Static,
         bodies: Vec::new(),
         ties: Vec::new(),
+        contacts: Vec::new(),
     }
 }
 
@@ -180,6 +182,63 @@ fn run_with_volume_export_writes_mesh_vtu() {
 }
 
 #[test]
+fn nonlinear_plastic_bar_writes_history_frames_and_peeq() {
+    let dir = job_dir("nonlinear-plastic");
+    let roller = |name: &str, face: &str, values_m: [Option<f64>; 3]| WireConstraint::Displacement {
+        name: name.into(),
+        face_refs: Vec::new(),
+        face_names: vec![face.into()],
+        values_m,
+    };
+    let mut job = box_job(
+        "cli-nonlinear",
+        vec![
+            roller("Hold x", "X_MIN", [Some(0.0), None, None]),
+            roller("Hold y", "Y_MIN", [None, Some(0.0), None]),
+            roller("Hold z", "Z_MIN", [None, None, Some(0.0)]),
+        ],
+    );
+    job.material.yield_pa = Some(200e6);
+    job.material.hardening_modulus_pa = Some(20e9);
+    job.loads = vec![WireLoad::ForceOnFaces {
+        name: "Pull".into(),
+        face_refs: Vec::new(),
+        face_names: vec!["X_MAX".into()],
+        force_n: [25_000.0, 0.0, 0.0],
+    }];
+    job.analysis = WireAnalysisType::NonlinearStatic {
+        nonlinear_geometry: false,
+        initial_increment: 0.25,
+        max_increments: 40,
+        line_search: false,
+    };
+    job.export_volume_vtu = true;
+    let request = serde_json::to_value(&job).expect("job");
+    assert_eq!(request["material"]["hardening_modulus_pa"], 20e9);
+    let out = run_job(&dir, &request);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let summary: WireResultSummary =
+        serde_json::from_slice(&std::fs::read(dir.join("results/summary.json")).expect("summary")).expect("summary json");
+    let nl = summary.nonlinear.expect("nonlinear summary");
+    assert!(!nl.nonlinear_geometry);
+    assert_eq!(nl.final_load_factor, 1.0);
+    assert!(nl.history.len() >= 2 && nl.history.len() == nl.converged_increments, "{:?}", nl.history);
+    assert!(nl.history.windows(2).all(|w| w[0].load_factor < w[1].load_factor));
+    assert!((nl.max_plastic_strain - 0.0025).abs() < 0.0025 * 0.01, "PEEQ {}", nl.max_plastic_strain);
+    assert!(nl.contacts.is_empty());
+    let field = WireSurfaceField::from_bytes(&std::fs::read(dir.join("results/surface_field.bin")).expect("fxsf"))
+        .expect("FXSF decodes");
+    assert_eq!(field.frames.len(), nl.history.len());
+    let last = field.frames.last().expect("frames");
+    assert_eq!(last.label, "λ = 1.00");
+    assert!(last.fields.iter().any(|f| f.name == FIELD_PLASTIC_STRAIN && f.unit.is_empty()));
+    assert!(field.frames.iter().all(|f| f.fields.iter().any(|x| x.name == "von_mises_avg")));
+    let doc = std::fs::read_to_string(dir.join("results/mesh.vtu")).expect("mesh.vtu written");
+    assert!(doc.contains("Name=\"PlasticStrain_PEEQ\""));
+    assert!(!doc.contains("ContactPressure_Pa"));
+}
+
+#[test]
 fn unsupported_part_writes_under_constrained_error() {
     let dir = job_dir("unsupported");
     let out = run_job(&dir, &serde_json::to_value(box_job("cli-free", Vec::new())).expect("job"));
@@ -271,6 +330,7 @@ fn cube_body(id: &str, x0: f64, s: f64) -> WireBody {
             conductivity_w_m_k: None,
             thermal_expansion_1_k: None,
             reference_temp_c: None,
+            hardening_modulus_pa: None,
         },
         mesh: None,
     }

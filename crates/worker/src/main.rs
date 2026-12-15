@@ -4,6 +4,7 @@ mod diagnostics;
 mod errors;
 mod face_area;
 mod modal;
+mod nonlinear;
 mod oracles;
 mod rigid;
 mod suggest_ties;
@@ -128,7 +129,9 @@ fn active_loads(job: &WireJob) -> Vec<&WireLoad> {
     job.loads
         .iter()
         .filter(|l| match job.analysis {
-            WireAnalysisType::Static | WireAnalysisType::Buckle { .. } => !l.is_thermal(),
+            WireAnalysisType::Static | WireAnalysisType::Buckle { .. } | WireAnalysisType::NonlinearStatic { .. } => {
+                !l.is_thermal()
+            }
             WireAnalysisType::Modal { .. } => false,
             WireAnalysisType::Thermal => l.is_thermal(),
             WireAnalysisType::ThermalStress { .. } => true,
@@ -144,7 +147,10 @@ fn active_constraints(job: &WireJob) -> Vec<&WireConstraint> {
         .filter(|c| match job.analysis {
             WireAnalysisType::Thermal => c.is_thermal(),
             WireAnalysisType::ThermalStress { .. } => true,
-            WireAnalysisType::Static | WireAnalysisType::Modal { .. } | WireAnalysisType::Buckle { .. } => !c.is_thermal(),
+            WireAnalysisType::Static
+            | WireAnalysisType::Modal { .. }
+            | WireAnalysisType::Buckle { .. }
+            | WireAnalysisType::NonlinearStatic { .. } => !c.is_thermal(),
         })
         .collect()
 }
@@ -157,6 +163,7 @@ fn analysis_name(analysis: &WireAnalysisType) -> &'static str {
         WireAnalysisType::Buckle { .. } => "buckling",
         WireAnalysisType::Thermal => "steady thermal",
         WireAnalysisType::ThermalStress { .. } => "thermal stress",
+        WireAnalysisType::NonlinearStatic { .. } => "nonlinear static",
     }
 }
 
@@ -417,21 +424,21 @@ fn validate_common(job: &WireJob, asm: &Assembly<'_>) -> Result<(), WorkerError>
     for (owner, r) in job_face_refs(job, asm) {
         asm.resolve(owner, std::slice::from_ref(&r))?;
     }
-    validate_ties(job, asm)
+    validate_ties(job, asm)?;
+    nonlinear::validate_contacts(job, asm)
 }
 
-/// Fails with [`WorkerError::UnderConstrained`] when the supports leave a rigid-body motion free.
-///
-/// Bodies joined by ties (directly or through other bodies) move as one group
-/// ([`rigid::clusters`]); each group must be held in all six motions by the supports on any of
-/// its bodies. Uses the CAD triangulation's vertices on each supported face, so it runs before
-/// meshing.
-fn check_rigid_body_restraint(job: &WireJob, asm: &Assembly<'_>) -> Result<(), WorkerError> {
+/// The (point, direction) pairs the supports of one body hold.
+type HeldPairs = Vec<([f64; 3], [f64; 3])>;
+
+/// Per body: the (point, direction) pairs its supports hold, from the CAD triangulation's
+/// vertices on each supported face (so it runs before meshing).
+fn held_motions(job: &WireJob, asm: &Assembly<'_>) -> Result<Vec<HeldPairs>, WorkerError> {
     let g: &WireGeometry = &asm.geometry;
     let pos = |v: u32| g.positions_m.get(v as usize).copied();
     // Per body: the held (point, direction) pairs on its faces.
-    let mut held: Vec<Vec<([f64; 3], [f64; 3])>> = vec![Vec::new(); asm.bodies.len()];
-    let push = |held: &mut Vec<Vec<([f64; 3], [f64; 3])>>, body: usize, pair: ([f64; 3], [f64; 3])| {
+    let mut held: Vec<HeldPairs> = vec![Vec::new(); asm.bodies.len()];
+    let push = |held: &mut Vec<HeldPairs>, body: usize, pair: ([f64; 3], [f64; 3])| {
         if let Some(list) = held.get_mut(body) {
             list.push(pair);
         }
@@ -488,8 +495,19 @@ fn check_rigid_body_restraint(job: &WireJob, asm: &Assembly<'_>) -> Result<(), W
             WireConstraint::Temperature { .. } => {}
         }
     }
+    Ok(held)
+}
 
-    let groups = rigid::clusters(asm.bodies.len(), &asm.tie_links(&job.ties));
+/// The groups of bodies joined by `links` (directly or through other bodies,
+/// [`rigid::clusters`]) that the supports `held` on their bodies leave free, with the motions
+/// left free.
+fn unheld_groups(
+    asm: &Assembly<'_>,
+    held: &[HeldPairs],
+    links: &[(usize, usize)],
+) -> Vec<(Vec<usize>, Vec<String>)> {
+    let g: &WireGeometry = &asm.geometry;
+    let groups = rigid::clusters(asm.bodies.len(), links);
     let mut failures: Vec<(Vec<usize>, Vec<String>)> = Vec::new();
     for group in &groups {
         let mut lo = [f64::INFINITY; 3];
@@ -511,6 +529,22 @@ fn check_rigid_body_restraint(job: &WireJob, asm: &Assembly<'_>) -> Result<(), W
             failures.push((group.clone(), free));
         }
     }
+    failures
+}
+
+/// Fails with [`WorkerError::UnderConstrained`] when the supports leave a rigid-body motion free.
+///
+/// Bodies joined by ties (and, in a nonlinear static study, by contact pairs), directly or
+/// through other bodies, move as one group ([`rigid::clusters`]); each group must be held in all
+/// six motions by the supports on any of its bodies. Uses the CAD triangulation's vertices on
+/// each supported face, so it runs before meshing.
+fn check_rigid_body_restraint(job: &WireJob, asm: &Assembly<'_>) -> Result<(), WorkerError> {
+    let held = held_motions(job, asm)?;
+    let mut links = asm.tie_links(&job.ties);
+    if job.analysis.is_nonlinear() {
+        links.extend(asm.contact_links(&job.contacts));
+    }
+    let failures = unheld_groups(asm, &held, &links);
     if failures.is_empty() {
         return Ok(());
     }
@@ -534,8 +568,9 @@ fn check_rigid_body_restraint(job: &WireJob, asm: &Assembly<'_>) -> Result<(), W
         free_motions.extend(free.iter().map(|m| format!("{label}: {m}")));
         groups_named.push(label);
     }
+    let joined = if job.analysis.is_nonlinear() { "ties and contact pairs" } else { "ties" };
     let hint = format!(
-        "{} {} not held still: tie {} to a supported body (bonded faces that touch), or add supports that hold {}. Bodies of an assembly are joined only by ties.",
+        "{} {} not held still: tie {} to a supported body (bonded faces that touch), or add supports that hold {}. Bodies of an assembly are joined only by {joined}.",
         groups_named.join("; "),
         if groups_named.len() == 1 && failures.first().is_some_and(|(g, _)| g.len() == 1) { "is" } else { "are" },
         if groups_named.len() == 1 { "it" } else { "each" },
@@ -591,6 +626,8 @@ struct Prepared {
     layout: BodyLayout,
     /// Per tie: the FieldCraft tie name and the user's name.
     tie_names: Vec<(String, String)>,
+    /// The contact pairs and stabilization springs of a nonlinear static study (empty otherwise).
+    contacts: nonlinear::ContactModel,
 }
 
 impl SimBackend for FieldCraftBackend {
@@ -604,6 +641,7 @@ impl SimBackend for FieldCraftBackend {
             WireAnalysisType::ThermalStress { reference_temp_c } => {
                 thermal::solve_thermal_stress_job(job, prepared, reference_temp_c, progress)
             }
+            WireAnalysisType::NonlinearStatic { .. } => nonlinear::solve_nonlinear_job(job, prepared, progress),
         }
     }
 }
@@ -692,6 +730,15 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                 (THERMAL_STEP, Procedure::HeatTransfer { transient: None }),
                 (THERMAL_STRESS_STEP, Procedure::CoupledTemperatureDisplacement {}),
             ]
+        }
+        WireAnalysisType::NonlinearStatic { nonlinear_geometry, initial_increment, max_increments, line_search } => {
+            // Contact pairs count as connections in the six-motion check (see `nonlinear`).
+            nonlinear::validate_nonlinear_job(job, &asm, initial_increment, max_increments)?;
+            nonlinear::warn_elastic_materials(&asm, &mut warnings);
+            vec![(
+                nonlinear::NONLINEAR_STEP,
+                nonlinear::procedure(nonlinear_geometry, initial_increment, max_increments, line_search),
+            )]
         }
     };
     // Supports and loads a study does not apply (a modal study says so once, above).
@@ -818,6 +865,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                 elastic,
                 density: m.density_kg_m3,
                 thermal: thermal::fieldcraft_thermal(&job.analysis, m),
+                plastic: nonlinear::fieldcraft_plastic(&job.analysis, m),
                 ..Material::default()
             },
         )?;
@@ -1077,6 +1125,30 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         tie_names.push((tie_name, tie.name.clone()));
     }
 
+    // Unilateral contact pairs (nonlinear static studies only; validated above): each pair's
+    // secondary nodes against its main faces, frictionless or Coulomb.
+    let mut contact_names = Vec::with_capacity(job.contacts.len());
+    for (idx, contact) in job.contacts.iter().enumerate() {
+        let name = contact.name.as_str();
+        let main = collect(name, &contact.main, &mut warnings)?;
+        let secondary = collect(name, &contact.secondary, &mut warnings)?;
+        let (main_set, secondary_set) = (format!("CONTACT_MAIN_{idx}"), format!("CONTACT_SEC_{idx}"));
+        model.add_set(&main_set, Set { faces: main.faces, ..Set::default() })?;
+        model.add_set(&secondary_set, Set { faces: secondary.faces, ..Set::default() })?;
+        let contact_name = format!("CONTACT_{idx}_{}", sanitize_fc_name("C", name));
+        let contact_name = contact_name[..contact_name.len().min(64)].to_string();
+        let fc = nonlinear::fieldcraft_contact(contact, main_set, secondary_set, &mut warnings);
+        model.add_contact(&contact_name, fc)?;
+        contact_names.push((contact_name, contact.name.clone()));
+    }
+    // Bodies held only through contact get weak grounded springs, so the first (still open)
+    // contact iteration is not singular.
+    let stabilization = if job.analysis.is_nonlinear() && !job.contacts.is_empty() {
+        nonlinear::add_stabilization(job, &asm, &mut model, &node_ranges, &mut warnings)?
+    } else {
+        Vec::new()
+    };
+
     let layout = BodyLayout {
         ids: asm.bodies.iter().map(|b| b.id.to_string()).collect(),
         materials: asm.bodies.iter().map(|b| b.material.clone()).collect(),
@@ -1084,12 +1156,21 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         elem_ranges,
         faces: asm.geometry.faces.clone(),
     };
-    Ok(Prepared { qmesh, model, warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names })
+    Ok(Prepared {
+        qmesh,
+        model,
+        warnings,
+        mesh_elapsed_ms,
+        cad_volume_error_rel,
+        layout,
+        tie_names,
+        contacts: nonlinear::ContactModel { names: contact_names, stabilization },
+    })
 }
 
 /// Solve a prepared static study and recover its stresses, surface field and summary.
 fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names } = prepared;
+    let Prepared { qmesh, model, warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
     // 3. Solve static step (respecting thread cap).
     progress(WireStage::Solving, "Solving", 0.55);
     let solve_start = Instant::now();
@@ -1220,6 +1301,7 @@ fn static_results(
         buckling: None,
         body_summaries,
         thermal: None,
+        nonlinear: None,
     };
 
     (summary, surface_field)
@@ -1770,6 +1852,7 @@ fn steel_no_poisson() -> WireMaterial {
         conductivity_w_m_k: None,
         thermal_expansion_1_k: None,
         reference_temp_c: None,
+        hardening_modulus_pa: None,
     }
 }
 
@@ -1797,6 +1880,7 @@ fn axial_bar_job() -> WireJob {
         analysis: WireAnalysisType::Static,
         bodies: Vec::new(),
         ties: Vec::new(),
+        contacts: Vec::new(),
     }
 }
 
@@ -1826,6 +1910,7 @@ fn quarter_cylinder_job(job_id: &str, loads: Vec<WireLoad>) -> WireJob {
         analysis: WireAnalysisType::Static,
         bodies: Vec::new(),
         ties: Vec::new(),
+        contacts: Vec::new(),
     }
 }
 
@@ -2123,6 +2208,20 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     // --- Gate 9: Phase 3D Steady Thermal & Thermal Stress ---
     println!("=== Gate 9: Phase 3D Steady Thermal & Thermal Stress vs Analytical Oracles ===");
     for (title, oracle) in thermal::all_thermal_oracles() {
+        let t0 = Instant::now();
+        let checks = oracle()?;
+        println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
+        for c in &checks {
+            println!("{}", c.line());
+        }
+        if let Some(bad) = checks.iter().find(|c| !c.passes()) {
+            return Err(format!("self-test failed: {title}: {}", bad.line().trim()).into());
+        }
+    }
+
+    // --- Gate 10: Phase 4A Nonlinear Static, Contact & Plasticity ---
+    println!("=== Gate 10: Phase 4A Nonlinear Static, Contact & Plasticity vs Analytical Oracles ===");
+    for (title, oracle) in nonlinear::all_nonlinear_oracles() {
         let t0 = Instant::now();
         let checks = oracle()?;
         println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);

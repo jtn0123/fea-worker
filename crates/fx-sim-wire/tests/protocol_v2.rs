@@ -69,6 +69,7 @@ fn golden_bundle() -> GoldenBundle {
             conductivity_w_m_k: None,
             thermal_expansion_1_k: None,
             reference_temp_c: None,
+            hardening_modulus_pa: None,
         },
         mesh: WireMeshSettings { target_size_m: Some(0.002), quadratic: true, max_tets: 500_000, layers_through_thickness: None, local_sizes: Vec::new() },
         constraints: vec![
@@ -89,6 +90,7 @@ fn golden_bundle() -> GoldenBundle {
         analysis: WireAnalysisType::Static,
         bodies: Vec::new(),
         ties: Vec::new(),
+        contacts: Vec::new(),
     };
     let progress = WireProgress { stage: WireStage::Solving, message: "Solving".into(), fraction: Some(0.55) };
     let summary = WireResultSummary {
@@ -129,6 +131,7 @@ fn golden_bundle() -> GoldenBundle {
         buckling: None,
         body_summaries: Vec::new(),
         thermal: None,
+        nonlinear: None,
     };
     let error = WireError {
         protocol_version: PROTOCOL_VERSION,

@@ -21,6 +21,9 @@ pub enum WorkerError {
     InvalidInput { owner: Option<String>, message: String, hint: Option<String> },
     #[error("cancelled")]
     Cancelled,
+    /// A nonlinear static step that ran out of increments or could not cut back any further.
+    #[error("the nonlinear solve did not converge: {message}")]
+    NotConverged { message: String },
     #[error("internal error: {0}")]
     Internal(String),
     #[error("mesh error: {0}")]
@@ -98,6 +101,10 @@ impl WorkerError {
                 };
             }
             WorkerError::Cancelled => (WireErrorCode::Cancelled, None, None, Vec::new()),
+            // The step ran out of increments, or its increments became too small: a limit.
+            WorkerError::NotConverged { .. } => {
+                (WireErrorCode::LimitExceeded, Some("analysis".into()), Some(NOT_CONVERGED_HINT), Vec::new())
+            }
             WorkerError::Internal(_) | WorkerError::Io(_) => (WireErrorCode::Internal, None, None, Vec::new()),
             WorkerError::Json(_) => (WireErrorCode::InvalidInput, Some("request.json".into()), None, Vec::new()),
             WorkerError::Mesh(e) => {
@@ -130,6 +137,9 @@ const LIMIT_HINT: &str =
     "The model is too large for the current limits; use a larger element size, linear elements, or raise the limit.";
 const FACTOR_HINT: &str =
     "The solver needs more memory than allowed; use a larger element size or raise max_factor_entries in the study limits.";
+/// What to try when a nonlinear static step does not converge.
+pub const NOT_CONVERGED_HINT: &str =
+    "Try smaller initial_increment, enable line_search, or check contact/support constraints";
 const SINGULAR_HINT: &str = "Part of the model can move without straining: add supports, or join bodies that are not connected.";
 
 fn mesh_code(e: &fieldcraft_mesh::Error) -> (WireErrorCode, Option<&'static str>) {
@@ -194,6 +204,15 @@ fn solver_code(e: &fieldcraft_solver::Error) -> (WireErrorCode, Option<String>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonlinear_non_convergence_carries_the_hint() {
+        let e = WorkerError::NotConverged { message: "step `nonlinear`: increment 7 at load factor 0.62 diverged".into() };
+        let wire = e.to_wire();
+        assert_eq!(wire.code, WireErrorCode::LimitExceeded);
+        assert_eq!(wire.hint.as_deref(), Some(NOT_CONVERGED_HINT));
+        assert!(wire.message.contains("did not converge") && wire.message.contains("load factor 0.62"), "{}", wire.message);
+    }
 
     #[test]
     fn singular_pivot_names_its_node() {

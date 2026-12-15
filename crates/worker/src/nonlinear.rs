@@ -1,0 +1,1052 @@
+//! Nonlinear static studies (Phase 4A): large deformation, bilinear (isotropic hardening)
+//! plasticity and unilateral (penalty, augmented) contact pairs, solved by FieldCraft's
+//! incremental Newton procedure ([`fieldcraft_solver::solve_nonlinear`]).
+//!
+//! # Contact-held bodies
+//! A contact pair counts as a connection in the six-motion support check, so a body pressed
+//! against a supported one by a load is accepted. At the start of the step its contact is still
+//! open (no pressure, no stiffness), so such a body would make the first tangent singular. Every
+//! group of bodies that its own supports and ties leave free therefore gets weak grounded springs
+//! on all its nodes ([`add_stabilization`]): `1e-4 · E · L` in all (`E` the group's smallest
+//! Young's modulus, `L` its bounding-box diagonal), far below the body's own axial stiffness
+//! `E A / L`. The force they carry at the end is reported as a warning.
+//!
+//! # Frames
+//! The surface field holds up to [`MAX_NONLINEAR_FRAMES`] converged increments, thinned evenly and
+//! always ending with the final one. Every frame has the displacements, `von_mises_avg`,
+//! `disp_mag`, `disp_x/y/z` and, with contact pairs, `contact_pressure`; the final frame also has
+//! `von_mises_unavg`, `principal_max`, `principal_min` and, when a material yields,
+//! `plastic_strain`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::time::Instant;
+
+use fieldcraft_model::contact::PENALTY_SCALE_RANGE;
+use fieldcraft_model::{
+    Contact, ContactSurfaces, Direction, Friction, Hardening, InitialPenetration, MAX_NONLINEAR_INCREMENTS, Model,
+    NonlinearStatic, Plastic, Procedure, Set, Spring, Target,
+};
+use fieldcraft_solver::StaticResult;
+use fieldcraft_solver::nonlinear::Frame;
+use fx_sim_wire::{
+    FIELD_CONTACT_PRESSURE, FIELD_PLASTIC_STRAIN, FieldLocation, SurfaceFrame, WireAnalysisType, WireConstraint,
+    WireContact, WireContactSummary, WireErrorCode, WireFaceRef, WireIncrementPoint, WireJob, WireLoad, WireMaterial,
+    WireNonlinearSummary, WireStage, WireSurfaceField, default_initial_increment,
+};
+
+use crate::assembly::Assembly;
+use crate::errors::WorkerError;
+use crate::oracles::{self, Check, OracleResult, face_vertices, mean};
+use crate::{
+    Prepared, ProgressSink, SolveOutput, SurfaceMesh, Timing, build_box_geometry_mm, held_motions, label_index,
+    scalar_field, solver_limits, static_results, steel_no_poisson, tied, unheld_groups, validate_job, vec3_norm, vtu,
+};
+
+/// Name of the FieldCraft step of a nonlinear static study.
+pub const NONLINEAR_STEP: &str = "nonlinear";
+/// Most result frames a nonlinear surface field holds (the final increment always among them;
+/// well under the `FXSF` cap [`fx_sim_wire::MAX_SURFACE_FRAMES`]).
+pub const MAX_NONLINEAR_FRAMES: usize = 32;
+/// The smallest increment a cutback may reach (fraction of the full load).
+pub const MIN_INCREMENT: f64 = 1e-4;
+/// Newton iterations allowed per increment.
+pub const MAX_ITERATIONS: u32 = 25;
+/// The largest increment, unless the first is larger.
+const MAX_INCREMENT: f64 = 0.25;
+/// Largest Coulomb friction coefficient a contact pair may have.
+pub const MAX_FRICTION: f64 = 2.0;
+/// The range of a contact pair's penalty scale on the wire (FieldCraft accepts at most 1).
+pub const PENALTY_SCALE_LIMITS: (f64, f64) = (1e-4, 1e4);
+/// Total stabilization stiffness of a contact-held body over `E · L` (see the module docs).
+pub const STABILIZATION_FRACTION: f64 = 1e-4;
+/// Why contact needs a nonlinear study.
+pub const CONTACT_NEEDS_NONLINEAR: &str =
+    "Contact pairs require a Nonlinear Static study; use Bonded Ties for linear studies";
+
+/// The FieldCraft contact pairs and stabilization springs of a prepared study.
+#[derive(Debug, Clone, Default)]
+pub struct ContactModel {
+    /// Per contact pair: the FieldCraft contact name and the user's name.
+    pub names: Vec<(String, String)>,
+    pub stabilization: Vec<Stabilized>,
+}
+
+/// A group of bodies held only through contact, and the springs that steady it.
+#[derive(Debug, Clone)]
+pub struct Stabilized {
+    /// `'B'` or `'B', 'C'`.
+    pub label: String,
+    /// The 1-based node labels the springs act on.
+    pub nodes: Vec<u32>,
+    /// Spring stiffness per node and direction (N/m).
+    pub stiffness_per_node: f64,
+}
+
+// ---------------------------------------------------------------- validation and model
+
+/// The checks of a nonlinear static study: its increment settings, every material's hardening
+/// modulus, then the common checks and the six-motion check (contact pairs count as joins).
+pub fn validate_nonlinear_job(
+    job: &WireJob,
+    asm: &Assembly<'_>,
+    initial_increment: f64,
+    max_increments: u32,
+) -> Result<(), WorkerError> {
+    if !(initial_increment.is_finite() && (MIN_INCREMENT..=1.0).contains(&initial_increment)) {
+        return Err(WorkerError::invalid_hint(
+            Some("analysis"),
+            format!("the initial increment must lie between {MIN_INCREMENT} and 1 (a fraction of the load), got {initial_increment}"),
+            format!("Use an initial increment such as {}.", default_initial_increment()),
+        ));
+    }
+    if !(1..=MAX_NONLINEAR_INCREMENTS).contains(&max_increments) {
+        return Err(WorkerError::invalid(
+            Some("analysis"),
+            format!("the maximum number of increments must lie between 1 and {MAX_NONLINEAR_INCREMENTS}, got {max_increments}"),
+        ));
+    }
+    for body in &asm.bodies {
+        validate_hardening(body.material)?;
+    }
+    validate_job(job, asm)
+}
+
+/// A material's hardening modulus: finite, `>= 0`, below Young's modulus, and only with a
+/// positive yield stress.
+fn validate_hardening(m: &WireMaterial) -> Result<(), WorkerError> {
+    let Some(h) = m.hardening_modulus_pa else {
+        return Ok(());
+    };
+    if !(h.is_finite() && h >= 0.0) {
+        return Err(WorkerError::invalid(Some(&m.name), format!("the hardening modulus must be a finite value >= 0 Pa, got {h}")));
+    }
+    if h >= m.young_pa {
+        return Err(WorkerError::invalid_hint(
+            Some(&m.name),
+            format!("the hardening modulus ({h:e} Pa) must be below Young's modulus ({:e} Pa)", m.young_pa),
+            "The hardening modulus is the slope of stress against plastic strain after yield; it is a small fraction of Young's modulus for metals.",
+        ));
+    }
+    match m.yield_pa {
+        Some(y) if y.is_finite() && y > 0.0 => Ok(()),
+        _ => Err(WorkerError::invalid_hint(
+            Some(&m.name),
+            "a hardening modulus needs a positive yield stress",
+            format!("Give material '{}' its yield stress, or remove the hardening modulus.", m.name),
+        )),
+    }
+}
+
+/// Warns once per material that has a yield stress but no hardening modulus: it stays elastic.
+pub fn warn_elastic_materials(asm: &Assembly<'_>, warnings: &mut Vec<String>) {
+    let mut seen = BTreeSet::new();
+    for body in &asm.bodies {
+        let m = body.material;
+        if m.yield_pa.is_some() && m.hardening_modulus_pa.is_none() && seen.insert(m.name.as_str()) {
+            warnings.push(format!(
+                "Material '{}' has a yield stress but no hardening modulus, so it stays elastic in this nonlinear study; give it a hardening modulus (0 for perfectly plastic) to model yielding",
+                m.name
+            ));
+        }
+    }
+}
+
+/// FieldCraft's plasticity of `m`: bilinear with isotropic hardening when the study is nonlinear
+/// and the material has both a yield stress and a hardening modulus (validated beforehand).
+pub fn fieldcraft_plastic(analysis: &WireAnalysisType, m: &WireMaterial) -> Option<Plastic> {
+    if !analysis.is_nonlinear() {
+        return None;
+    }
+    match (m.yield_pa, m.hardening_modulus_pa) {
+        (Some(yield_stress), Some(hardening_modulus)) => {
+            Some(Plastic::Bilinear { yield_stress, hardening_modulus, hardening: Hardening::Isotropic })
+        }
+        _ => None,
+    }
+}
+
+/// The FieldCraft procedure of a nonlinear static study.
+pub fn procedure(nonlinear_geometry: bool, initial_increment: f64, max_increments: u32, line_search: bool) -> Procedure {
+    Procedure::NonlinearStatic(NonlinearStatic {
+        nonlinear_geometry,
+        initial_increment,
+        min_increment: MIN_INCREMENT,
+        max_increment: initial_increment.max(MAX_INCREMENT),
+        max_increments,
+        max_iterations: MAX_ITERATIONS,
+        line_search,
+        ..NonlinearStatic::default()
+    })
+}
+
+/// The checks of the contact pairs (any study): only in a nonlinear static study, unique
+/// non-empty names, faces on both sides that exist and differ, friction in `0..=2` and a penalty
+/// scale in `1e-4..=1e4`.
+pub fn validate_contacts(job: &WireJob, asm: &Assembly<'_>) -> Result<(), WorkerError> {
+    let Some(first) = job.contacts.first() else {
+        return Ok(());
+    };
+    if !job.analysis.is_nonlinear() {
+        return Err(WorkerError::invalid_hint(
+            Some(&first.name),
+            CONTACT_NEEDS_NONLINEAR,
+            "Change the study to Nonlinear Static, or bond the touching faces with a tie.",
+        ));
+    }
+    let mut names = BTreeSet::new();
+    for contact in &job.contacts {
+        let name = contact.name.as_str();
+        if name.trim().is_empty() {
+            return Err(WorkerError::invalid_hint(Some("contacts"), "every contact pair needs a name", "Name each contact pair."));
+        }
+        if !names.insert(name) {
+            return Err(WorkerError::invalid_hint(
+                Some(name),
+                format!("two contact pairs are called '{name}'"),
+                "Give each contact pair its own name.",
+            ));
+        }
+        if contact.main.is_empty() || contact.secondary.is_empty() {
+            return Err(WorkerError::invalid_hint(
+                Some(name),
+                "a contact pair needs faces on both its main and its secondary side",
+                "Pick the faces of one body as the main side and the faces of the other body that may touch them as the secondary side.",
+            ));
+        }
+        let main: BTreeSet<u32> = asm.resolve(name, &contact.main)?.into_iter().collect();
+        let secondary: BTreeSet<u32> = asm.resolve(name, &contact.secondary)?.into_iter().collect();
+        if let Some(&both) = main.intersection(&secondary).next() {
+            return Err(WorkerError::invalid_hint(
+                Some(name),
+                format!("face '{}' is on both sides of the contact pair", asm.face_label(both)),
+                "Put each face on one side of the contact pair only.",
+            ));
+        }
+        if !(contact.friction.is_finite() && (0.0..=MAX_FRICTION).contains(&contact.friction)) {
+            return Err(WorkerError::invalid(
+                Some(name),
+                format!("the friction coefficient must lie between 0 and {MAX_FRICTION}, got {}", contact.friction),
+            ));
+        }
+        let (lo, hi) = PENALTY_SCALE_LIMITS;
+        if let Some(scale) = contact.penalty_scale
+            && !(scale.is_finite() && (lo..=hi).contains(&scale))
+        {
+            return Err(WorkerError::invalid(
+                Some(name),
+                format!("the penalty scale must lie between {lo:e} and {hi:e}, got {scale}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// FieldCraft's contact for a validated pair between the face sets `main` and `secondary`. A
+/// penalty scale above FieldCraft's largest (1) is lowered to it, with a warning.
+pub fn fieldcraft_contact(contact: &WireContact, main: String, secondary: String, warnings: &mut Vec<String>) -> Contact {
+    let (lo, hi) = PENALTY_SCALE_RANGE;
+    let asked = contact.penalty_scale.unwrap_or(1.0);
+    let penalty_scale = asked.clamp(lo, hi);
+    if penalty_scale != asked {
+        warnings.push(format!(
+            "Contact '{}': penalty scale {asked} is above the solver's largest, {hi}, so {hi} is used",
+            contact.name
+        ));
+    }
+    let friction = if contact.friction == 0.0 { Friction::NONE } else { Friction::coulomb(contact.friction) };
+    Contact {
+        surfaces: ContactSurfaces::Pair { main, secondary },
+        friction,
+        penalty_scale,
+        initial_penetration: InitialPenetration::Adjust,
+    }
+}
+
+/// Adds weak grounded springs to every group of tied bodies its own supports leave free (held
+/// only through contact; see the module docs) and returns them.
+pub fn add_stabilization(
+    job: &WireJob,
+    asm: &Assembly<'_>,
+    model: &mut Model,
+    node_ranges: &[Range<usize>],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Stabilized>, WorkerError> {
+    let held = held_motions(job, asm)?;
+    let mut out = Vec::new();
+    for (gi, (group, _)) in unheld_groups(asm, &held, &asm.tie_links(&job.ties)).into_iter().enumerate() {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut young = f64::INFINITY;
+        let mut nodes = Vec::new();
+        for &b in &group {
+            for p in asm.geometry.positions_m.get(asm.body_vertices(b)).unwrap_or_default() {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            if let Some(body) = asm.bodies.get(b) {
+                young = young.min(body.material.young_pa);
+            }
+            for n in node_ranges.get(b).cloned().unwrap_or(0..0) {
+                nodes.push(u32::try_from(n + 1).map_err(|_| WorkerError::Internal(format!("node {n} has no u32 label")))?);
+            }
+        }
+        let diag = vec3_norm([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]);
+        let total = STABILIZATION_FRACTION * young * diag;
+        if nodes.is_empty() || !(total.is_finite() && total > 0.0) {
+            return Err(WorkerError::Internal(format!("cannot size the stabilization of {}", asm.bodies_label(&group))));
+        }
+        let stiffness_per_node = total / nodes.len() as f64;
+        let set = format!("STAB_SET_{gi}");
+        model.add_set(&set, Set { nodes: nodes.clone(), ..Set::default() })?;
+        for dof in 1..=3u8 {
+            model.add_spring(
+                &format!("STAB_{gi}_{dof}"),
+                Spring::Spring { first: Target::Set(set.clone()), second: None, direction: Direction::Dof(dof), stiffness: stiffness_per_node },
+            )?;
+        }
+        let label = asm.bodies_label(&group);
+        warnings.push(format!(
+            "{label} {} held only through contact: weak stabilizing springs ({total:.3e} N/m in all, grounded) steady it while the contact closes",
+            if group.len() == 1 { "is" } else { "are" }
+        ));
+        out.push(Stabilized { label, nodes, stiffness_per_node });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- solve and results
+
+/// Maps FieldCraft's non-convergence to [`WorkerError::NotConverged`]: an increment that could not
+/// be cut back any further, and the step's caps on increments (`step `…`: … increments reached
+/// the step's cap`) and on Newton iterations, which FieldCraft reports as limits.
+fn solver_error(e: fieldcraft_solver::Error) -> WorkerError {
+    use fieldcraft_solver::Error;
+    match e {
+        Error::NotConverged(message) => WorkerError::NotConverged { message },
+        Error::Limit(message) if message.starts_with("step `") || message.contains("Newton iterations") => {
+            WorkerError::NotConverged { message }
+        }
+        other => WorkerError::Solver(other),
+    }
+}
+
+/// Solve a prepared nonlinear static study and recover its frames, history and contact results.
+pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, contacts } = prepared;
+    let WireAnalysisType::NonlinearStatic { nonlinear_geometry, .. } = job.analysis else {
+        return Err(WorkerError::Internal("a nonlinear solve of a study that is not nonlinear".into()));
+    };
+    progress(WireStage::Solving, "Solving load increments", 0.55);
+    let solve_start = Instant::now();
+    let (limits, threads) = solver_limits(job);
+    let res = fieldcraft_parallel::with_threads(threads, || fieldcraft_solver::solve_nonlinear(&model, Some(NONLINEAR_STEP), &limits))
+        .map_err(solver_error)?;
+    let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
+    let history = res.nonlinear.as_ref().ok_or_else(|| WorkerError::Internal("the nonlinear solve returned no history".into()))?;
+
+    progress(WireStage::RecoveringStress, "Recovering stresses", 0.85);
+    let solver_idx = label_index(&res.nodes);
+    warnings.extend(stabilization_warnings(&contacts.stabilization, &res, &solver_idx));
+
+    // Per mesh node: equivalent plastic strain and contact pressure.
+    let plastic = layout.materials.iter().any(|m| fieldcraft_plastic(&job.analysis, m).is_some());
+    let peeq = nodal_plastic_strain(&qmesh.elements, qmesh.points.len(), &res);
+    let max_plastic_strain = res.elements.iter().flat_map(|e| e.plastic_strain.iter().copied()).filter(|v| v.is_finite()).fold(0.0, f64::max);
+    let has_contacts = !contacts.names.is_empty();
+    let final_pressure = has_contacts.then(|| nodal_contact_pressure(&res.contacts, qmesh.points.len()));
+
+    let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
+    let (mut summary, mut surface_field) = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
+
+    // History: one point per converged increment (frame k + 1 is converged increment k).
+    let converged: Vec<_> = history.increments.iter().filter(|i| i.converged).collect();
+    let final_load_factor = converged.last().map_or(0.0, |i| i.load_factor);
+    let mut points = Vec::with_capacity(converged.len());
+    for (k, inc) in converged.iter().enumerate() {
+        let iterations = inc.iterations.len();
+        if let Some(frame) = history.frames.get(k + 1) {
+            points.push(increment_point(frame, iterations));
+        } else if k + 1 == converged.len() {
+            points.push(WireIncrementPoint {
+                load_factor: inc.load_factor,
+                max_displacement_m: summary.max_displacement_m,
+                max_von_mises_pa: summary.max_von_mises_pa,
+                reaction_force_mag_n: vec3_norm(res.reaction_total),
+                iterations,
+            });
+        }
+    }
+    let contact_summaries = res
+        .contacts
+        .iter()
+        .map(|c| {
+            let name = contacts.names.iter().find(|(fc, _)| *fc == c.name).map_or_else(|| c.name.clone(), |(_, user)| user.clone());
+            let closed = c.closed();
+            WireContactSummary {
+                name,
+                closed_nodes: closed,
+                open_nodes: c.nodes.len().saturating_sub(closed),
+                max_pressure_pa: c.pressure.iter().copied().filter(|p| p.is_finite()).fold(0.0, f64::max),
+                normal_force_n: c.normal_force,
+                max_penetration_m: c.penetration,
+            }
+        })
+        .collect();
+    summary.nonlinear = Some(WireNonlinearSummary {
+        nonlinear_geometry,
+        converged_increments: converged.len(),
+        total_iterations: history.iterations,
+        cutbacks: history.increments.iter().filter(|i| !i.converged).count(),
+        final_load_factor,
+        max_plastic_strain,
+        history: points,
+        contacts: contact_summaries,
+    });
+    if final_load_factor < 1.0 {
+        summary.warnings.push(format!(
+            "The nonlinear solve reached only {:.1}% of the load; the results are at that load",
+            final_load_factor * 100.0
+        ));
+    }
+
+    // Frames: the thinned converged increments, then the final state with every field.
+    let surface = SurfaceMesh::new(&qmesh);
+    let mut frames: Vec<SurfaceFrame> = Vec::new();
+    let mut earlier: Vec<&Frame> = history.frames.iter().skip(1).collect();
+    if earlier.last().is_some_and(|f| f.load_factor == final_load_factor) {
+        earlier.pop();
+    }
+    for idx in thin_indices(earlier.len(), MAX_NONLINEAR_FRAMES - 1) {
+        if let Some(frame) = earlier.get(idx) {
+            frames.push(increment_frame(&surface, &solver_idx, frame, has_contacts));
+        }
+    }
+    let mut last = surface_field.frames.pop().ok_or_else(|| WorkerError::Internal("the static results have no frame".into()))?;
+    last.label = load_label(final_load_factor);
+    if plastic {
+        let values = surface.mesh_node.iter().map(|&n| peeq.get(n as usize).copied().unwrap_or(0.0) as f32).collect();
+        last.fields.push(scalar_field(FIELD_PLASTIC_STRAIN, "", FieldLocation::Node, values));
+    }
+    if let Some(p) = &final_pressure {
+        let values = surface.mesh_node.iter().map(|&n| p.get(n as usize).copied().unwrap_or(0.0) as f32).collect();
+        last.fields.push(scalar_field(FIELD_CONTACT_PRESSURE, "Pa", FieldLocation::Node, values));
+    }
+    frames.push(last);
+    surface_field.frames = frames;
+
+    let volume_vtu = if job.export_volume_vtu {
+        Some(vtu::nonlinear_volume_vtu(&qmesh, &res, &layout.cell_body_ids(), &peeq, final_pressure.as_deref())?)
+    } else {
+        None
+    };
+    Ok(SolveOutput { summary, surface_field, volume_vtu })
+}
+
+/// `λ = 0.25`: the label of a frame at load factor `lf`.
+pub fn load_label(lf: f64) -> String {
+    format!("λ = {lf:.2}")
+}
+
+/// At most `max` indices of `0..n`, evenly spread and always including the last.
+pub fn thin_indices(n: usize, max: usize) -> Vec<usize> {
+    if n <= max {
+        return (0..n).collect();
+    }
+    if max <= 1 {
+        return vec![n - 1];
+    }
+    (0..max).map(|k| (k * (n - 1) + (max - 1) / 2) / (max - 1)).collect()
+}
+
+/// The history point of a converged increment's frame.
+fn increment_point(frame: &Frame, iterations: usize) -> WireIncrementPoint {
+    let max_displacement_m = frame.displacement.iter().map(|u| vec3_norm(*u)).fold(0.0, f64::max);
+    let max_von_mises_pa = frame.stress.iter().map(fieldcraft_fem::von_mises).filter(|v| v.is_finite()).fold(0.0, f64::max);
+    let mut reaction = [0.0; 3];
+    for (_, f) in &frame.reaction {
+        for (acc, fk) in reaction.iter_mut().zip(f) {
+            *acc += fk;
+        }
+    }
+    WireIncrementPoint {
+        load_factor: frame.load_factor,
+        max_displacement_m,
+        max_von_mises_pa,
+        reaction_force_mag_n: vec3_norm(reaction),
+        iterations,
+    }
+}
+
+/// The surface frame of a converged increment: displacements, `von_mises_avg` (when the frame
+/// kept its stress), `disp_*` and, with contact pairs, `contact_pressure`.
+fn increment_frame(surface: &SurfaceMesh, solver_idx: &BTreeMap<u32, usize>, frame: &Frame, has_contacts: bool) -> SurfaceFrame {
+    let nv = surface.mesh_node.len();
+    let mut displacements_m = Vec::with_capacity(nv);
+    let mut vm = Vec::with_capacity(nv);
+    for &n in &surface.mesh_node {
+        let ri = solver_idx.get(&(n + 1)).copied();
+        let u = ri.and_then(|ri| frame.displacement.get(ri)).copied().unwrap_or_default();
+        displacements_m.push([u[0] as f32, u[1] as f32, u[2] as f32]);
+        vm.push(ri.and_then(|ri| frame.stress.get(ri)).map_or(0.0, |s| fieldcraft_fem::von_mises(s) as f32));
+    }
+    let disp_mag: Vec<f32> = displacements_m.iter().map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt()).collect();
+    let max_displacement_m = disp_mag.iter().copied().filter(|v| v.is_finite()).fold(0.0, f32::max);
+    let comp = |c: usize| displacements_m.iter().map(|u| u[c]).collect::<Vec<f32>>();
+    let mut fields = Vec::with_capacity(6);
+    if frame.has_stress() {
+        fields.push(scalar_field("von_mises_avg", "Pa", FieldLocation::Node, vm));
+    }
+    fields.push(scalar_field("disp_mag", "m", FieldLocation::Node, disp_mag));
+    fields.push(scalar_field("disp_x", "m", FieldLocation::Node, comp(0)));
+    fields.push(scalar_field("disp_y", "m", FieldLocation::Node, comp(1)));
+    fields.push(scalar_field("disp_z", "m", FieldLocation::Node, comp(2)));
+    if has_contacts && frame.has_contacts() {
+        let max_node = surface.mesh_node.iter().copied().max().map_or(0, |n| n as usize + 1);
+        let p = nodal_contact_pressure(&frame.contacts, max_node);
+        let values = surface.mesh_node.iter().map(|&n| p.get(n as usize).copied().unwrap_or(0.0) as f32).collect();
+        fields.push(scalar_field(FIELD_CONTACT_PRESSURE, "Pa", FieldLocation::Node, values));
+    }
+    SurfaceFrame { label: load_label(frame.load_factor), displacements_m, max_displacement_m, fields }
+}
+
+/// Per mesh node (0-based, `n` nodes): the largest contact pressure any contact puts on it (zero
+/// off the secondary surfaces).
+fn nodal_contact_pressure(contacts: &[fieldcraft_solver::contact::ContactResult], n: usize) -> Vec<f64> {
+    let mut out = vec![0.0_f64; n];
+    for c in contacts {
+        for (&label, &p) in c.nodes.iter().zip(&c.pressure) {
+            if let Some(slot) = (label as usize).checked_sub(1).and_then(|i| out.get_mut(i))
+                && p.is_finite()
+            {
+                *slot = slot.max(p);
+            }
+        }
+    }
+    out
+}
+
+/// Per mesh node (0-based, `n` nodes): the equivalent plastic strain, each element's mean over
+/// its integration points averaged over the elements around the node.
+fn nodal_plastic_strain(elements: &[Vec<u32>], n: usize, res: &StaticResult) -> Vec<f64> {
+    let mut sum = vec![0.0; n];
+    let mut count = vec![0usize; n];
+    for (e, conn) in elements.iter().enumerate() {
+        let Some(es) = u32::try_from(e + 1)
+            .ok()
+            .and_then(|label| res.elements.binary_search_by_key(&label, |s| s.label).ok())
+            .and_then(|at| res.elements.get(at))
+        else {
+            continue;
+        };
+        let element_mean = mean(es.plastic_strain.iter().copied().filter(|v| v.is_finite()));
+        if !element_mean.is_finite() {
+            continue;
+        }
+        for &node in conn {
+            if let (Some(s), Some(c)) = (sum.get_mut(node as usize), count.get_mut(node as usize)) {
+                *s += element_mean;
+                *c += 1;
+            }
+        }
+    }
+    sum.iter().zip(&count).map(|(s, &c)| if c > 0 { s / c as f64 } else { 0.0 }).collect()
+}
+
+/// The force each group's stabilization springs carry at the end (`k Σ u` over its nodes).
+fn stabilization_warnings(stabilized: &[Stabilized], res: &StaticResult, solver_idx: &BTreeMap<u32, usize>) -> Vec<String> {
+    let applied = vec3_norm(res.applied_total);
+    stabilized
+        .iter()
+        .map(|s| {
+            let mut force = [0.0; 3];
+            for label in &s.nodes {
+                if let Some(u) = solver_idx.get(label).and_then(|&i| res.displacement.get(i)) {
+                    for (acc, uk) in force.iter_mut().zip(u) {
+                        *acc += s.stiffness_per_node * uk;
+                    }
+                }
+            }
+            let f = vec3_norm(force);
+            let share = if applied > 0.0 { format!(" ({:.3}% of the applied load)", 100.0 * f / applied) } else { String::new() };
+            format!("The stabilizing springs of {} carry {f:.4e} N at the end{share}", s.label)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- oracles
+
+/// Young's modulus, yield stress and hardening modulus of the elastoplastic bar (Pa).
+const BAR_E: f64 = 200e9;
+const BAR_YIELD: f64 = 200e6;
+const BAR_HARDENING: f64 = 20e9;
+/// Axial force on the `10 × 10 mm` bar (N): `σ = 250 MPa`.
+const BAR_FORCE: f64 = 25_000.0;
+/// Bar length (m).
+const BAR_LENGTH: f64 = 0.1;
+
+fn solve(job: &WireJob) -> OracleResult<SolveOutput> {
+    Ok(crate::SimBackend::solve(&crate::FieldCraftBackend, job, &mut crate::no_progress())?)
+}
+
+fn nonlinear_of(out: &SolveOutput) -> OracleResult<&WireNonlinearSummary> {
+    out.summary.nonlinear.as_ref().ok_or_else(|| "a nonlinear solve returned no nonlinear summary".into())
+}
+
+/// Values of node field `name` in the last frame of `field`.
+fn final_node_field(field: &WireSurfaceField, name: &str) -> OracleResult<Vec<f64>> {
+    let last = field.frames.len().checked_sub(1).ok_or("the surface field has no frames")?;
+    let f = field.field(last, name).ok_or_else(|| format!("the final frame has no '{name}'"))?;
+    Ok(f.values.iter().map(|v| f64::from(*v)).collect())
+}
+
+/// Mean final-frame value of node field `name` over CAD face `face`.
+fn final_face_mean(field: &WireSurfaceField, name: &str, face: &str) -> OracleResult<f64> {
+    let values = final_node_field(field, name)?;
+    Ok(mean(face_vertices(field, face)?.into_iter().filter_map(|v| values.get(v).copied())))
+}
+
+/// Steel with `ν = 0`, `σy = 200 MPa` and `H = 20 GPa` (bilinear, isotropic hardening).
+pub fn plastic_steel() -> WireMaterial {
+    WireMaterial {
+        name: "Steel-Plastic".into(),
+        young_pa: BAR_E,
+        yield_pa: Some(BAR_YIELD),
+        hardening_modulus_pa: Some(BAR_HARDENING),
+        ..steel_no_poisson()
+    }
+}
+
+/// A `100 × 10 × 10 mm` bar on rollers (`x` at `X_MIN`, `y` at `Y_MIN`, `z` at `Z_MIN`), pulled
+/// `25 kN` at `X_MAX`, small strain.
+pub fn plastic_bar_job() -> WireJob {
+    let mut job = oracles::job(
+        "oracle-nonlinear-plastic-bar",
+        build_box_geometry_mm(100.0, 10.0, 10.0),
+        oracles::mesh(0.005),
+        vec![
+            oracles::roller("Hold x", &["X_MIN"], [Some(0.0), None, None]),
+            oracles::roller("Hold y", &["Y_MIN"], [None, Some(0.0), None]),
+            oracles::roller("Hold z", &["Z_MIN"], [None, None, Some(0.0)]),
+        ],
+        vec![WireLoad::ForceOnFaces {
+            name: "Pull".into(),
+            face_refs: Vec::new(),
+            face_names: vec!["X_MAX".into()],
+            force_n: [BAR_FORCE, 0.0, 0.0],
+        }],
+    );
+    job.material = plastic_steel();
+    job.analysis = WireAnalysisType::NonlinearStatic {
+        nonlinear_geometry: false,
+        initial_increment: default_initial_increment(),
+        max_increments: 40,
+        line_search: false,
+    };
+    job
+}
+
+/// `εp = (σ − σy) / H` of the bar.
+pub fn plastic_bar_strain() -> f64 {
+    (BAR_FORCE / 1e-4 - BAR_YIELD) / BAR_HARDENING
+}
+
+/// `δ = (σ / E + εp) L` of the bar (m).
+pub fn plastic_bar_elongation() -> f64 {
+    (BAR_FORCE / 1e-4 / BAR_E + plastic_bar_strain()) * BAR_LENGTH
+}
+
+/// Gate 10 (1): the elastoplastic bar's plastic strain and elongation.
+pub fn plastic_bar_oracle() -> OracleResult<Vec<Check>> {
+    let out = solve(&plastic_bar_job())?;
+    let nl = nonlinear_of(&out)?;
+    let delta = final_face_mean(&out.surface_field, "disp_x", "X_MAX")?;
+    let surface_peeq = final_face_mean(&out.surface_field, FIELD_PLASTIC_STRAIN, "Y_MAX")?;
+    Ok(vec![
+        Check::new("bar equivalent plastic strain (max)", nl.max_plastic_strain, plastic_bar_strain(), 0.01),
+        Check::new("bar plastic strain on the surface (mean)", surface_peeq, plastic_bar_strain(), 0.01),
+        Check::new("bar elongation δ (m)", delta, plastic_bar_elongation(), 0.01),
+        Check::new("bar final load factor", nl.final_load_factor, 1.0, 1e-12),
+        Check::new("bar history has ≥ 2 increments", f64::from(u8::from(nl.history.len() >= 2)), 1.0, 0.0),
+    ])
+}
+
+/// Cantilever length, width and thickness (m) of the large-deflection oracle.
+const BEAM: (f64, f64, f64) = (0.2, 0.01, 0.004);
+
+/// Tip force of the large-deflection cantilever: `P L² / (E I) = 1`.
+pub fn beam_tip_force() -> f64 {
+    let (l, b, h) = BEAM;
+    let ei = steel_no_poisson().young_pa * b * h * h * h / 12.0;
+    ei / (l * l)
+}
+
+/// A `200 × 10 × 4 mm` steel cantilever clamped at `X_MIN`, tip force in `z` (`P L² / EI = 1`).
+pub fn large_deflection_job(nonlinear: bool) -> WireJob {
+    let mut job = oracles::job(
+        "oracle-nonlinear-cantilever",
+        build_box_geometry_mm(200.0, 10.0, 4.0),
+        oracles::mesh(0.004),
+        vec![oracles::fixed("Clamp", &["X_MIN"])],
+        vec![WireLoad::ForceOnFaces {
+            name: "Tip".into(),
+            face_refs: Vec::new(),
+            face_names: vec!["X_MAX".into()],
+            force_n: [0.0, 0.0, beam_tip_force()],
+        }],
+    );
+    job.material = steel_no_poisson();
+    if nonlinear {
+        job.analysis = WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: true,
+            initial_increment: 0.1,
+            max_increments: 40,
+            line_search: false,
+        };
+    }
+    job
+}
+
+/// Vertical tip deflection of a cantilever under a fixed-direction tip load `P L² / EI = 1`, over
+/// `L` (the elastica; Bisshopp & Drucker, Q. Appl. Math. 3:272, 1945).
+pub const ELASTICA_TIP_RATIO: f64 = 0.30172;
+
+/// Gate 10 (2): the large-deflection cantilever deflects less than linear theory says.
+pub fn large_deflection_oracle() -> OracleResult<Vec<Check>> {
+    let linear = solve(&large_deflection_job(false))?;
+    let out = solve(&large_deflection_job(true))?;
+    let nl = nonlinear_of(&out)?;
+    let linear_tip = mean(
+        face_vertices(&linear.surface_field, "X_MAX")?
+            .into_iter()
+            .filter_map(|v| oracles::node_field(&linear.surface_field, "disp_z").ok()?.get(v).copied()),
+    );
+    let nonlinear_tip = final_face_mean(&out.surface_field, "disp_z", "X_MAX")?;
+    Ok(vec![
+        Check::at_most("nonlinear over linear tip deflection (< 1)", nonlinear_tip / linear_tip, 0.999),
+        Check::new("nonlinear tip deflection over L (elastica 0.3017)", nonlinear_tip / BEAM.0, ELASTICA_TIP_RATIO, 0.03),
+        Check::new("cantilever final load factor", nl.final_load_factor, 1.0, 1e-12),
+        Check::new("cantilever surface frames ≥ 3", f64::from(u8::from(out.surface_field.frames.len() >= 3)), 1.0, 0.0),
+    ])
+}
+
+/// Size of the contact blocks (mm).
+const BLOCK_MM: f64 = 20.0;
+/// Compression force on block B (N).
+const PRESS_N: f64 = 1000.0;
+
+fn refs(body: u32, face: &str) -> Vec<WireFaceRef> {
+    vec![tied::face(body, face)]
+}
+
+fn roller_refs(name: &str, refs: Vec<WireFaceRef>, values_m: [Option<f64>; 3]) -> WireConstraint {
+    WireConstraint::Displacement { name: name.into(), face_refs: refs, face_names: Vec::new(), values_m }
+}
+
+/// Frictionless contact from A's `+x` face (main) to B's `−x` face (secondary).
+pub fn block_contact() -> WireContact {
+    WireContact { name: "Blocks".into(), main: refs(0, "X_MAX"), secondary: refs(1, "X_MIN"), friction: 0.0, penalty_scale: None }
+}
+
+/// Two `20 mm` steel (`ν = 0`) blocks touching at `x = 20 mm`: A clamped at `x = 0`, B on
+/// rollers on its `−y` and `−z` faces, frictionless contact between them. `push_n` presses B's
+/// `+x` face towards A; `pull_m` instead moves it away by that much.
+pub fn contact_blocks_job(id: &str, push_n: Option<f64>, pull_m: Option<f64>) -> WireJob {
+    let mut constraints = vec![
+        WireConstraint::Fixed { name: "Clamp A".into(), face_refs: refs(0, "X_MIN"), face_names: Vec::new() },
+        roller_refs("B on y", refs(1, "Y_MIN"), [None, Some(0.0), None]),
+        roller_refs("B on z", refs(1, "Z_MIN"), [None, None, Some(0.0)]),
+    ];
+    if let Some(d) = pull_m {
+        constraints.push(roller_refs("Pull B", refs(1, "X_MAX"), [Some(d), None, None]));
+    }
+    let loads = push_n
+        .map(|f| WireLoad::ForceOnFaces { name: "Press".into(), face_refs: refs(1, "X_MAX"), face_names: Vec::new(), force_n: [-f, 0.0, 0.0] })
+        .into_iter()
+        .collect();
+    let mut job = tied::assembly_job(
+        id,
+        vec![
+            tied::box_body("A", [BLOCK_MM; 3], [0.0; 3], steel_no_poisson(), Some(0.005)),
+            tied::box_body("B", [BLOCK_MM; 3], [BLOCK_MM, 0.0, 0.0], steel_no_poisson(), Some(0.005)),
+        ],
+        Vec::new(),
+        0.005,
+        constraints,
+        loads,
+    );
+    job.material = steel_no_poisson();
+    job.contacts = vec![block_contact()];
+    job.analysis = WireAnalysisType::nonlinear_default();
+    job
+}
+
+/// `p = F / A` of the pressed blocks (Pa).
+pub fn block_pressure() -> f64 {
+    PRESS_N / (BLOCK_MM * BLOCK_MM * 1e-6)
+}
+
+fn contact_of(nl: &WireNonlinearSummary) -> OracleResult<&WireContactSummary> {
+    nl.contacts.first().ok_or_else(|| "no contact summary".into())
+}
+
+/// Gate 10 (3a): pressed blocks close the contact and carry the force at `F / A`.
+pub fn contact_press_oracle() -> OracleResult<Vec<Check>> {
+    let out = solve(&contact_blocks_job("oracle-nonlinear-contact-press", Some(PRESS_N), None))?;
+    let nl = nonlinear_of(&out)?;
+    let c = contact_of(nl)?;
+    let pressure = final_face_mean(&out.surface_field, FIELD_CONTACT_PRESSURE, "B::X_MIN")?;
+    Ok(vec![
+        Check::new("pressed blocks: closed contact nodes > 0", f64::from(u8::from(c.closed_nodes > 0)), 1.0, 0.0),
+        Check::new("pressed blocks: contact normal force (N)", c.normal_force_n, PRESS_N, 0.02),
+        Check::at_most("pressed blocks: largest penetration (m)", c.max_penetration_m, 1e-5),
+        Check::new("pressed blocks: mean contact pressure (Pa)", pressure, block_pressure(), 0.02),
+        Check::new("pressed blocks: final load factor", nl.final_load_factor, 1.0, 1e-12),
+    ])
+}
+
+/// Gate 10 (3b): blocks pulled apart open the contact and carry nothing.
+pub fn contact_separate_oracle() -> OracleResult<Vec<Check>> {
+    let out = solve(&contact_blocks_job("oracle-nonlinear-contact-separate", None, Some(0.001)))?;
+    let nl = nonlinear_of(&out)?;
+    let c = contact_of(nl)?;
+    Ok(vec![
+        Check::new("separated blocks: closed contact nodes = 0", f64::from(u8::from(c.closed_nodes == 0)), 1.0, 0.0),
+        Check::at_most("separated blocks: contact normal force (N)", c.normal_force_n.abs(), 1e-3),
+        Check::new("separated blocks: final load factor", nl.final_load_factor, 1.0, 1e-12),
+    ])
+}
+
+/// Gate 10 (4): contact in a linear static study is refused before meshing.
+pub fn contact_linear_refused_oracle() -> OracleResult<Vec<Check>> {
+    let mut job = contact_blocks_job("oracle-nonlinear-contact-linear", Some(PRESS_N), None);
+    job.analysis = WireAnalysisType::Static;
+    let wire = match solve(&job) {
+        Ok(_) => return Err("a linear static study with contact pairs solved".into()),
+        Err(e) => e.downcast::<WorkerError>().map_err(|e| format!("not a worker error: {e}"))?.to_wire(),
+    };
+    Ok(vec![
+        Check::new("contact in a linear study refused as invalid input", f64::from(u8::from(wire.code == WireErrorCode::InvalidInput)), 1.0, 0.0),
+        Check::new(
+            "the refusal says contact needs a nonlinear study",
+            f64::from(u8::from(wire.message.contains(CONTACT_NEEDS_NONLINEAR))),
+            1.0,
+            0.0,
+        ),
+    ])
+}
+
+/// The nonlinear oracles `fea-worker self-test` runs (Gate 10).
+pub fn all_nonlinear_oracles() -> Vec<(&'static str, oracles::Oracle)> {
+    vec![
+        ("Elastoplastic bar, bilinear hardening (εp = (σ − σy)/H)", plastic_bar_oracle),
+        ("Large-deflection cantilever (elastica, below linear)", large_deflection_oracle),
+        ("Two blocks pressed together (frictionless contact, p = F/A)", contact_press_oracle),
+        ("Two blocks pulled apart (contact opens)", contact_separate_oracle),
+        ("Contact refused in a linear static study", contact_linear_refused_oracle),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fx_sim_wire::WireError;
+
+    fn assert_checks(checks: &[Check]) {
+        for c in checks {
+            println!("{}", c.line());
+        }
+        for c in checks {
+            assert!(c.passes(), "{}", c.line());
+        }
+    }
+
+    /// A change to a valid job, for the refusal tables.
+    type Edit = Box<dyn Fn(&mut WireJob)>;
+
+    fn wire_error(job: &WireJob) -> WireError {
+        match solve(job) {
+            Ok(_) => panic!("{} solved although it is invalid", job.job_id),
+            Err(e) => e.downcast::<WorkerError>().expect("a worker error").to_wire(),
+        }
+    }
+
+    #[test]
+    fn elastoplastic_bar_matches_bilinear_hardening() {
+        let out = solve(&plastic_bar_job()).expect("solve");
+        let nl = out.summary.nonlinear.as_ref().expect("nonlinear summary");
+        assert!(nl.history.len() >= 2, "{} history points", nl.history.len());
+        let last = out.surface_field.frames.last().expect("frames");
+        assert!(last.fields.iter().any(|f| f.name == FIELD_PLASTIC_STRAIN), "no plastic strain in the final frame");
+        assert_eq!(last.label, "λ = 1.00");
+        // The FXSF round trip keeps every frame.
+        let bytes = out.surface_field.to_bytes().expect("encode");
+        let back = WireSurfaceField::from_bytes(&bytes).expect("decode");
+        assert_eq!(back.frames.len(), out.surface_field.frames.len());
+        assert_checks(&plastic_bar_oracle().expect("oracle"));
+    }
+
+    #[test]
+    fn large_deflection_cantilever_stiffens() {
+        assert_checks(&large_deflection_oracle().expect("oracle"));
+    }
+
+    #[test]
+    fn pressed_blocks_carry_the_force_through_contact() {
+        let mut job = contact_blocks_job("press", Some(PRESS_N), None);
+        job.export_volume_vtu = true;
+        let out = solve(&job).expect("solve");
+        assert!(out.surface_field.frames.iter().all(|f| f.fields.iter().any(|x| x.name == FIELD_CONTACT_PRESSURE)));
+        let doc = out.volume_vtu.as_deref().expect("volume export");
+        assert!(doc.contains("Name=\"ContactPressure_Pa\"") && doc.contains("Name=\"PlasticStrain_PEEQ\""));
+        assert!(doc.contains("Name=\"body_id\""));
+        assert!(out.summary.warnings.iter().any(|w| w.contains("stabilizing springs")), "{:?}", out.summary.warnings);
+        assert_checks(&contact_press_oracle().expect("oracle"));
+    }
+
+    #[test]
+    fn separated_blocks_open_the_contact() {
+        assert_checks(&contact_separate_oracle().expect("oracle"));
+    }
+
+    #[test]
+    fn contact_in_a_linear_study_is_refused() {
+        assert_checks(&contact_linear_refused_oracle().expect("oracle"));
+        for analysis in [
+            WireAnalysisType::Modal { modes: 3, min_hz: None, max_hz: None },
+            WireAnalysisType::Buckle { modes: 2, shift: None },
+        ] {
+            let mut job = contact_blocks_job("contact-other", Some(PRESS_N), None);
+            job.analysis = analysis;
+            let wire = wire_error(&job);
+            assert_eq!(wire.code, WireErrorCode::InvalidInput);
+            assert!(wire.message.contains(CONTACT_NEEDS_NONLINEAR), "{}", wire.message);
+        }
+    }
+
+    #[test]
+    fn a_free_body_is_still_refused_without_contact() {
+        let mut job = contact_blocks_job("no-contact", Some(PRESS_N), None);
+        job.contacts.clear();
+        let wire = wire_error(&job);
+        assert_eq!(wire.code, WireErrorCode::UnderConstrained);
+        assert!(wire.hint.as_deref().is_some_and(|h| h.contains("ties and contact pairs")), "{:?}", wire.hint);
+    }
+
+    #[test]
+    fn bad_contacts_are_refused() {
+        let base = contact_blocks_job("bad-contact", Some(PRESS_N), None);
+        let cases: Vec<(&str, Edit)> = vec![
+            ("needs a name", Box::new(|j| j.contacts[0].name = " ".into())),
+            ("two contact pairs are called", Box::new(|j| j.contacts.push(block_contact()))),
+            ("faces on both", Box::new(|j| j.contacts[0].secondary.clear())),
+            ("on both sides", Box::new(|j| j.contacts[0].secondary = refs(0, "X_MAX"))),
+            ("friction coefficient", Box::new(|j| j.contacts[0].friction = 2.5)),
+            ("friction coefficient", Box::new(|j| j.contacts[0].friction = -0.1)),
+            ("friction coefficient", Box::new(|j| j.contacts[0].friction = f64::NAN)),
+            ("penalty scale", Box::new(|j| j.contacts[0].penalty_scale = Some(1e5))),
+            ("penalty scale", Box::new(|j| j.contacts[0].penalty_scale = Some(1e-5))),
+            ("penalty scale", Box::new(|j| j.contacts[0].penalty_scale = Some(f64::INFINITY))),
+        ];
+        for (want, edit) in cases {
+            let mut job = base.clone();
+            edit(&mut job);
+            let wire = wire_error(&job);
+            assert_eq!(wire.code, WireErrorCode::InvalidInput, "{want}: {}", wire.message);
+            assert!(wire.message.contains(want), "{want}: {}", wire.message);
+        }
+        let mut job = base.clone();
+        job.contacts[0].main = vec![tied::face(0, "NOPE")];
+        assert_eq!(wire_error(&job).code, WireErrorCode::UnknownFace);
+    }
+
+    #[test]
+    fn bad_hardening_and_increments_are_refused() {
+        let base = plastic_bar_job();
+        let cases: Vec<(&str, Edit)> = vec![
+            ("needs a positive yield stress", Box::new(|j| j.material.yield_pa = None)),
+            ("must be below Young's modulus", Box::new(|j| j.material.hardening_modulus_pa = Some(BAR_E))),
+            ("finite value >= 0", Box::new(|j| j.material.hardening_modulus_pa = Some(-1.0))),
+            ("finite value >= 0", Box::new(|j| j.material.hardening_modulus_pa = Some(f64::NAN))),
+            ("initial increment", Box::new(|j| j.analysis = nonlinear(0.0, 40))),
+            ("initial increment", Box::new(|j| j.analysis = nonlinear(1.5, 40))),
+            ("initial increment", Box::new(|j| j.analysis = nonlinear(f64::NAN, 40))),
+            ("maximum number of increments", Box::new(|j| j.analysis = nonlinear(0.25, 0))),
+        ];
+        for (want, edit) in cases {
+            let mut job = base.clone();
+            edit(&mut job);
+            let wire = wire_error(&job);
+            assert_eq!(wire.code, WireErrorCode::InvalidInput, "{want}: {}", wire.message);
+            assert!(wire.message.contains(want), "{want}: {}", wire.message);
+        }
+    }
+
+    #[test]
+    fn running_out_of_increments_is_a_limit_with_the_hint() {
+        let mut job = plastic_bar_job();
+        // The 0.25 increments need four to reach the full load.
+        job.analysis = nonlinear(0.25, 2);
+        let wire = wire_error(&job);
+        assert_eq!(wire.code, WireErrorCode::LimitExceeded, "{}", wire.message);
+        assert_eq!(wire.hint.as_deref(), Some(crate::errors::NOT_CONVERGED_HINT));
+        assert!(wire.message.contains("did not converge"), "{}", wire.message);
+    }
+
+    fn nonlinear(initial_increment: f64, max_increments: u32) -> WireAnalysisType {
+        WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, initial_increment, max_increments, line_search: false }
+    }
+
+    #[test]
+    fn plasticity_only_in_nonlinear_studies() {
+        let m = plastic_steel();
+        assert!(fieldcraft_plastic(&WireAnalysisType::Static, &m).is_none());
+        assert_eq!(
+            fieldcraft_plastic(&WireAnalysisType::nonlinear_default(), &m),
+            Some(Plastic::Bilinear { yield_stress: BAR_YIELD, hardening_modulus: BAR_HARDENING, hardening: Hardening::Isotropic })
+        );
+        let elastic = WireMaterial { hardening_modulus_pa: None, ..plastic_steel() };
+        assert!(fieldcraft_plastic(&WireAnalysisType::nonlinear_default(), &elastic).is_none());
+    }
+
+    #[test]
+    fn a_penalty_scale_above_one_is_lowered_with_a_warning() {
+        let mut warnings = Vec::new();
+        let c = WireContact { penalty_scale: Some(50.0), friction: 0.3, ..block_contact() };
+        let fc = fieldcraft_contact(&c, "M".into(), "S".into(), &mut warnings);
+        assert_eq!(fc.penalty_scale, 1.0);
+        assert_eq!(fc.friction, Friction::coulomb(0.3));
+        assert_eq!(fc.initial_penetration, InitialPenetration::Adjust);
+        assert_eq!(warnings.len(), 1);
+        let fc = fieldcraft_contact(&block_contact(), "M".into(), "S".into(), &mut warnings);
+        assert_eq!((fc.penalty_scale, fc.friction), (1.0, Friction::NONE));
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn procedure_follows_the_study() {
+        let Procedure::NonlinearStatic(p) = procedure(false, 0.1, 30, true) else { panic!("not nonlinear") };
+        assert!(!p.nonlinear_geometry && p.line_search);
+        assert_eq!((p.initial_increment, p.min_increment, p.max_increment), (0.1, MIN_INCREMENT, 0.25));
+        assert_eq!((p.max_increments, p.max_iterations), (30, MAX_ITERATIONS));
+        let Procedure::NonlinearStatic(p) = procedure(true, 0.5, 40, false) else { panic!("not nonlinear") };
+        assert_eq!(p.max_increment, 0.5);
+    }
+
+    #[test]
+    fn frames_thin_evenly_and_keep_the_last() {
+        assert_eq!(thin_indices(5, 31), vec![0, 1, 2, 3, 4]);
+        assert!(thin_indices(0, 31).is_empty());
+        for n in [32usize, 33, 40, 100, 1000] {
+            let picks = thin_indices(n, 31);
+            assert_eq!(picks.len(), 31, "n = {n}");
+            assert_eq!(picks.first(), Some(&0));
+            assert_eq!(picks.last(), Some(&(n - 1)));
+            assert!(picks.windows(2).all(|w| w[0] < w[1]), "n = {n}: {picks:?}");
+        }
+        assert_eq!(thin_indices(10, 1), vec![9]);
+        assert_eq!(load_label(0.25), "λ = 0.25");
+    }
+}

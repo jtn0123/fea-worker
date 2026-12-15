@@ -115,7 +115,7 @@ pub fn mode_label(index: usize, mode: &Mode) -> String {
 /// Solve a prepared modal study: natural frequencies, normalized mode shapes, the modal summary
 /// and (when asked for) the volume export.
 pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names } = prepared;
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
     progress(WireStage::Solving, "Extracting natural frequencies", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
@@ -169,6 +169,7 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
         buckling: None,
         body_summaries: count_body_summaries(&layout),
         thermal: None,
+        nonlinear: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu })
 }

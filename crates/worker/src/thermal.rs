@@ -142,7 +142,10 @@ pub fn fieldcraft_thermal(analysis: &WireAnalysisType, m: &WireMaterial) -> Opti
     let study_reference_c = match analysis {
         WireAnalysisType::Thermal => default_reference_temp_c(),
         WireAnalysisType::ThermalStress { reference_temp_c } => *reference_temp_c,
-        WireAnalysisType::Static | WireAnalysisType::Modal { .. } | WireAnalysisType::Buckle { .. } => return None,
+        WireAnalysisType::Static
+        | WireAnalysisType::Modal { .. }
+        | WireAnalysisType::Buckle { .. }
+        | WireAnalysisType::NonlinearStatic { .. } => return None,
     };
     let expansion = if analysis.is_thermal_stress() { m.thermal_expansion_1_k.map(Directional::Isotropic) } else { None };
     Some(Thermal {
@@ -325,7 +328,7 @@ fn heat_solve(job: &WireJob, model: &fieldcraft_model::Model) -> Result<HeatResu
 
 /// Solve a prepared steady thermal study.
 pub fn solve_thermal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names } = prepared;
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
     progress(WireStage::Solving, "Solving heat conduction", 0.55);
     let solve_start = Instant::now();
     let heat = heat_solve(job, &model)?;
@@ -388,6 +391,7 @@ pub fn solve_thermal_job(job: &WireJob, prepared: Prepared, progress: ProgressSi
         buckling: None,
         body_summaries,
         thermal: Some(thermal),
+        nonlinear: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu })
 }
@@ -399,7 +403,7 @@ pub fn solve_thermal_stress_job(
     reference_temp_c: f64,
     progress: ProgressSink<'_>,
 ) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names } = prepared;
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
     progress(WireStage::Solving, "Solving heat conduction", 0.45);
     let solve_start = Instant::now();
     let heat = heat_solve(job, &model)?;
@@ -477,6 +481,7 @@ pub fn thermal_copper() -> WireMaterial {
         conductivity_w_m_k: Some(COPPER_K),
         thermal_expansion_1_k: Some(17e-6),
         reference_temp_c: None,
+        hardening_modulus_pa: None,
     }
 }
 

@@ -116,7 +116,7 @@ pub fn tension_warning(negative: f64) -> String {
 /// Solve a prepared buckling study: load factors, normalized mode shapes, the buckling summary
 /// and (when asked for) the volume export.
 pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names } = prepared;
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
     progress(WireStage::Solving, "Extracting buckling load factors", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
@@ -173,6 +173,7 @@ pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSin
         buckling: Some(buckling_summary(&res)),
         body_summaries: count_body_summaries(&layout),
         thermal: None,
+        nonlinear: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu })
 }

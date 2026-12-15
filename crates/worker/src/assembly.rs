@@ -17,7 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use fieldcraft_mesh::tet::{QualityMesh, QualityReport, TaggedFace, TetQuality};
-use fx_sim_wire::{WireFace, WireFaceRef, WireGeometry, WireJob, WireLocalMeshSize, WireMaterial, WireMeshSettings, WireTie};
+use fx_sim_wire::{
+    WireContact, WireFace, WireFaceRef, WireGeometry, WireJob, WireLocalMeshSize, WireMaterial, WireMeshSettings, WireTie,
+};
 
 use crate::errors::WorkerError;
 
@@ -153,6 +155,20 @@ impl<'a> Assembly<'a> {
         for tie in ties {
             for m in &tie.main {
                 for s in &tie.secondary {
+                    links.insert((m.body as usize, s.body as usize));
+                }
+            }
+        }
+        links.into_iter().filter(|&(a, b)| a < self.bodies.len() && b < self.bodies.len()).collect()
+    }
+
+    /// The pairs of bodies the contact pairs `contacts` put against each other (any face of the
+    /// main side with any face of the secondary side), as [`Assembly::tie_links`].
+    pub fn contact_links(&self, contacts: &[WireContact]) -> Vec<(usize, usize)> {
+        let mut links = BTreeSet::new();
+        for contact in contacts {
+            for m in &contact.main {
+                for s in &contact.secondary {
                     links.insert((m.body as usize, s.body as usize));
                 }
             }
