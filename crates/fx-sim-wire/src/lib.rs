@@ -178,6 +178,12 @@ pub enum WireAnalysisType {
         /// Maximum optimality-criteria iterations in `1..=100` (default `25`).
         #[serde(default = "default_topo_max_iterations")]
         max_iterations: u32,
+        /// Freeze elements touching supported or loaded faces at `ρ = 1.0` so bolt pads/lugs never erode (default `true`).
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        preserve_bc_regions: bool,
+        /// Optional mirror symmetry plane across the bounding-box midplane (`None` = unconstrained).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symmetry_plane: Option<WireSymmetryAxis>,
     },
     /// Explicit dynamics drop test / impact onto a rigid floor plane (Phase 5B).
     DropTest {
@@ -273,7 +279,33 @@ pub enum WireAnalysisType {
         /// Add a subgrid (large-eddy) turbulence model (default `false`).
         #[serde(default)]
         turbulence: bool,
+        /// Optional CAD face names designating the fluid inlet in `internal` mode (empty = infer from `flow_axis`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inlet_faces: Vec<String>,
+        /// Optional CAD face names designating the fluid outlet in `internal` mode (empty = infer from `flow_axis`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outlet_faces: Vec<String>,
     },
+}
+
+/// Mirror symmetry plane axis through the part bounding-box center (Phase 6 polish).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireSymmetryAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl WireSymmetryAxis {
+    /// The axis index (`0` x, `1` y, `2` z) normal to the symmetry plane.
+    pub fn axis(self) -> usize {
+        match self {
+            Self::X => 0,
+            Self::Y => 1,
+            Self::Z => 2,
+        }
+    }
 }
 
 /// Whether a CFD study blows air around the part or through it (Phase 5A).
@@ -522,6 +554,8 @@ impl WireAnalysisType {
             penalty: default_topo_penalty(),
             filter_radius_m: 0.0,
             max_iterations: default_topo_max_iterations(),
+            preserve_bc_regions: default_true(),
+            symmetry_plane: None,
         }
     }
 
@@ -686,6 +720,11 @@ pub struct WireLocalMeshSize {
 
 fn default_true() -> bool {
     true
+}
+
+/// `skip_serializing_if` helper: leave a `true` default out so older requests stay byte-identical.
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 fn default_max_tets() -> usize {

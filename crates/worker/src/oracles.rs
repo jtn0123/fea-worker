@@ -721,15 +721,23 @@ pub fn topology_cantilever_job(quadratic: bool) -> WireJob {
             force_n: [0.0, -1000.0, 0.0],
         }],
     );
-    job.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.45, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 20 };
+    job.analysis = WireAnalysisType::TopologyOpt {
+        volume_fraction: 0.45,
+        penalty: 3.0,
+        filter_radius_m: 0.0,
+        max_iterations: 20,
+        preserve_bc_regions: true,
+        symmetry_plane: None,
+    };
     job
 }
 
 /// Gate 13 (Phase 5D): SIMP on the Tet4 cantilever keeps 45% (±0.02) of the volume, makes the
 /// part at least 30% stiffer than the uniform 45% block (`C_final < 0.70 C_initial`), separates
-/// solid from void (at least 15% of the nodes above `ρ = 0.75` and 15% below `0.25`), writes
-/// multi-frame `FXSF` and `FXVF` fields that decode with densities in `[0, 1]`, and stays in
-/// equilibrium.
+/// solid from void (at least 15% of the nodes above `ρ = 0.75` and 15% below `0.25`), keeps the
+/// clamped and loaded faces solid (`preserve_bc_regions`: every node on `X_MIN` and `X_MAX` at
+/// `ρ ≥ 0.99`), writes multi-frame `FXSF` and `FXVF` fields that decode with densities in
+/// `[0, 1]`, and stays in equilibrium.
 pub fn topology_cantilever_simp_gate() -> OracleResult<Vec<Check>> {
     use fx_sim_wire::{FIELD_DENSITY, WireVolumeField};
     let out = FieldCraftBackend.solve(&topology_cantilever_job(false), &mut no_progress())?;
@@ -746,11 +754,20 @@ pub fn topology_cantilever_simp_gate() -> OracleResult<Vec<Check>> {
     let n = density.values.len().max(1) as f64;
     let solid = density.values.iter().filter(|&&v| v > 0.75).count() as f64 / n;
     let void = density.values.iter().filter(|&&v| v < 0.25).count() as f64 / n;
+    let bc_nodes: Vec<f32> = volume
+        .positions_m
+        .iter()
+        .zip(&density.values)
+        .filter(|(x, _)| x[0].abs() < 1e-6 || (x[0] - 0.1).abs() < 1e-6)
+        .map(|(_, v)| *v)
+        .collect();
+    let lowest_bc = bc_nodes.iter().copied().fold(if bc_nodes.is_empty() { 0.0 } else { 1.0 }, f32::min);
     Ok(vec![
         Check::at_most("|V_f achieved − 0.45|", (t.volume_fraction_achieved - 0.45).abs(), 0.02),
         Check::at_most("C_final / C_initial (≥ 30% stiffer)", t.compliance_final_j / t.compliance_initial_j, 0.70),
         Check::at_least("share of nodes with ρ > 0.75", solid, 0.15),
         Check::at_least("share of nodes with ρ < 0.25", void, 0.15),
+        Check::at_least("lowest ρ on the clamped X_MIN and loaded X_MAX nodes", f64::from(lowest_bc), 0.99),
         Check::new("FXSF v2 frames decode with ρ in [0, 1]", f64::from(u8::from(surface_ok)), 1.0, 0.0),
         Check::new("FXVF v1 decodes with ρ in [0, 1]", f64::from(u8::from(volume_ok)), 1.0, 0.0),
         Check::at_most("equilibrium error (relative)", out.summary.equilibrium_error_rel, 1e-4),

@@ -930,13 +930,27 @@ fn phase_5d_topology_round_trip() {
     let bare: WireAnalysisType = serde_json::from_value(serde_json::json!({ "kind": "topology_opt" })).expect("bare topology");
     assert_eq!(
         bare,
-        WireAnalysisType::TopologyOpt { volume_fraction: 0.40, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 25 }
+        WireAnalysisType::TopologyOpt {
+            volume_fraction: 0.40,
+            penalty: 3.0,
+            filter_radius_m: 0.0,
+            max_iterations: 25,
+            preserve_bc_regions: true,
+            symmetry_plane: None,
+        }
     );
     assert_eq!(bare, WireAnalysisType::topology_default());
     assert!(bare.is_topology() && bare.uses_structural() && !bare.is_static());
 
     let mut job = base.job.clone();
-    job.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.45, penalty: 3.0, filter_radius_m: 0.004, max_iterations: 20 };
+    job.analysis = WireAnalysisType::TopologyOpt {
+        volume_fraction: 0.45,
+        penalty: 3.0,
+        filter_radius_m: 0.004,
+        max_iterations: 20,
+        preserve_bc_regions: true,
+        symmetry_plane: None,
+    };
     let text = serde_json::to_string_pretty(&job).expect("job");
     let parsed: WireJob = serde_json::from_str(&text).expect("job parses");
     assert_eq!(parsed, job);
@@ -1117,6 +1131,8 @@ fn phase_5a_cfd_flow_and_summary_round_trip() {
             inlet_temp_c: 20.0,
             solid_heat_power_w: 0.0,
             turbulence: false,
+            inlet_faces: Vec::new(),
+            outlet_faces: Vec::new(),
         }
     );
     assert!(cfd.is_cfd() && !cfd.uses_structural() && !cfd.is_thermal());
@@ -1183,4 +1199,52 @@ fn phase_5a_cfd_flow_and_summary_round_trip() {
         assert!(!obj.contains_key(key), "{key}");
     }
     assert_eq!(serde_json::from_value::<WireCfdSummary>(v).expect("parses"), bare);
+}
+
+/// Phase 6 polish additions: topology preserve regions and mirror symmetry, and named internal
+/// CFD inlet/outlet faces. Their defaults stay out of the JSON, so Phase 5 requests are unchanged.
+#[test]
+fn phase_6_polish_topology_and_cfd_faces_round_trip() {
+    let defaults = WireAnalysisType::topology_default();
+    let text = serde_json::to_string(&defaults).expect("serializes");
+    assert!(!text.contains("preserve_bc_regions") && !text.contains("symmetry_plane"), "{text}");
+    assert_eq!(text, r#"{"kind":"topology_opt","volume_fraction":0.4,"penalty":3.0,"filter_radius_m":0.0,"max_iterations":25}"#);
+
+    let custom: WireAnalysisType = serde_json::from_value(serde_json::json!({
+        "kind": "topology_opt",
+        "preserve_bc_regions": false,
+        "symmetry_plane": "y"
+    }))
+    .expect("custom topology");
+    let WireAnalysisType::TopologyOpt { preserve_bc_regions, symmetry_plane, .. } = custom.clone() else {
+        panic!("not a topology study");
+    };
+    assert!(!preserve_bc_regions);
+    assert_eq!(symmetry_plane, Some(WireSymmetryAxis::Y));
+    assert_eq!(symmetry_plane.map(WireSymmetryAxis::axis), Some(1));
+    let text = serde_json::to_string(&custom).expect("serializes");
+    assert!(text.contains("\"preserve_bc_regions\":false") && text.contains("\"symmetry_plane\":\"y\""), "{text}");
+    assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).expect("parses"), custom);
+    for (axis, name, index) in [(WireSymmetryAxis::X, "\"x\"", 0), (WireSymmetryAxis::Y, "\"y\"", 1), (WireSymmetryAxis::Z, "\"z\"", 2)] {
+        assert_eq!(serde_json::to_string(&axis).expect("axis"), name);
+        assert_eq!(axis.axis(), index);
+    }
+
+    let bare: WireAnalysisType = serde_json::from_value(serde_json::json!({ "kind": "cfd_flow" })).expect("bare cfd");
+    let text = serde_json::to_string(&bare).expect("serializes");
+    assert!(!text.contains("inlet_faces") && !text.contains("outlet_faces"), "{text}");
+    let bend: WireAnalysisType = serde_json::from_value(serde_json::json!({
+        "kind": "cfd_flow",
+        "mode": "internal",
+        "inlet_faces": ["X_MIN"],
+        "outlet_faces": ["Y_MAX"]
+    }))
+    .expect("bend cfd");
+    let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } = bend.clone() else {
+        panic!("not a CFD study");
+    };
+    assert_eq!((inlet_faces, outlet_faces), (vec!["X_MIN".to_string()], vec!["Y_MAX".to_string()]));
+    let text = serde_json::to_string(&bend).expect("serializes");
+    assert!(text.contains("\"inlet_faces\":[\"X_MIN\"]") && text.contains("\"outlet_faces\":[\"Y_MAX\"]"), "{text}");
+    assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).expect("parses"), bend);
 }

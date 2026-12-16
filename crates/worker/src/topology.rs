@@ -25,6 +25,23 @@
 //! pattern, factors it with FieldCraft's supernodal Cholesky and solves. Every sum runs in a fixed
 //! order, so the result is the same bit for bit on any number of threads.
 //!
+//! Two optional design restrictions:
+//!
+//! - **Preserved regions** (`preserve_bc_regions`, on by default): every element with a node on a
+//!   supported or loaded face is passive, held at `ρ = 1` throughout, so bolt pads, lugs and load
+//!   faces never erode; the optimality-criteria bisection then meets the volume target with the
+//!   free elements alone. Symmetry supports are cut planes, not attachments, and are not
+//!   preserved. When the passive elements alone would take more than the target volume fraction
+//!   less [`PASSIVE_MARGIN`] (a coarse mesh where every element touches an end face), the study
+//!   warns and optimizes every element freely.
+//! - **Mirror symmetry** (`symmetry_plane`): each element is paired with the element whose
+//!   centroid lies nearest its centroid mirrored across the mesh's bounding-box midplane, found
+//!   through the filter's grid. Elements joined through those pairs form a group (on a mesh that
+//!   is not itself symmetric a pairing need not be mutual, so a group may hold more than two),
+//!   and every group shares one filtered sensitivity per unit volume and one density, its
+//!   volume-weighted mean over its free elements, before the volume is checked. Each element
+//!   then has exactly its mirror's density, and the averaging keeps each group's volume.
+//!
 //! Outputs: a multi-frame `FXSF` surface field (up to [`MAX_FRAMES`] evenly spaced iterations,
 //! always the first and the final one, labelled `"iter k"` and `"final"`) carrying
 //! [`FIELD_DENSITY`] (node-averaged, volume-weighted density), `disp_mag` and `von_mises_avg`
@@ -52,7 +69,8 @@ use fieldcraft_solver::sparse::{Csr, NodeGraph};
 use fieldcraft_solver::system::{Kernel, Mesh};
 use fieldcraft_solver::{ElementStress, Limits, StaticResult, Stats};
 use fx_sim_wire::{
-    FIELD_DENSITY, FieldLocation, SurfaceFrame, WireConstraint, WireJob, WireLoad, WireStage, WireTopologySummary,
+    FIELD_DENSITY, FieldLocation, SurfaceFrame, WireConstraint, WireJob, WireLoad, WireStage, WireSymmetryAxis,
+    WireTopologySummary,
 };
 
 use crate::assembly::Assembly;
@@ -97,6 +115,11 @@ const GRAIN: usize = 64;
 const NOT_FREE: u32 = u32::MAX;
 /// `|n_k|` above which a symmetry plane normal is taken as the axis `k`.
 const AXIS_ALIGNED: f64 = 1.0 - 1e-9;
+/// The passive (preserved) elements must leave at least this volume fraction below the target
+/// for the free elements to optimize; otherwise every element is optimized freely.
+const PASSIVE_MARGIN: f64 = 0.02;
+/// Most grid rings searched around a mirrored centroid for its nearest element.
+const MAX_MIRROR_RINGS: i64 = 64;
 
 /// The settings of a topology optimization study.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -105,6 +128,10 @@ pub struct TopologySettings {
     pub penalty: f64,
     pub filter_radius_m: f64,
     pub max_iterations: u32,
+    /// Hold the elements touching supported or loaded faces at `ρ = 1`.
+    pub preserve_bc_regions: bool,
+    /// Make the design mirror-symmetric across the bounding-box midplane normal to this axis.
+    pub symmetry_plane: Option<WireSymmetryAxis>,
 }
 
 impl TopologySettings {
@@ -344,6 +371,49 @@ fn prescribed_dofs(job: &WireJob, qmesh: &QualityMesh, mesh: &Mesh) -> Result<Ve
     Ok(fixed)
 }
 
+/// Per solver node slot: `true` when the node lies on a face that a (non-symmetry) support holds
+/// or a load acts on: the regions a topology optimization preserves.
+fn bc_region_slots(job: &WireJob, qmesh: &QualityMesh, mesh: &Mesh) -> Result<Vec<bool>, WorkerError> {
+    let asm = Assembly::new(job);
+    let by_face = face_nodes(qmesh)?;
+    let mut faces: Vec<(&str, Vec<u32>)> = Vec::new();
+    for c in active_constraints(job) {
+        // A symmetry plane is a cut through the part, not an attachment worth keeping.
+        if matches!(c, WireConstraint::Symmetry { .. }) {
+            continue;
+        }
+        faces.push((c.name(), asm.resolve(c.name(), &c.resolved_face_refs())?));
+    }
+    for l in active_loads(job) {
+        faces.push((l.name(), asm.resolve(l.name(), &l.resolved_face_refs())?));
+    }
+    let mut on = vec![false; mesh.labels.len()];
+    for (name, fids) in faces {
+        for fid in fids {
+            let nodes = by_face.get(&fid).ok_or_else(|| WorkerError::EmptyBoundaryFace { owner: name.to_string(), face: asm.face_label(fid) })?;
+            for &n in nodes {
+                let slot = mesh.node(n + 1).ok_or_else(|| WorkerError::Internal(format!("mesh node {n} has no solver node")))?;
+                if let Some(flag) = on.get_mut(slot) {
+                    *flag = true;
+                }
+            }
+        }
+    }
+    Ok(on)
+}
+
+/// Per design element: `true` when one of its nodes is in `slots` (see [`bc_region_slots`]).
+fn passive_elements(mesh: &Mesh, elements: &[DesignElement], slots: &[bool]) -> Vec<bool> {
+    elements
+        .iter()
+        .map(|e| {
+            mesh.elements
+                .get(e.index)
+                .is_some_and(|el| el.nodes.iter().any(|&n| slots.get(n).copied().unwrap_or(false)))
+        })
+        .collect()
+}
+
 /// The free equations in nested-dissection order and the reduced matrix pattern (both triangles,
 /// sorted columns).
 fn reduced_pattern(mesh: &Mesh, fixed: &[bool]) -> Result<Reduced, WorkerError> {
@@ -470,6 +540,147 @@ fn mean_element_size(elements: &[DesignElement]) -> f64 {
     elements.iter().map(|e| e.volume.cbrt()).sum::<f64>() / elements.len() as f64
 }
 
+/// The element centroids binned in a uniform grid of cell size `r`: the filter's neighbour search
+/// and the mirror-symmetry pairing.
+struct CentroidGrid {
+    r: f64,
+    cells: BTreeMap<[i64; 3], Vec<usize>>,
+}
+
+impl CentroidGrid {
+    fn new(elements: &[DesignElement], r: f64) -> Self {
+        let mut grid = CentroidGrid { r, cells: BTreeMap::new() };
+        for (j, e) in elements.iter().enumerate() {
+            let key = grid.cell(e.centroid);
+            grid.cells.entry(key).or_default().push(j);
+        }
+        grid
+    }
+
+    fn cell(&self, c: [f64; 3]) -> [i64; 3] {
+        c.map(|x| (x / self.r).floor() as i64)
+    }
+
+    /// The element whose centroid lies nearest `p` (lowest index on a tie), searching rings of
+    /// cells outwards until one more ring cannot hold a nearer centroid.
+    fn nearest(&self, elements: &[DesignElement], p: [f64; 3]) -> Option<usize> {
+        let [cx, cy, cz] = self.cell(p);
+        let mut best: Option<(f64, usize)> = None;
+        for ring in 0..=MAX_MIRROR_RINGS {
+            for dx in -ring..=ring {
+                for dy in -ring..=ring {
+                    for dz in -ring..=ring {
+                        if dx.abs().max(dy.abs()).max(dz.abs()) != ring {
+                            continue;
+                        }
+                        let Some(list) = self.cells.get(&[cx + dx, cy + dy, cz + dz]) else { continue };
+                        for &j in list {
+                            let Some(o) = elements.get(j) else { continue };
+                            let d2 = p.iter().zip(&o.centroid).map(|(a, b)| (a - b) * (a - b)).sum::<f64>();
+                            if best.is_none_or(|(bd, bj)| d2 < bd || (d2 == bd && j < bj)) {
+                                best = Some((d2, j));
+                            }
+                        }
+                    }
+                }
+            }
+            // Every centroid outside the searched block lies at least `ring · r` away.
+            if let Some((d2, _)) = best
+                && d2.sqrt() <= ring as f64 * self.r
+            {
+                break;
+            }
+        }
+        best.map(|(_, j)| j)
+    }
+}
+
+/// Per element: the element nearest its centroid mirrored across the mesh's bounding-box
+/// midplane normal to `axis` (itself when nothing is found).
+fn mirror_map(elements: &[DesignElement], grid: &CentroidGrid, points: &[[f64; 3]], axis: usize) -> Vec<usize> {
+    let (lo, hi) = points.iter().filter_map(|p| p.get(axis).copied()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+    let mid = 0.5 * (lo + hi);
+    fieldcraft_parallel::map_grained(elements.len(), GRAIN, |e| {
+        let Some(el) = elements.get(e) else { return e };
+        let mut p = el.centroid;
+        if let Some(c) = p.get_mut(axis) {
+            *c = 2.0 * mid - *c;
+        }
+        if !mid.is_finite() {
+            return e;
+        }
+        grid.nearest(elements, p).unwrap_or(e)
+    })
+}
+
+/// The mirror groups: per element, the lowest element index joined to it through `mirror`
+/// (union–find over the pairs `e – mirror[e]`).
+fn mirror_groups(mirror: &[usize]) -> Vec<usize> {
+    let mut parent: Vec<usize> = (0..mirror.len()).collect();
+    fn root(parent: &mut [usize], mut e: usize) -> usize {
+        let mut r = e;
+        while let Some(&p) = parent.get(r) {
+            if p == r {
+                break;
+            }
+            r = p;
+        }
+        // Path compression.
+        while let Some(&p) = parent.get(e) {
+            if p == r {
+                break;
+            }
+            if let Some(slot) = parent.get_mut(e) {
+                *slot = r;
+            }
+            e = p;
+        }
+        r
+    }
+    for (e, &m) in mirror.iter().enumerate() {
+        if m >= mirror.len() {
+            continue;
+        }
+        let (a, b) = (root(&mut parent, e), root(&mut parent, m));
+        let (lo, hi) = (a.min(b), a.max(b));
+        if let Some(slot) = parent.get_mut(hi) {
+            *slot = lo;
+        }
+    }
+    (0..mirror.len()).map(|e| root(&mut parent, e)).collect()
+}
+
+/// Every mirror group's members that `keep` share one value per unit volume: with `extensive`
+/// (sensitivities, which scale with an element's volume) `x_e ← V_e Σx / ΣV`, otherwise
+/// (densities) the volume-weighted mean `x_e ← Σ V x / ΣV`. Others keep their value.
+fn symmetrize(x: &[f64], groups: &[usize], elements: &[DesignElement], keep: impl Fn(usize) -> bool, extensive: bool) -> Vec<f64> {
+    let mut sum = vec![0.0; x.len()];
+    let mut volume = vec![0.0; x.len()];
+    for (e, (&v, el)) in x.iter().zip(elements).enumerate() {
+        if !keep(e) {
+            continue;
+        }
+        let Some(&g) = groups.get(e) else { continue };
+        if let (Some(s), Some(w)) = (sum.get_mut(g), volume.get_mut(g)) {
+            *s += if extensive { v } else { el.volume * v };
+            *w += el.volume;
+        }
+    }
+    x.iter()
+        .zip(elements)
+        .enumerate()
+        .map(|(e, (&v, el))| {
+            let g = groups.get(e).copied().unwrap_or(e);
+            let (s, w) = (sum.get(g).copied().unwrap_or(0.0), volume.get(g).copied().unwrap_or(0.0));
+            let shared = keep(e) && w > 0.0;
+            if !shared {
+                return v;
+            }
+            if extensive { el.volume * s / w } else { s / w }
+        })
+        .collect()
+}
+
 /// The sensitivity filter's neighbour lists: element `e`'s neighbours `j` (itself included) with
 /// `H_ej = r − |c_e − c_j| > 0`, sorted by `j`, found through a uniform grid of cell size `r`.
 struct Filter {
@@ -479,20 +690,16 @@ struct Filter {
 }
 
 impl Filter {
-    fn new(elements: &[DesignElement], r: f64) -> Result<Self, WorkerError> {
-        let cell = |c: [f64; 3]| c.map(|x| (x / r).floor() as i64);
-        let mut grid: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
-        for (j, e) in elements.iter().enumerate() {
-            grid.entry(cell(e.centroid)).or_default().push(j);
-        }
+    fn new(elements: &[DesignElement], grid: &CentroidGrid) -> Result<Self, WorkerError> {
+        let r = grid.r;
         let lists = fieldcraft_parallel::map_grained(elements.len(), GRAIN, |i| {
             let mut out: Vec<(usize, f64)> = Vec::new();
             let Some(e) = elements.get(i) else { return out };
-            let [cx, cy, cz] = cell(e.centroid);
+            let [cx, cy, cz] = grid.cell(e.centroid);
             for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
-                        let Some(list) = grid.get(&[cx + dx, cy + dy, cz + dz]) else { continue };
+                        let Some(list) = grid.cells.get(&[cx + dx, cy + dy, cz + dz]) else { continue };
                         for &j in list {
                             let Some(o) = elements.get(j) else { continue };
                             let d = e.centroid.iter().zip(&o.centroid).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
@@ -612,20 +819,36 @@ fn solve_design(
     Ok(Solved { u, compliance, energy, factor_entries })
 }
 
+/// The design restrictions of the optimality-criteria update: passive elements held at `ρ = 1`
+/// and optional mirror groups ([`mirror_groups`]).
+struct Restrictions {
+    passive: Vec<bool>,
+    mirror: Option<Vec<usize>>,
+}
+
 /// The optimality-criteria update of `rho` with the filtered sensitivities `dc_hat`: the new
-/// design (meeting the volume target) and its largest density change.
-fn oc_update(elements: &[DesignElement], rho: &[f64], dc_hat: &[f64], target_volume: f64) -> (Vec<f64>, f64) {
+/// design (meeting the volume target, passive elements at `1`, mirror pairs averaged) and its
+/// largest density change.
+fn oc_update(elements: &[DesignElement], rho: &[f64], dc_hat: &[f64], target_volume: f64, restrict: &Restrictions) -> (Vec<f64>, f64) {
     let candidate = |lambda: f64| -> Vec<f64> {
-        elements
+        let raw: Vec<f64> = elements
             .iter()
             .zip(rho.iter().zip(dc_hat))
-            .map(|(e, (&r, &d))| {
+            .enumerate()
+            .map(|(i, (e, (&r, &d)))| {
+                if restrict.passive.get(i).copied().unwrap_or(false) {
+                    return 1.0;
+                }
                 let b = (-d / (lambda * e.volume)).max(0.0);
                 let lo = (r - MOVE_LIMIT).max(RHO_MIN);
                 let hi = (r + MOVE_LIMIT).min(1.0);
                 (r * b.sqrt()).clamp(lo, hi)
             })
-            .collect()
+            .collect();
+        match &restrict.mirror {
+            Some(groups) => symmetrize(&raw, groups, elements, |e| !restrict.passive.get(e).copied().unwrap_or(false), false),
+            None => raw,
+        }
     };
     let volume = |x: &[f64]| elements.iter().zip(x).map(|(e, r)| e.volume * r).sum::<f64>();
     let (mut l1, mut l2) = (0.0_f64, 1e9_f64);
@@ -822,12 +1045,37 @@ pub fn solve_topology_job(
     if !(filter_radius_m.is_finite() && filter_radius_m > 0.0) {
         return Err(WorkerError::MeshQuality("the mesh has no edge length to size the sensitivity filter".into()));
     }
-    let filter = fieldcraft_parallel::with_threads(threads, || Filter::new(&elements, filter_radius_m))?;
+    let grid = CentroidGrid::new(&elements, filter_radius_m);
+    let filter = fieldcraft_parallel::with_threads(threads, || Filter::new(&elements, &grid))?;
     let (p, vf, n_iter) = (settings.penalty, settings.volume_fraction, settings.max_iterations);
     let target_volume = vf * total_volume;
 
-    // Iteration 0: the uniform design at the target volume fraction.
-    let mut rho = vec![vf; elements.len()];
+    // The preserved (passive) elements, unless they would leave the free ones nothing to remove.
+    let mut passive = if settings.preserve_bc_regions {
+        passive_elements(&mesh, &elements, &bc_region_slots(job, &qmesh, &mesh)?)
+    } else {
+        vec![false; elements.len()]
+    };
+    let passive_volume: f64 = elements.iter().zip(&passive).filter(|(_, p)| **p).map(|(e, _)| e.volume).sum();
+    let passive_fraction = passive_volume / total_volume;
+    if passive_fraction > vf - PASSIVE_MARGIN {
+        warnings.push(format!(
+            "The elements touching the supported and loaded faces take {:.0}% of the volume, too much for a {:.0}% target; they are optimized like the rest (refine the mesh to keep them solid)",
+            100.0 * passive_fraction,
+            100.0 * vf
+        ));
+        passive.iter_mut().for_each(|p| *p = false);
+    }
+    let passive_volume: f64 = elements.iter().zip(&passive).filter(|(_, p)| **p).map(|(e, _)| e.volume).sum();
+    let mirror = settings.symmetry_plane.map(|axis| {
+        mirror_groups(&fieldcraft_parallel::with_threads(threads, || mirror_map(&elements, &grid, &qmesh.points, axis.axis())))
+    });
+    let restrict = Restrictions { passive, mirror };
+
+    // Iteration 0: passive elements solid, the free ones uniform so the target volume is met.
+    let free_volume = total_volume - passive_volume;
+    let rho_free = if free_volume > 0.0 { ((target_volume - passive_volume) / free_volume).clamp(RHO_MIN, 1.0) } else { vf };
+    let mut rho: Vec<f64> = restrict.passive.iter().map(|&p| if p { 1.0 } else { rho_free }).collect();
     let progress_at = |k: u32| 0.2 + 0.75 * k as f32 / n_iter.max(1) as f32;
     progress(WireStage::Solving, &format!("topology iteration 0/{n_iter}"), progress_at(0));
     let mut solved = solve_design(&elements, &reduced, &f, &rho, p, &limits, threads)?;
@@ -842,8 +1090,11 @@ pub fn solve_topology_job(
             .zip(&solved.energy)
             .map(|(&r, &w)| -p * r.powf(p - 1.0) * (1.0 - E_MIN_RATIO) * w)
             .collect();
-        let dc_hat = fieldcraft_parallel::with_threads(threads, || filter.apply(&elements, &rho, &dc));
-        let (next, change) = oc_update(&elements, &rho, &dc_hat, target_volume);
+        let mut dc_hat = fieldcraft_parallel::with_threads(threads, || filter.apply(&elements, &rho, &dc));
+        if let Some(m) = &restrict.mirror {
+            dc_hat = symmetrize(&dc_hat, m, &elements, |_| true, true);
+        }
+        let (next, change) = oc_update(&elements, &rho, &dc_hat, target_volume, &restrict);
         rho = next;
         progress(WireStage::Solving, &format!("topology iteration {k}/{n_iter}"), progress_at(k));
         solved = solve_design(&elements, &reduced, &f, &rho, p, &limits, threads)?;
@@ -938,8 +1189,8 @@ mod tests {
 
     fn settings(job: &WireJob) -> TopologySettings {
         match job.analysis {
-            WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations } => {
-                TopologySettings { volume_fraction, penalty, filter_radius_m, max_iterations }
+            WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane } => {
+                TopologySettings { volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane }
             }
             _ => panic!("not a topology job"),
         }
@@ -970,10 +1221,24 @@ mod tests {
         ] {
             assert!(bad.validate().is_err(), "{bad:?} should be refused");
         }
-        assert!(TopologySettings { volume_fraction: 0.95, penalty: 1.0, filter_radius_m: 0.0, max_iterations: 100 }.validate().is_ok());
+        assert!(TopologySettings {
+            volume_fraction: 0.95,
+            penalty: 1.0,
+            filter_radius_m: 0.0,
+            max_iterations: 100,
+            preserve_bc_regions: true,
+            symmetry_plane: None,
+        }.validate().is_ok());
         let job = with_analysis(
             base,
-            WireAnalysisType::TopologyOpt { volume_fraction: 0.99, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 10 },
+            WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.99,
+                penalty: 3.0,
+                filter_radius_m: 0.0,
+                max_iterations: 10,
+                preserve_bc_regions: true,
+                symmetry_plane: None,
+            },
         );
         assert!(refused(&job).contains("volume fraction"));
     }
@@ -1048,7 +1313,14 @@ mod tests {
         let mut job = topology_cantilever_job(true);
         job.mesh.target_size_m = Some(0.01);
         job.export_volume_vtu = true;
-        job.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.5, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 6 };
+        job.analysis = WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.5,
+                penalty: 3.0,
+                filter_radius_m: 0.0,
+                max_iterations: 6,
+                preserve_bc_regions: true,
+                symmetry_plane: None,
+            };
         let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("Tet10 topology solves");
         let t = out.summary.topology.clone().expect("topology summary");
         assert!((t.volume_fraction_achieved - 0.5).abs() < 0.02, "{t:?}");
@@ -1068,7 +1340,14 @@ mod tests {
     fn the_design_is_deterministic() {
         let mut job = topology_cantilever_job(false);
         job.mesh.target_size_m = Some(0.01);
-        job.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 4 };
+        job.analysis = WireAnalysisType::TopologyOpt {
+                volume_fraction: 0.4,
+                penalty: 3.0,
+                filter_radius_m: 0.0,
+                max_iterations: 4,
+                preserve_bc_regions: true,
+                symmetry_plane: None,
+            };
         let mut one = job.clone();
         one.limits.max_threads = Some(1);
         let a = FieldCraftBackend.solve(&one, &mut no_progress()).expect("solves");
@@ -1077,5 +1356,129 @@ mod tests {
         let b = FieldCraftBackend.solve(&many, &mut no_progress()).expect("solves");
         assert_eq!(a.summary.topology, b.summary.topology);
         assert_eq!(a.surface_field.to_bytes().expect("encode"), b.surface_field.to_bytes().expect("encode"));
+    }
+    /// The cantilever at 10 mm with `preserve_bc_regions` and the mirror plane given.
+    fn restricted(symmetry_plane: Option<WireSymmetryAxis>, volume_fraction: f64) -> WireJob {
+        let mut job = topology_cantilever_job(false);
+        job.mesh.target_size_m = Some(0.01);
+        job.analysis = WireAnalysisType::TopologyOpt {
+            volume_fraction,
+            penalty: 3.0,
+            filter_radius_m: 0.0,
+            max_iterations: 12,
+            preserve_bc_regions: true,
+            symmetry_plane,
+        };
+        job
+    }
+
+    /// The clamped `X_MIN` and loaded `X_MAX` faces stay solid: every node on them keeps
+    /// ρ ≥ 0.99 (each touches only passive elements), while the design still meets its volume.
+    #[test]
+    fn supported_and_loaded_faces_stay_solid() {
+        let out = FieldCraftBackend.solve(&restricted(None, 0.45), &mut no_progress()).expect("solves");
+        let t = out.summary.topology.clone().expect("topology summary");
+        assert!((t.volume_fraction_achieved - 0.45).abs() < 0.02, "{t:?}");
+        assert!(t.compliance_final_j < t.compliance_initial_j, "{t:?}");
+        assert!(!out.summary.warnings.iter().any(|w| w.contains("supported and loaded")), "{:?}", out.summary.warnings);
+        let (_, vf) = decoded(&out);
+        let density = vf.field(FIELD_DENSITY).expect("density");
+        let mut on_faces = 0;
+        for (x, rho) in vf.positions_m.iter().zip(&density.values) {
+            if x[0].abs() < 1e-6 || (x[0] - 0.1).abs() < 1e-6 {
+                on_faces += 1;
+                assert!(*rho >= 0.99, "node {x:?} has ρ = {rho}");
+            }
+        }
+        assert!(on_faces >= 8, "{on_faces} nodes on X_MIN and X_MAX");
+        // The free design is not uniformly solid: somewhere it is void.
+        assert!(density.values.iter().any(|v| *v < 0.25));
+    }
+
+    /// When the faces' elements alone would nearly fill the target, they are optimized like the
+    /// rest, with a warning.
+    #[test]
+    fn too_large_a_preserved_region_is_freed_with_a_warning() {
+        let out = FieldCraftBackend.solve(&restricted(None, 0.12), &mut no_progress()).expect("solves");
+        assert!(out.summary.warnings.iter().any(|w| w.contains("supported and loaded")), "{:?}", out.summary.warnings);
+        let t = out.summary.topology.clone().expect("topology summary");
+        assert!((t.volume_fraction_achieved - 0.12).abs() < 0.02, "{t:?}");
+    }
+
+    /// Each element's own density (`Density_elem` of the volume VTU) and its centroid.
+    fn element_densities(job: &WireJob) -> Vec<([f64; 3], f64)> {
+        let mut job = job.clone();
+        job.export_volume_vtu = true;
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("solves");
+        let t = out.summary.topology.clone().expect("topology summary");
+        assert!((t.volume_fraction_achieved - 0.45).abs() < 0.02, "{t:?}");
+        let (_, vf) = decoded(&out);
+        let vtu = out.volume_vtu.expect("volume VTU");
+        let start = vtu.find("Name=\"Density_elem\"").expect("Density_elem");
+        let body = &vtu[start..];
+        let body = &body[body.find('\n').expect("array body") + 1..];
+        let body = &body[..body.find("</DataArray>").expect("array end")];
+        let rho: Vec<f64> = body.split_whitespace().map(|v| v.parse().expect("a number")).collect();
+        assert_eq!(rho.len(), vf.tet_corners.len());
+        vf.tet_corners
+            .iter()
+            .zip(rho)
+            .map(|(t, r)| {
+                let p = t.map(|v| vf.positions_m[v as usize].map(f64::from));
+                ([0, 1, 2].map(|a| p.iter().map(|x| x[a]).sum::<f64>() / 4.0), r)
+            })
+            .collect()
+    }
+
+    /// The mean over the elements of `|ρ_e − ρ_m|`, `m` the element whose centroid lies nearest
+    /// `e`'s mirrored across `y = H / 2`.
+    fn mirror_mismatch(elements: &[([f64; 3], f64)], height: f64) -> f64 {
+        let total: f64 = elements
+            .iter()
+            .map(|(c, rho)| {
+                let m = [c[0], height - c[1], c[2]];
+                let d2 = |x: &[f64; 3]| (0..3).map(|a| (x[a] - m[a]).powi(2)).sum::<f64>();
+                let twin = elements.iter().min_by(|a, b| d2(&a.0).total_cmp(&d2(&b.0))).expect("an element");
+                (rho - twin.1).abs()
+            })
+            .sum();
+        total / elements.len() as f64
+    }
+
+    /// Mirror symmetry about the bounding box's Y midplane: |ρ(y) − ρ(H − y)| < 0.05 on average
+    /// over the elements (exactly 0 up to the single-precision centroids), whereas the free
+    /// design under the downward tip load is not mirror-symmetric on this unsymmetric mesh.
+    #[test]
+    fn a_y_symmetry_plane_mirrors_the_design() {
+        let height = 0.03;
+        let symmetric = mirror_mismatch(&element_densities(&restricted(Some(WireSymmetryAxis::Y), 0.45)), height);
+        let free = mirror_mismatch(&element_densities(&restricted(None, 0.45)), height);
+        println!("mean |ρ(y) − ρ(H − y)|: symmetric {symmetric:.5}, free {free:.5}");
+        assert!(symmetric < 0.05, "symmetric {symmetric}");
+        assert!(symmetric < 0.25 * free, "symmetric {symmetric} against free {free}");
+    }
+
+    /// A non-mutual mirror pairing (0 → 1, 1 → 2, 2 → 1, 3 → 3) groups {0, 1, 2} and {3}; the
+    /// group shares its volume-weighted density (keeping its volume) and its sensitivity per unit
+    /// volume, and a passive member keeps its value.
+    #[test]
+    fn mirror_groups_share_one_density_and_keep_their_volume() {
+        let element = |volume: f64, x: f64| DesignElement { index: 0, dofs: Vec::new(), ke: Vec::new(), volume, centroid: [x, 0.0, 0.0], scatter: Vec::new() };
+        let elements = vec![element(1.0, 0.0), element(2.0, 1.0), element(1.0, 2.0), element(1.0, 3.0)];
+        let groups = mirror_groups(&[1, 2, 1, 3]);
+        assert_eq!(groups, vec![0, 0, 0, 3]);
+        let rho = symmetrize(&[0.2, 0.5, 0.8, 0.3], &groups, &elements, |_| true, false);
+        let shared = (0.2 + 2.0 * 0.5 + 0.8) / 4.0;
+        for r in &rho[..3] {
+            assert!((r - shared).abs() < 1e-15, "{rho:?}");
+        }
+        assert_eq!(rho[3], 0.3);
+        let volume = |x: &[f64]| x.iter().zip(&elements).map(|(r, e)| r * e.volume).sum::<f64>();
+        assert!((volume(&rho) - volume(&[0.2, 0.5, 0.8, 0.3])).abs() < 1e-15);
+        let dc = symmetrize(&[-1.0, -4.0, -3.0, -2.0], &groups, &elements, |_| true, true);
+        assert!(dc[..3].iter().zip(&elements).all(|(d, e)| (d / e.volume + 2.0).abs() < 1e-15), "{dc:?}");
+        let held = symmetrize(&[1.0, 0.5, 0.8, 0.3], &groups, &elements, |e| e != 0, false);
+        assert_eq!(held[0], 1.0);
+        assert!((held[1] - 0.6).abs() < 1e-15 && (held[2] - 0.6).abs() < 1e-15, "{held:?}");
     }
 }

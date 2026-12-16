@@ -726,8 +726,15 @@ impl FieldCraftBackend {
                 let settings = harmonic::HarmonicSettings { start_hz, stop_hz, points, damping_ratio, log_spacing };
                 harmonic::solve_harmonic_job(job, prepared, &settings, progress)
             }
-            WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations } => {
-                let settings = topology::TopologySettings { volume_fraction, penalty, filter_radius_m, max_iterations };
+            WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane } => {
+                let settings = topology::TopologySettings {
+                volume_fraction,
+                penalty,
+                filter_radius_m,
+                max_iterations,
+                preserve_bc_regions,
+                symmetry_plane,
+            };
                 topology::solve_topology_job(job, prepared, &settings, progress)
             }
             WireAnalysisType::DropTest { .. } => drop_test::solve_drop_test_job(job, prepared, None, progress),
@@ -850,9 +857,16 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
             harmonic::validate_harmonic_job(job, &asm, &settings)?;
             vec![(HARMONIC_STEP, settings.procedure())]
         }
-        WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations } => {
+        WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane } => {
             // A linear static model: the optimizer re-scales its element stiffnesses itself.
-            let settings = topology::TopologySettings { volume_fraction, penalty, filter_radius_m, max_iterations };
+            let settings = topology::TopologySettings {
+                volume_fraction,
+                penalty,
+                filter_radius_m,
+                max_iterations,
+                preserve_bc_regions,
+                symmetry_plane,
+            };
             topology::validate_topology_job(job, &asm, &settings)?;
             vec![(STATIC_STEP, Procedure::Static {})]
         }
