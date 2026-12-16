@@ -139,6 +139,7 @@ fn golden_bundle() -> GoldenBundle {
         harmonic: None,
         fatigue: None,
         volume_field_file: None,
+        topology: None,
     };
     let error = WireError {
         protocol_version: PROTOCOL_VERSION,
@@ -912,4 +913,60 @@ fn phase_5c_fatigue_and_shell_round_trip() {
     assert_eq!(v["volume_field_file"], "volume_field.bin");
     assert_eq!(v["fatigue"]["infinite_life"], false);
     assert_eq!((FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_SF), ("fatigue_log_life", "fatigue_damage", "fatigue_sf"));
+}
+
+/// Phase 5D additions: the topology optimization study takes its defaults, round-trips byte for
+/// byte, and its summary block stays out of older summaries.
+#[test]
+fn phase_5d_topology_round_trip() {
+    let base = golden_bundle();
+    let v = serde_json::to_value(&base.summary).expect("summary");
+    assert!(!v.as_object().expect("summary object").contains_key("topology"));
+
+    // Defaults: 40 % kept volume, p = 3, an auto filter radius and 25 iterations.
+    let bare: WireAnalysisType = serde_json::from_value(serde_json::json!({ "kind": "topology_opt" })).expect("bare topology");
+    assert_eq!(
+        bare,
+        WireAnalysisType::TopologyOpt { volume_fraction: 0.40, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 25 }
+    );
+    assert_eq!(bare, WireAnalysisType::topology_default());
+    assert!(bare.is_topology() && bare.uses_structural() && !bare.is_static());
+
+    let mut job = base.job.clone();
+    job.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.45, penalty: 3.0, filter_radius_m: 0.004, max_iterations: 20 };
+    let text = serde_json::to_string_pretty(&job).expect("job");
+    let parsed: WireJob = serde_json::from_str(&text).expect("job parses");
+    assert_eq!(parsed, job);
+    assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(v["analysis"]["kind"], "topology_opt");
+    assert_eq!(v["analysis"]["volume_fraction"], 0.45);
+    assert_eq!(v["analysis"]["max_iterations"], 20);
+
+    let mut summary = base.summary;
+    summary.topology = Some(WireTopologySummary {
+        volume_fraction_target: 0.45,
+        volume_fraction_achieved: 0.4499,
+        penalty: 3.0,
+        filter_radius_m: 0.0081,
+        compliance_initial_j: 2.5e-2,
+        compliance_final_j: 1.1e-2,
+        iterations: 20,
+        converged: false,
+        compliance_history_j: vec![2.5e-2, 1.8e-2, 1.1e-2],
+    });
+    let text = serde_json::to_string_pretty(&summary).expect("summary");
+    let parsed: WireResultSummary = serde_json::from_str(&text).expect("summary parses");
+    assert_eq!(parsed, summary);
+    assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(v["topology"]["iterations"], 20);
+    assert_eq!(v["topology"]["compliance_history_j"].as_array().map(Vec::len), Some(3));
+
+    // An empty history is left out and comes back empty.
+    let bare = WireTopologySummary { compliance_history_j: Vec::new(), ..summary.topology.clone().expect("topology") };
+    let v = serde_json::to_value(&bare).expect("bare summary");
+    assert!(!v.as_object().expect("object").contains_key("compliance_history_j"));
+    assert_eq!(serde_json::from_value::<WireTopologySummary>(v).expect("parses"), bare);
+    assert_eq!(FIELD_DENSITY, "density");
 }

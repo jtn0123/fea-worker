@@ -1,0 +1,1081 @@
+//! Phase 5D SIMP topology optimization (light-weighting).
+//!
+//! The classical minimum-compliance problem: find element densities `0 < ρ_e ≤ 1` that make the
+//! part as stiff as possible (smallest compliance `C = fᵀu`) while keeping only a fraction of its
+//! volume, `Σ ρ_e V_e ≤ v* Σ V_e`. Following M. P. Bendsøe and O. Sigmund, *Topology
+//! Optimization: Theory, Methods and Applications*, Springer 2003 (§1.2–1.5):
+//!
+//! - **SIMP** (solid isotropic material with penalization): element `e`'s stiffness is
+//!   `E(ρ_e) = E_min + ρ_e^p (E_0 − E_min)` with `E_min = 10⁻³ E_0`, so its matrix is
+//!   `s_e K_e⁰` with `s_e = E(ρ_e) / E_0` and `K_e⁰` the unit-density stiffness.
+//! - **Sensitivity**: `∂C/∂ρ_e = −p ρ_e^(p−1) (1 − 10⁻³) u_eᵀ K_e⁰ u_e`.
+//! - **Mesh-independence filter** (Sigmund): the sensitivity *densities* `∂C/∂ρ_j / V_j` are
+//!   averaged over the elements whose centroids lie within `r_min` with the linear weights
+//!   `H_ej = max(0, r_min − |c_e − c_j|)`:
+//!   `dĉ_e = V_e Σ_j H_ej ρ_j (∂C/∂ρ_j / V_j) / (max(ρ_e, 10⁻³) Σ_j H_ej)`. On a uniform mesh this
+//!   is exactly the textbook filter; dividing by `V_j` keeps it consistent on graded tetrahedral
+//!   meshes. `r_min` defaults to `1.8 h̄`, `h̄` the mean element size `V_e^(1/3)`.
+//! - **Optimality criteria** update with move limit `0.2`:
+//!   `ρ_e ← clamp(ρ_e √(−dĉ_e / (λ V_e)), max(ρ_e − 0.2, 10⁻³), min(ρ_e + 0.2, 1))`, the Lagrange
+//!   multiplier `λ` found by bisection so the kept volume meets the target.
+//!
+//! The volume mesh, the load vector, every element's `K_e⁰`, volume and centroid, the reduced
+//! (free degree of freedom) sparse pattern with a nested-dissection order, and the filter's
+//! neighbour lists are built once; each iteration only re-scales the element matrices into that
+//! pattern, factors it with FieldCraft's supernodal Cholesky and solves. Every sum runs in a fixed
+//! order, so the result is the same bit for bit on any number of threads.
+//!
+//! Outputs: a multi-frame `FXSF` surface field (up to [`MAX_FRAMES`] evenly spaced iterations,
+//! always the first and the final one, labelled `"iter k"` and `"final"`) carrying
+//! [`FIELD_DENSITY`] (node-averaged, volume-weighted density), `disp_mag` and `von_mises_avg`
+//! (the density-scaled stress `s_e σ⁰`), the `FXVF` section-cut field of the final design with the
+//! same fields, and optionally the volume VTU with `Density` point and `Density_elem` cell data.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use fieldcraft_fem::DofKind;
+use fieldcraft_fem::element::extrapolation;
+use fieldcraft_mesh::tet::QualityMesh;
+use fieldcraft_solver::cholesky::{Factor, FactorError, UpperColumns};
+use fieldcraft_solver::sparse::{Csr, NodeGraph};
+use fieldcraft_solver::system::{Kernel, Mesh};
+use fieldcraft_solver::{ElementStress, Limits, StaticResult, Stats};
+use fx_sim_wire::{
+    FIELD_DENSITY, FieldLocation, SurfaceFrame, WireConstraint, WireJob, WireLoad, WireStage, WireTopologySummary,
+};
+
+use crate::assembly::Assembly;
+use crate::errors::WorkerError;
+use crate::{
+    Prepared, ProgressSink, STATIC_STEP, SolveOutput, SurfaceMesh, Timing, active_constraints, active_loads, scalar_field,
+    solver_limits, static_frame, static_results, supports, validate_job, volume_field, vtu,
+};
+
+/// Owner of the study's errors.
+pub const OWNER: &str = "topology optimization";
+/// `E_min / E_0`: the stiffness ratio of a void element, keeping the matrix positive definite.
+const E_MIN_RATIO: f64 = 1e-3;
+/// Largest density change of one element in one optimality-criteria update.
+const MOVE_LIMIT: f64 = 0.2;
+/// Lowest density an element can take.
+const RHO_MIN: f64 = 1e-3;
+/// The design has converged when no density changes by more than this in one update...
+const CHANGE_TOLERANCE: f64 = 0.01;
+/// ...after at least this many updates.
+const MIN_ITERATIONS: u32 = 3;
+/// Most surface frames (iteration snapshots) the result carries.
+pub const MAX_FRAMES: usize = 10;
+/// The automatic filter radius as a multiple of the mean element size `h = V_e^(1/3)`.
+///
+/// `h` is the tetrahedral counterpart of the element width of the textbook filter radius
+/// (`r_min ≈ 1.5–3` elements on a grid): neighbouring tetrahedron centroids lie about `0.4 ×`
+/// an edge apart, so a radius in edge lengths would reach over four or five element layers and
+/// blur a coarse mesh's design grey. For a regular tetrahedron `h ≈ 0.49 ×` its edge.
+const FILTER_SIZE_FACTOR: f64 = 1.8;
+/// Relative width of the Lagrange multiplier bracket at which the bisection stops.
+const BISECTION_TOLERANCE: f64 = 1e-6;
+/// Most bisection (and bracket-growing) steps of one update.
+const MAX_BISECTIONS: usize = 200;
+/// Most element-matrix entries kept in memory (8 bytes each, plus a 4-byte scatter slot).
+const MAX_ELEMENT_ENTRIES: usize = 50_000_000;
+/// Most filter neighbour pairs kept in memory.
+const MAX_FILTER_PAIRS: usize = 100_000_000;
+/// Elements per parallel task.
+const GRAIN: usize = 64;
+/// A scatter slot of an entry that couples a prescribed degree of freedom.
+const NOT_FREE: u32 = u32::MAX;
+/// `|n_k|` above which a symmetry plane normal is taken as the axis `k`.
+const AXIS_ALIGNED: f64 = 1.0 - 1e-9;
+
+/// The settings of a topology optimization study.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TopologySettings {
+    pub volume_fraction: f64,
+    pub penalty: f64,
+    pub filter_radius_m: f64,
+    pub max_iterations: u32,
+}
+
+impl TopologySettings {
+    /// Checks the settings' ranges.
+    pub fn validate(&self) -> Result<(), WorkerError> {
+        let bad = |message: String, hint: &str| Err(WorkerError::invalid_hint(Some(OWNER), message, hint));
+        if !(self.volume_fraction.is_finite() && self.volume_fraction > 0.05 && self.volume_fraction <= 0.95) {
+            return bad(
+                format!("the target volume fraction must lie in (0.05, 0.95], got {}", self.volume_fraction),
+                "Keep between 5% and 95% of the part's volume (0.40 keeps 40%).",
+            );
+        }
+        if !(self.penalty.is_finite() && (1.0..=5.0).contains(&self.penalty)) {
+            return bad(
+                format!("the SIMP penalty must lie in [1, 5], got {}", self.penalty),
+                "Use a penalty of 3, the usual choice.",
+            );
+        }
+        if !(self.filter_radius_m.is_finite() && self.filter_radius_m >= 0.0) {
+            return bad(
+                format!("the filter radius must be a finite length of 0 m or more, got {}", self.filter_radius_m),
+                "Give the filter radius in metres, or 0 to pick it from the mesh size.",
+            );
+        }
+        if !(1..=100).contains(&self.max_iterations) {
+            return bad(
+                format!("the iteration limit must lie in 1..=100, got {}", self.max_iterations),
+                "Use 25 iterations, the default.",
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The checks of a topology optimization study before meshing: its settings, a single solid
+/// body, at least one load and support, loads that do not depend on the design (no gravity or
+/// spin) and supports that hold fixed directions, then every static study's checks.
+pub fn validate_topology_job(job: &WireJob, asm: &Assembly<'_>, settings: &TopologySettings) -> Result<(), WorkerError> {
+    settings.validate()?;
+    if asm.is_multi() || !job.ties.is_empty() {
+        return Err(WorkerError::invalid_hint(
+            Some(OWNER),
+            "topology optimization works on a single solid body, not on an assembly",
+            "Optimize one body on its own; hold it where it meets the other parts.",
+        ));
+    }
+    validate_job(job, asm)?;
+    let loads = active_loads(job);
+    if loads.is_empty() {
+        return Err(WorkerError::invalid_hint(
+            Some(OWNER),
+            "a topology optimization needs at least one load",
+            "Add the forces or pressures the part must carry.",
+        ));
+    }
+    for l in loads {
+        if matches!(l, WireLoad::Gravity { .. } | WireLoad::Centrifugal { .. }) {
+            return Err(WorkerError::invalid_hint(
+                Some(l.name()),
+                "gravity and spin loads change with the design and cannot drive a topology optimization yet",
+                "Remove the gravity or centrifugal load, or replace it with forces on faces.",
+            ));
+        }
+    }
+    let constraints = active_constraints(job);
+    if constraints.is_empty() {
+        return Err(WorkerError::invalid_hint(
+            Some(OWNER),
+            "a topology optimization needs at least one support",
+            "Add the supports that hold the part.",
+        ));
+    }
+    for c in constraints {
+        match c {
+            WireConstraint::Fixed { .. } | WireConstraint::Symmetry { .. } => {}
+            WireConstraint::Displacement { values_m, .. } => {
+                if values_m.iter().flatten().any(|v| *v != 0.0) {
+                    return Err(WorkerError::invalid_hint(
+                        Some(c.name()),
+                        "a topology optimization holds supports in place; prescribed displacements must be zero",
+                        "Set the prescribed displacements to 0, or replace them with forces.",
+                    ));
+                }
+            }
+            WireConstraint::Frictionless { .. } | WireConstraint::Cylindrical { .. } | WireConstraint::Temperature { .. } => {
+                return Err(WorkerError::invalid_hint(
+                    Some(c.name()),
+                    "a topology optimization supports fixed, displacement (zero) and symmetry supports only",
+                    "Replace the frictionless or cylindrical support with a fixed or displacement support.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One element of the optimization: its global degrees of freedom, unit-density stiffness,
+/// volume, centroid and where each matrix entry lands in the reduced matrix.
+struct DesignElement {
+    /// Index of the element in [`Mesh::elements`] (label order).
+    index: usize,
+    dofs: Vec<usize>,
+    /// `K_e⁰`, `n × n` row-major.
+    ke: Vec<f64>,
+    volume: f64,
+    centroid: [f64; 3],
+    /// Per `ke` entry: its position in the reduced matrix values, or [`NOT_FREE`].
+    scatter: Vec<u32>,
+}
+
+/// The reduced (free degree of freedom) system's fixed structure.
+struct Reduced {
+    /// Free equation of each degree of freedom (`usize::MAX` when prescribed).
+    eq_of_dof: Vec<usize>,
+    neq: usize,
+    pattern: Csr,
+}
+
+/// One kept iteration: its design and displacements.
+struct Snapshot {
+    iteration: u32,
+    rho: Vec<f64>,
+    u: Vec<f64>,
+}
+
+/// At most [`MAX_FRAMES`] − 1 evenly spaced iterations (every `stride`-th, the stride doubling
+/// whenever the list fills up), iteration 0 always among them.
+struct Snapshots {
+    stride: u32,
+    kept: Vec<Snapshot>,
+}
+
+impl Snapshots {
+    fn offer(&mut self, iteration: u32, rho: &[f64], u: &[f64]) {
+        if !iteration.is_multiple_of(self.stride) {
+            return;
+        }
+        self.kept.push(Snapshot { iteration, rho: rho.to_vec(), u: u.to_vec() });
+        if self.kept.len() > MAX_FRAMES - 1 {
+            self.stride = self.stride.saturating_mul(2);
+            let stride = self.stride;
+            self.kept.retain(|s| s.iteration.is_multiple_of(stride));
+        }
+    }
+}
+
+/// `E(ρ) / E_0`.
+fn stiffness_scale(rho: f64, penalty: f64) -> f64 {
+    E_MIN_RATIO + rho.powf(penalty) * (1.0 - E_MIN_RATIO)
+}
+
+fn element_error(label: u32, e: fieldcraft_fem::Error) -> WorkerError {
+    WorkerError::Solver(fieldcraft_solver::Error::element(label, e))
+}
+
+fn limit(message: String) -> WorkerError {
+    WorkerError::Solver(fieldcraft_solver::Error::Limit(message))
+}
+
+fn factor_error(e: FactorError) -> WorkerError {
+    match e {
+        FactorError::NotPositiveDefinite { .. } | FactorError::Singular { .. } => {
+            WorkerError::Solver(fieldcraft_solver::Error::Singular(
+                "the stiffness matrix of the design is singular; check that the supports hold the part".into(),
+            ))
+        }
+        FactorError::TooLarge { entries, limit: max } => {
+            limit(format!("the factorization needs {entries} entries; the limit is {max} entries (refine less or raise max_factor_entries)"))
+        }
+        FactorError::OutOfMemory { entries } => limit(format!("the memory for a factor of {entries} entries could not be had")),
+        FactorError::Cancelled => WorkerError::Cancelled,
+        FactorError::Internal(m) => WorkerError::Internal(format!("factorization: {m}")),
+    }
+}
+
+/// The 0-based mesh nodes on each global B-rep face of the volume mesh.
+fn face_nodes(qmesh: &QualityMesh) -> Result<BTreeMap<u32, Vec<u32>>, WorkerError> {
+    let kind_faces = qmesh.kind.faces();
+    let mut out: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for b in &qmesh.boundary {
+        let Some(ef) = b.element_face() else { continue };
+        let (Some(conn), Some(slots)) = (qmesh.elements.get(b.tet as usize), kind_faces.get(usize::from(ef).wrapping_sub(1))) else {
+            return Err(WorkerError::Internal(format!("boundary face {ef} of element {} is outside the mesh", b.tet + 1)));
+        };
+        let list = out.entry(b.face).or_default();
+        for &slot in *slots {
+            list.push(conn.get(slot).copied().ok_or_else(|| WorkerError::Internal(format!("element {} has no node slot {slot}", b.tet + 1)))?);
+        }
+    }
+    for list in out.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
+    Ok(out)
+}
+
+/// Which degrees of freedom the supports hold (`true` = prescribed to zero).
+fn prescribed_dofs(job: &WireJob, qmesh: &QualityMesh, mesh: &Mesh) -> Result<Vec<bool>, WorkerError> {
+    let asm = Assembly::new(job);
+    let by_face = face_nodes(qmesh)?;
+    let mut fixed = vec![false; mesh.dofs()];
+    const KINDS: [DofKind; 3] = [DofKind::Ux, DofKind::Uy, DofKind::Uz];
+    for c in active_constraints(job) {
+        let name = c.name();
+        let fids = asm.resolve(name, &c.resolved_face_refs())?;
+        let held: [bool; 3] = match c {
+            WireConstraint::Fixed { .. } => [true; 3],
+            WireConstraint::Displacement { values_m, .. } => values_m.map(|v| v.is_some()),
+            WireConstraint::Symmetry { normal, .. } => {
+                let n = supports::symmetry_normal(&asm.geometry, name, &fids, *normal)?;
+                let axis = n.iter().position(|c| c.abs() >= AXIS_ALIGNED).ok_or_else(|| {
+                    WorkerError::invalid_hint(
+                        Some(name),
+                        "a topology optimization takes symmetry planes normal to X, Y or Z only",
+                        "Align the symmetry plane with a coordinate plane, or model the whole part.",
+                    )
+                })?;
+                [axis == 0, axis == 1, axis == 2]
+            }
+            WireConstraint::Frictionless { .. } | WireConstraint::Cylindrical { .. } | WireConstraint::Temperature { .. } => {
+                return Err(WorkerError::invalid(Some(name), "this support cannot hold a topology optimization"));
+            }
+        };
+        for fid in fids {
+            let nodes = by_face.get(&fid).ok_or_else(|| WorkerError::EmptyBoundaryFace { owner: name.to_string(), face: asm.face_label(fid) })?;
+            for &n in nodes {
+                let slot = mesh.node(n + 1).ok_or_else(|| WorkerError::Internal(format!("mesh node {n} has no solver node")))?;
+                for (kind, _) in KINDS.iter().zip(held).filter(|(_, h)| *h) {
+                    let dof = mesh.dof(slot, *kind)?;
+                    if let Some(f) = fixed.get_mut(dof) {
+                        *f = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok(fixed)
+}
+
+/// The free equations in nested-dissection order and the reduced matrix pattern (both triangles,
+/// sorted columns).
+fn reduced_pattern(mesh: &Mesh, fixed: &[bool]) -> Result<Reduced, WorkerError> {
+    let nodes = mesh.labels.len();
+    let graph = NodeGraph::new(nodes, mesh.elements.iter().map(|e| e.nodes.as_slice()));
+    let order = fieldcraft_solver::ordering::fill_reducing_order(&mesh.xyz, &graph.adjacency);
+    const KINDS: [DofKind; 3] = [DofKind::Ux, DofKind::Uy, DofKind::Uz];
+    let mut eq_of_dof = vec![usize::MAX; mesh.dofs()];
+    let mut neq = 0usize;
+    for &node in &order {
+        for kind in KINDS {
+            let dof = mesh.dof(node, kind)?;
+            if !fixed.get(dof).copied().unwrap_or(true)
+                && let Some(slot) = eq_of_dof.get_mut(dof)
+            {
+                *slot = neq;
+                neq += 1;
+            }
+        }
+    }
+    if neq == 0 {
+        return Err(WorkerError::invalid(Some(OWNER), "every degree of freedom is held; there is nothing to optimize"));
+    }
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new(); neq];
+    for (a, adjacent) in graph.adjacency.iter().enumerate() {
+        let mut cols = Vec::with_capacity(adjacent.len() * 3);
+        for &b in adjacent {
+            for kind in KINDS {
+                let eq = eq_of_dof.get(mesh.dof(b, kind)?).copied().unwrap_or(usize::MAX);
+                if eq != usize::MAX {
+                    cols.push(eq);
+                }
+            }
+        }
+        cols.sort_unstable();
+        for kind in KINDS {
+            let eq = eq_of_dof.get(mesh.dof(a, kind)?).copied().unwrap_or(usize::MAX);
+            if let Some(row) = rows.get_mut(eq) {
+                row.clone_from(&cols);
+            }
+        }
+    }
+    let mut ptr = Vec::with_capacity(neq + 1);
+    ptr.push(0usize);
+    let mut idx = Vec::new();
+    for row in rows {
+        idx.extend_from_slice(&row);
+        ptr.push(idx.len());
+    }
+    if idx.len() >= NOT_FREE as usize {
+        return Err(limit(format!("the stiffness matrix has {} entries, more than a topology optimization handles", idx.len())));
+    }
+    let val = vec![0.0; idx.len()];
+    Ok(Reduced { eq_of_dof, neq, pattern: Csr { n: neq, ptr, idx, val } })
+}
+
+/// Every element's unit-density stiffness, volume, centroid and scatter slots.
+fn design_elements(mesh: &Mesh, reduced: &Reduced) -> Result<Vec<DesignElement>, WorkerError> {
+    let entries: usize = mesh.elements.iter().map(|e| (3 * e.nodes.len()).pow(2)).sum();
+    if entries > MAX_ELEMENT_ENTRIES {
+        return Err(limit(format!(
+            "the element matrices hold {entries} numbers (limit {MAX_ELEMENT_ENTRIES}); use a coarser mesh or linear elements for the topology optimization"
+        )));
+    }
+    let pattern = &reduced.pattern;
+    let position = |i: usize, j: usize| -> u32 {
+        let (Some(&ei), Some(&ej)) = (reduced.eq_of_dof.get(i), reduced.eq_of_dof.get(j)) else { return NOT_FREE };
+        if ei == usize::MAX || ej == usize::MAX {
+            return NOT_FREE;
+        }
+        let (a, b) = (pattern.ptr.get(ei).copied().unwrap_or(0), pattern.ptr.get(ei + 1).copied().unwrap_or(0));
+        pattern
+            .idx
+            .get(a..b)
+            .and_then(|cols| cols.binary_search(&ej).ok())
+            .and_then(|k| u32::try_from(a + k).ok())
+            .unwrap_or(NOT_FREE)
+    };
+    const KINDS: [DofKind; 3] = [DofKind::Ux, DofKind::Uy, DofKind::Uz];
+    let built = fieldcraft_parallel::map_grained(mesh.elements.len(), GRAIN, |index| -> Result<DesignElement, WorkerError> {
+        let e = mesh.elements.get(index).ok_or_else(|| WorkerError::Internal("element index".into()))?;
+        let kernel = e.kernel()?;
+        let Kernel::Solid(solid) = &kernel else {
+            return Err(WorkerError::invalid(Some(OWNER), format!("element {} is not a solid", e.label)));
+        };
+        let k = kernel.stiffness(&e.d).map_err(|err| element_error(e.label, err))?;
+        let volume = solid.volume().map_err(|err| element_error(e.label, err))?;
+        let n = 3 * e.nodes.len();
+        if k.n != n || k.data.len() != n * n {
+            return Err(WorkerError::Internal(format!("element {} has a {}×{} stiffness for {n} unknowns", e.label, k.n, k.n)));
+        }
+        let mut dofs = Vec::with_capacity(n);
+        for &node in &e.nodes {
+            for kind in KINDS {
+                dofs.push(mesh.dof(node, kind)?);
+            }
+        }
+        let corners = e.xyz.get(..4).ok_or_else(|| WorkerError::Internal(format!("element {} has fewer than four nodes", e.label)))?;
+        let mut centroid = [0.0; 3];
+        for p in corners {
+            for (c, x) in centroid.iter_mut().zip(p) {
+                *c += x / 4.0;
+            }
+        }
+        let mut scatter = Vec::with_capacity(n * n);
+        for &di in &dofs {
+            for &dj in &dofs {
+                scatter.push(position(di, dj));
+            }
+        }
+        if !(volume.is_finite() && volume > 0.0) {
+            return Err(WorkerError::MeshQuality(format!("element {} has volume {volume}", e.label)));
+        }
+        Ok(DesignElement { index, dofs, ke: k.data, volume, centroid, scatter })
+    });
+    built.into_iter().collect()
+}
+
+/// The mean element size `h = V_e^(1/3)` of the mesh.
+fn mean_element_size(elements: &[DesignElement]) -> f64 {
+    if elements.is_empty() {
+        return 0.0;
+    }
+    elements.iter().map(|e| e.volume.cbrt()).sum::<f64>() / elements.len() as f64
+}
+
+/// The sensitivity filter's neighbour lists: element `e`'s neighbours `j` (itself included) with
+/// `H_ej = r − |c_e − c_j| > 0`, sorted by `j`, found through a uniform grid of cell size `r`.
+struct Filter {
+    ptr: Vec<usize>,
+    idx: Vec<usize>,
+    weight: Vec<f64>,
+}
+
+impl Filter {
+    fn new(elements: &[DesignElement], r: f64) -> Result<Self, WorkerError> {
+        let cell = |c: [f64; 3]| c.map(|x| (x / r).floor() as i64);
+        let mut grid: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
+        for (j, e) in elements.iter().enumerate() {
+            grid.entry(cell(e.centroid)).or_default().push(j);
+        }
+        let lists = fieldcraft_parallel::map_grained(elements.len(), GRAIN, |i| {
+            let mut out: Vec<(usize, f64)> = Vec::new();
+            let Some(e) = elements.get(i) else { return out };
+            let [cx, cy, cz] = cell(e.centroid);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let Some(list) = grid.get(&[cx + dx, cy + dy, cz + dz]) else { continue };
+                        for &j in list {
+                            let Some(o) = elements.get(j) else { continue };
+                            let d = e.centroid.iter().zip(&o.centroid).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
+                            let w = r - d;
+                            if w > 0.0 {
+                                out.push((j, w));
+                            }
+                        }
+                    }
+                }
+            }
+            out.sort_by_key(|(j, _)| *j);
+            out
+        });
+        let pairs: usize = lists.iter().map(Vec::len).sum();
+        if pairs > MAX_FILTER_PAIRS {
+            return Err(limit(format!(
+                "the sensitivity filter links {pairs} element pairs (limit {MAX_FILTER_PAIRS}); use a smaller filter radius"
+            )));
+        }
+        let mut f = Filter { ptr: Vec::with_capacity(elements.len() + 1), idx: Vec::with_capacity(pairs), weight: Vec::with_capacity(pairs) };
+        f.ptr.push(0);
+        for list in lists {
+            for (j, w) in list {
+                f.idx.push(j);
+                f.weight.push(w);
+            }
+            f.ptr.push(f.idx.len());
+        }
+        Ok(f)
+    }
+
+    /// The filtered sensitivities `dĉ` of `dc` at the design `rho` (see the module docs).
+    fn apply(&self, elements: &[DesignElement], rho: &[f64], dc: &[f64]) -> Vec<f64> {
+        fieldcraft_parallel::map_grained(elements.len(), GRAIN, |e| {
+            let (a, b) = (self.ptr.get(e).copied().unwrap_or(0), self.ptr.get(e + 1).copied().unwrap_or(0));
+            let (mut num, mut den) = (0.0, 0.0);
+            for (&j, &w) in self.idx.get(a..b).unwrap_or_default().iter().zip(self.weight.get(a..b).unwrap_or_default()) {
+                let (rj, dj, vj) = (
+                    rho.get(j).copied().unwrap_or(0.0),
+                    dc.get(j).copied().unwrap_or(0.0),
+                    elements.get(j).map_or(1.0, |o| o.volume),
+                );
+                num += w * rj * dj / vj;
+                den += w;
+            }
+            let (re, ve) = (rho.get(e).copied().unwrap_or(1.0), elements.get(e).map_or(1.0, |o| o.volume));
+            if den > 0.0 { ve * num / (re.max(RHO_MIN) * den) } else { dc.get(e).copied().unwrap_or(0.0) }
+        })
+    }
+}
+
+/// What one solve of a design gives.
+struct Solved {
+    /// Displacements of every degree of freedom (zero where prescribed).
+    u: Vec<f64>,
+    /// `fᵀu`.
+    compliance: f64,
+    /// `u_eᵀ K_e⁰ u_e` per element.
+    energy: Vec<f64>,
+    factor_entries: usize,
+}
+
+/// Assembles `Σ s_e K_e⁰` into the reduced pattern, factors it and solves for the load.
+fn solve_design(
+    elements: &[DesignElement],
+    reduced: &Reduced,
+    f: &[f64],
+    rho: &[f64],
+    penalty: f64,
+    limits: &Limits,
+    threads: usize,
+) -> Result<Solved, WorkerError> {
+    fieldcraft_model::progress::check()?;
+    let mut k = reduced.pattern.clone();
+    k.val.iter_mut().for_each(|v| *v = 0.0);
+    for (e, &r) in elements.iter().zip(rho) {
+        let s = stiffness_scale(r, penalty);
+        for (&slot, &kij) in e.scatter.iter().zip(&e.ke) {
+            if slot != NOT_FREE
+                && let Some(v) = k.val.get_mut(slot as usize)
+            {
+                *v += s * kij;
+            }
+        }
+    }
+    let mut q = vec![0.0; reduced.neq];
+    for (dof, &eq) in reduced.eq_of_dof.iter().enumerate() {
+        if let Some(slot) = q.get_mut(eq) {
+            *slot = f.get(dof).copied().unwrap_or(0.0);
+        }
+    }
+    let factor_entries = fieldcraft_parallel::with_threads(threads, || -> Result<usize, WorkerError> {
+        let upper = UpperColumns::from_symmetric(&k);
+        let factor = Factor::new(&upper, limits.max_factor_entries).map_err(factor_error)?;
+        factor.solve(&mut q)?;
+        Ok(factor.entries())
+    })?;
+    if q.iter().any(|x| !x.is_finite()) {
+        return Err(WorkerError::Solver(fieldcraft_solver::Error::Singular("the design's solution is not finite".into())));
+    }
+    let u: Vec<f64> = reduced.eq_of_dof.iter().map(|&eq| q.get(eq).copied().unwrap_or(0.0)).collect();
+    let compliance = f.iter().zip(&u).map(|(a, b)| a * b).sum();
+    let energy = fieldcraft_parallel::with_threads(threads, || {
+        fieldcraft_parallel::map_grained(elements.len(), GRAIN, |i| {
+            let Some(e) = elements.get(i) else { return 0.0 };
+            let ue: Vec<f64> = e.dofs.iter().map(|&d| u.get(d).copied().unwrap_or(0.0)).collect();
+            let n = ue.len();
+            let mut w = 0.0;
+            for (a, ua) in ue.iter().enumerate() {
+                let row = e.ke.get(a * n..(a + 1) * n).unwrap_or_default();
+                w += ua * row.iter().zip(&ue).map(|(kab, ub)| kab * ub).sum::<f64>();
+            }
+            w
+        })
+    });
+    Ok(Solved { u, compliance, energy, factor_entries })
+}
+
+/// The optimality-criteria update of `rho` with the filtered sensitivities `dc_hat`: the new
+/// design (meeting the volume target) and its largest density change.
+fn oc_update(elements: &[DesignElement], rho: &[f64], dc_hat: &[f64], target_volume: f64) -> (Vec<f64>, f64) {
+    let candidate = |lambda: f64| -> Vec<f64> {
+        elements
+            .iter()
+            .zip(rho.iter().zip(dc_hat))
+            .map(|(e, (&r, &d))| {
+                let b = (-d / (lambda * e.volume)).max(0.0);
+                let lo = (r - MOVE_LIMIT).max(RHO_MIN);
+                let hi = (r + MOVE_LIMIT).min(1.0);
+                (r * b.sqrt()).clamp(lo, hi)
+            })
+            .collect()
+    };
+    let volume = |x: &[f64]| elements.iter().zip(x).map(|(e, r)| e.volume * r).sum::<f64>();
+    let (mut l1, mut l2) = (0.0_f64, 1e9_f64);
+    // Grow the bracket until the upper multiplier removes enough material.
+    for _ in 0..MAX_BISECTIONS {
+        if volume(&candidate(l2)) <= target_volume || !l2.is_finite() {
+            break;
+        }
+        l1 = l2;
+        l2 *= 10.0;
+    }
+    for _ in 0..MAX_BISECTIONS {
+        if (l2 - l1) <= BISECTION_TOLERANCE * (l1 + l2) {
+            break;
+        }
+        let mid = 0.5 * (l1 + l2);
+        if volume(&candidate(mid)) > target_volume {
+            l1 = mid;
+        } else {
+            l2 = mid;
+        }
+    }
+    let next = candidate(l2);
+    let change = next.iter().zip(rho).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    (next, change)
+}
+
+/// The volume-weighted average density of the elements around each 0-based mesh node.
+fn nodal_density(qmesh: &QualityMesh, mesh: &Mesh, elements: &[DesignElement], rho: &[f64]) -> Vec<f64> {
+    let n = qmesh.points.len();
+    let (mut num, mut den) = (vec![0.0; n], vec![0.0; n]);
+    for (e, &r) in elements.iter().zip(rho) {
+        let Some(el) = mesh.elements.get(e.index) else { continue };
+        for &slot in &el.nodes {
+            // Mesh node `i` is solver label `i + 1`.
+            let Some(i) = mesh.labels.get(slot).and_then(|&label| (label as usize).checked_sub(1)) else { continue };
+            if let (Some(a), Some(b)) = (num.get_mut(i), den.get_mut(i)) {
+                *a += e.volume * r;
+                *b += e.volume;
+            }
+        }
+    }
+    num.iter().zip(&den).map(|(a, b)| if *b > 0.0 { (a / b).clamp(0.0, 1.0) } else { 0.0 }).collect()
+}
+
+/// The [`StaticResult`] of a design: displacements, density-scaled stresses (integration points,
+/// extrapolated, nodal averages and von Mises), reactions and totals.
+#[allow(clippy::too_many_arguments)]
+fn design_result(
+    mesh: &Mesh,
+    elements: &[DesignElement],
+    reduced: &Reduced,
+    f: &[f64],
+    rho: &[f64],
+    u: &[f64],
+    penalty: f64,
+    stats: &Stats,
+    threads: usize,
+) -> Result<StaticResult, WorkerError> {
+    let nodes = mesh.labels.len();
+    let at = |slot: usize, kind: DofKind| mesh.dof(slot, kind).ok().and_then(|d| u.get(d)).copied().unwrap_or(0.0);
+    let displacement: Vec<[f64; 3]> = (0..nodes).map(|s| [at(s, DofKind::Ux), at(s, DofKind::Uy), at(s, DofKind::Uz)]).collect();
+    let computed = fieldcraft_parallel::with_threads(threads, || {
+        fieldcraft_parallel::map_grained(elements.len(), GRAIN, |i| -> Result<_, WorkerError> {
+            let de = elements.get(i).ok_or_else(|| WorkerError::Internal("element index".into()))?;
+            let e = mesh.elements.get(de.index).ok_or_else(|| WorkerError::Internal("element index".into()))?;
+            let kernel = e.kernel()?;
+            let ue: Vec<[f64; 3]> = e.nodes.iter().map(|&n| displacement.get(n).copied().unwrap_or_default()).collect();
+            let s = stiffness_scale(rho.get(i).copied().unwrap_or(1.0), penalty);
+            let mut points = kernel.stresses_with(&e.d, &ue, None).map_err(|err| element_error(e.label, err))?;
+            for p in &mut points {
+                p.stress = p.stress.map(|v| v * s);
+            }
+            // Internal forces s K⁰ u of the element, for the reactions.
+            let n = de.dofs.len();
+            let uv: Vec<f64> = de.dofs.iter().map(|&d| u.get(d).copied().unwrap_or(0.0)).collect();
+            let forces: Vec<f64> = (0..n)
+                .map(|a| s * de.ke.get(a * n..(a + 1) * n).unwrap_or_default().iter().zip(&uv).map(|(k, x)| k * x).sum::<f64>())
+                .collect();
+            Ok((points, kernel.ty(), kernel.rule(), forces))
+        })
+    });
+    let mut internal = vec![0.0; f.len()];
+    let mut extrapolations = Vec::new();
+    let mut element_stress = Vec::with_capacity(elements.len());
+    let (mut sum, mut count) = (vec![[0.0; 6]; nodes], vec![0u32; nodes]);
+    for (de, c) in elements.iter().zip(computed) {
+        let (points, ty, rule, forces) = c?;
+        let e = mesh.elements.get(de.index).ok_or_else(|| WorkerError::Internal("element index".into()))?;
+        for (&d, g) in de.dofs.iter().zip(&forces) {
+            if let Some(slot) = internal.get_mut(d) {
+                *slot += g;
+            }
+        }
+        let cached = extrapolations.iter().position(|(t, r, _): &(&'static fieldcraft_fem::ElementType, _, _)| std::ptr::eq(*t, ty) && *r == rule);
+        let index = match cached {
+            Some(k) => k,
+            None => {
+                extrapolations.push((ty, rule, extrapolation(ty, rule).map_err(|err| element_error(e.label, err))?));
+                extrapolations.len() - 1
+            }
+        };
+        let values: Vec<[f64; 6]> = points.iter().map(|p| p.stress).collect();
+        let nodal = extrapolations.get(index).map(|(_, _, x)| x.apply(&values)).unwrap_or_default();
+        for (&n, s) in e.nodes.iter().zip(&nodal) {
+            if let (Some(acc), Some(c)) = (sum.get_mut(n), count.get_mut(n)) {
+                for (a, v) in acc.iter_mut().zip(s) {
+                    *a += v;
+                }
+                *c += 1;
+            }
+        }
+        element_stress.push(ElementStress { label: e.label, kind: e.kind, points, nodal, plastic_strain: Vec::new() });
+    }
+    element_stress.sort_by_key(|e| e.label);
+    let stress: Vec<[f64; 6]> =
+        sum.iter().zip(&count).map(|(s, c)| s.map(|v| if *c > 0 { v / f64::from(*c) } else { 0.0 })).collect();
+    let von_mises = stress.iter().map(fieldcraft_fem::von_mises).collect();
+    // Reactions K u − f at the held degrees of freedom; the totals by direction.
+    let mut reaction = vec![[0.0; 3]; nodes];
+    let (mut applied_total, mut reaction_total) = ([0.0; 3], [0.0; 3]);
+    for slot in 0..nodes {
+        for (k, kind) in [DofKind::Ux, DofKind::Uy, DofKind::Uz].into_iter().enumerate() {
+            let dof = mesh.dof(slot, kind)?;
+            let fd = f.get(dof).copied().unwrap_or(0.0);
+            if let Some(a) = applied_total.get_mut(k) {
+                *a += fd;
+            }
+            if reduced.eq_of_dof.get(dof).is_some_and(|&eq| eq == usize::MAX) {
+                let r = internal.get(dof).copied().unwrap_or(0.0) - fd;
+                if let (Some(rn), Some(rt)) = (reaction.get_mut(slot).and_then(|v| v.get_mut(k)), reaction_total.get_mut(k)) {
+                    *rn = r;
+                    *rt += r;
+                }
+            }
+        }
+    }
+    Ok(StaticResult {
+        step: STATIC_STEP.into(),
+        nodes: mesh.labels.clone(),
+        displacement,
+        rotation: vec![[0.0; 3]; nodes],
+        reaction,
+        reaction_moment: vec![[0.0; 3]; nodes],
+        stress,
+        von_mises,
+        elements: element_stress,
+        shells: Vec::new(),
+        beams: Vec::new(),
+        reference_points: Vec::new(),
+        applied_total,
+        reaction_total,
+        stats: stats.clone(),
+        warnings: Vec::new(),
+        table_ranges: Vec::new(),
+        temperature: None,
+        nonlinear: None,
+        contacts: Vec::new(),
+    })
+}
+
+/// Run a prepared topology optimization: the SIMP loop and its frames, fields and summary.
+pub fn solve_topology_job(
+    job: &WireJob,
+    prepared: Prepared,
+    settings: &TopologySettings,
+    progress: ProgressSink<'_>,
+) -> Result<SolveOutput, WorkerError> {
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
+    progress(WireStage::Assembling, "Building the element matrices", 0.15);
+    let solve_start = Instant::now();
+    let (limits, threads) = solver_limits(job);
+    let resolved = model.resolve()?;
+    let mesh = Mesh::new(&model, &resolved, limits.max_dofs)?;
+    if mesh.dofs() != 3 * mesh.labels.len() || !mesh.structural.is_empty() || !mesh.trusses.is_empty() {
+        return Err(WorkerError::invalid(Some(OWNER), "topology optimization works on solid elements only"));
+    }
+    warnings.extend(resolved.warnings.iter().map(ToString::to_string));
+    warnings.extend(mesh.warnings.iter().cloned());
+    let step = model.step(STATIC_STEP).ok_or_else(|| WorkerError::Internal("the static step is missing".into()))?;
+    let f = fieldcraft_solver::system::loads(&model, &resolved, &mesh, step, &vec![true; mesh.dofs()])?;
+    let fixed = prescribed_dofs(job, &qmesh, &mesh)?;
+    let reduced = reduced_pattern(&mesh, &fixed)?;
+    let elements = fieldcraft_parallel::with_threads(threads, || design_elements(&mesh, &reduced))?;
+    let total_volume: f64 = elements.iter().map(|e| e.volume).sum();
+    if !(total_volume.is_finite() && total_volume > 0.0) {
+        return Err(WorkerError::MeshQuality("the mesh has no volume".into()));
+    }
+    let filter_radius_m = if settings.filter_radius_m > 0.0 {
+        settings.filter_radius_m
+    } else {
+        FILTER_SIZE_FACTOR * mean_element_size(&elements)
+    };
+    if !(filter_radius_m.is_finite() && filter_radius_m > 0.0) {
+        return Err(WorkerError::MeshQuality("the mesh has no edge length to size the sensitivity filter".into()));
+    }
+    let filter = fieldcraft_parallel::with_threads(threads, || Filter::new(&elements, filter_radius_m))?;
+    let (p, vf, n_iter) = (settings.penalty, settings.volume_fraction, settings.max_iterations);
+    let target_volume = vf * total_volume;
+
+    // Iteration 0: the uniform design at the target volume fraction.
+    let mut rho = vec![vf; elements.len()];
+    let progress_at = |k: u32| 0.2 + 0.75 * k as f32 / n_iter.max(1) as f32;
+    progress(WireStage::Solving, &format!("topology iteration 0/{n_iter}"), progress_at(0));
+    let mut solved = solve_design(&elements, &reduced, &f, &rho, p, &limits, threads)?;
+    let compliance_initial_j = solved.compliance;
+    let mut history = vec![solved.compliance];
+    let mut snapshots = Snapshots { stride: 1, kept: Vec::new() };
+    snapshots.offer(0, &rho, &solved.u);
+    let (mut iterations, mut converged) = (0u32, false);
+    for k in 1..=n_iter {
+        let dc: Vec<f64> = rho
+            .iter()
+            .zip(&solved.energy)
+            .map(|(&r, &w)| -p * r.powf(p - 1.0) * (1.0 - E_MIN_RATIO) * w)
+            .collect();
+        let dc_hat = fieldcraft_parallel::with_threads(threads, || filter.apply(&elements, &rho, &dc));
+        let (next, change) = oc_update(&elements, &rho, &dc_hat, target_volume);
+        rho = next;
+        progress(WireStage::Solving, &format!("topology iteration {k}/{n_iter}"), progress_at(k));
+        solved = solve_design(&elements, &reduced, &f, &rho, p, &limits, threads)?;
+        history.push(solved.compliance);
+        iterations = k;
+        if k >= MIN_ITERATIONS && change < CHANGE_TOLERANCE {
+            converged = true;
+            break;
+        }
+        if k < n_iter {
+            snapshots.offer(k, &rho, &solved.u);
+        }
+    }
+    if !compliance_initial_j.is_finite() || !solved.compliance.is_finite() {
+        return Err(WorkerError::Solver(fieldcraft_solver::Error::Singular("the compliance is not finite".into())));
+    }
+    let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
+    if !converged && n_iter > MIN_ITERATIONS {
+        warnings.push(format!(
+            "The topology optimization reached its {n_iter} iteration limit before the densities settled; raise the iteration limit for a crisper design"
+        ));
+    }
+
+    // Results: the final design, then the kept iterations as surface frames.
+    progress(WireStage::RecoveringStress, "Recovering stresses", 0.96);
+    let stats = Stats { dofs: mesh.dofs(), equations: reduced.neq, factor_entries: solved.factor_entries, lanczos_vectors: 0 };
+    let final_res = design_result(&mesh, &elements, &reduced, &f, &rho, &solved.u, p, &stats, threads)?;
+    let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
+    let (mut summary, mut surface_field) = static_results(job, &qmesh, &layout, &final_res, warnings, &tie_names, timing);
+    let compliance_final_j = solved.compliance;
+    summary.strain_energy_j = 0.5 * compliance_final_j;
+    let achieved = elements.iter().zip(&rho).map(|(e, r)| e.volume * r).sum::<f64>() / total_volume;
+    summary.topology = Some(WireTopologySummary {
+        volume_fraction_target: vf,
+        volume_fraction_achieved: achieved,
+        penalty: p,
+        filter_radius_m,
+        compliance_initial_j,
+        compliance_final_j,
+        iterations,
+        converged,
+        compliance_history_j: history,
+    });
+
+    let surface = SurfaceMesh::new(&qmesh);
+    let mut frames: Vec<SurfaceFrame> = Vec::with_capacity(MAX_FRAMES);
+    let density_frame = |res: &StaticResult, rho: &[f64], label: &str| -> SurfaceFrame {
+        let nodal = nodal_density(&qmesh, &mesh, &elements, rho);
+        let mut frame = static_frame(&surface, res, label);
+        let values: Vec<f32> = surface.mesh_node.iter().map(|&n| nodal.get(n as usize).copied().unwrap_or(0.0) as f32).collect();
+        frame.fields.insert(0, scalar_field(FIELD_DENSITY, "", FieldLocation::Node, values));
+        frame
+    };
+    for snap in snapshots.kept.iter().filter(|s| s.iteration != iterations) {
+        let res = design_result(&mesh, &elements, &reduced, &f, &snap.rho, &snap.u, p, &stats, threads)?;
+        frames.push(density_frame(&res, &snap.rho, &format!("iter {}", snap.iteration)));
+    }
+    frames.push(density_frame(&final_res, &rho, "final"));
+    surface_field.frames = frames;
+
+    let nodal = nodal_density(&qmesh, &mesh, &elements, &rho);
+    let volume_field = volume_field::from_static(&qmesh, &final_res, &[(FIELD_DENSITY, &nodal)], &mut summary.warnings);
+    let volume_vtu = if job.export_volume_vtu {
+        // Element `e` of the mesh is label `e + 1`, the order of `elements`.
+        let mut element_density = vec![0.0; qmesh.elements.len()];
+        for (e, &r) in elements.iter().zip(&rho) {
+            if let Some(el) = mesh.elements.get(e.index)
+                && let Some(slot) = (el.label as usize).checked_sub(1).and_then(|i| element_density.get_mut(i))
+            {
+                *slot = r;
+            }
+        }
+        Some(vtu::topology_volume_vtu(&qmesh, &final_res, &layout.cell_body_ids(), &nodal, &element_density)?)
+    } else {
+        None
+    };
+    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::oracles::{self, fixed, topology_cantilever_job};
+    use crate::{FieldCraftBackend, SimBackend, no_progress};
+    use fx_sim_wire::{WireAnalysisType, WireSurfaceField, WireVolumeField};
+
+    fn with_analysis(mut job: WireJob, analysis: WireAnalysisType) -> WireJob {
+        job.analysis = analysis;
+        job
+    }
+
+    fn settings(job: &WireJob) -> TopologySettings {
+        match job.analysis {
+            WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations } => {
+                TopologySettings { volume_fraction, penalty, filter_radius_m, max_iterations }
+            }
+            _ => panic!("not a topology job"),
+        }
+    }
+
+    fn refused(job: &WireJob) -> String {
+        match FieldCraftBackend.solve(job, &mut no_progress()) {
+            Ok(_) => panic!("the job should be refused"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn settings_out_of_range_are_refused() {
+        let base = topology_cantilever_job(false);
+        let ok = settings(&base);
+        assert!(ok.validate().is_ok());
+        for bad in [
+            TopologySettings { volume_fraction: 0.05, ..ok },
+            TopologySettings { volume_fraction: 0.96, ..ok },
+            TopologySettings { volume_fraction: f64::NAN, ..ok },
+            TopologySettings { penalty: 0.5, ..ok },
+            TopologySettings { penalty: 5.5, ..ok },
+            TopologySettings { filter_radius_m: -1e-3, ..ok },
+            TopologySettings { filter_radius_m: f64::INFINITY, ..ok },
+            TopologySettings { max_iterations: 0, ..ok },
+            TopologySettings { max_iterations: 101, ..ok },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?} should be refused");
+        }
+        assert!(TopologySettings { volume_fraction: 0.95, penalty: 1.0, filter_radius_m: 0.0, max_iterations: 100 }.validate().is_ok());
+        let job = with_analysis(
+            base,
+            WireAnalysisType::TopologyOpt { volume_fraction: 0.99, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 10 },
+        );
+        assert!(refused(&job).contains("volume fraction"));
+    }
+
+    #[test]
+    fn unsupported_studies_are_refused_before_meshing() {
+        let base = topology_cantilever_job(false);
+        // No load.
+        let mut job = base.clone();
+        job.loads.clear();
+        assert!(refused(&job).contains("at least one load"));
+        // A design-dependent gravity load.
+        let mut job = base.clone();
+        job.loads.push(WireLoad::Gravity { name: "g".into(), acceleration_m_s2: [0.0, -9.81, 0.0] });
+        assert!(refused(&job).contains("gravity"));
+        // A frictionless support.
+        let mut job = base.clone();
+        job.constraints.push(oracles::frictionless("Slide", &["Z_MIN"]));
+        assert!(refused(&job).contains("fixed, displacement (zero) and symmetry"));
+        // A non-zero prescribed displacement.
+        let mut job = base.clone();
+        job.constraints.push(oracles::roller("Push", &["Z_MIN"], [None, None, Some(1e-4)]));
+        assert!(refused(&job).contains("must be zero"));
+        // An assembly.
+        let mut job = base.clone();
+        job.bodies = vec![
+            fx_sim_wire::WireBody {
+                id: "A".into(),
+                geometry: base.geometry.clone(),
+                material: base.material.clone(),
+                mesh: None,
+                shell: None,
+            },
+            fx_sim_wire::WireBody {
+                id: "B".into(),
+                geometry: crate::translate_geometry(base.geometry.clone(), [0.2, 0.0, 0.0]),
+                material: base.material.clone(),
+                mesh: None,
+                shell: None,
+            },
+        ];
+        job.constraints = vec![fixed("Clamp", &["A/X_MIN"]), fixed("Clamp B", &["B/X_MIN"])];
+        assert!(refused(&job).contains("single solid body"));
+        // A shell idealization.
+        let mut job = base;
+        job.shell = Some(fx_sim_wire::WireShellSection { face_names: Vec::new(), thickness_m: 0.001, offset: 0.0 });
+        assert!(refused(&job).contains("topology optimization"));
+    }
+
+    #[test]
+    fn snapshots_stay_evenly_spaced_and_bounded() {
+        let mut s = Snapshots { stride: 1, kept: Vec::new() };
+        for k in 0..100 {
+            s.offer(k, &[0.0], &[0.0]);
+        }
+        assert!(s.kept.len() < MAX_FRAMES);
+        assert_eq!(s.kept.first().map(|x| x.iteration), Some(0));
+        let gaps: Vec<u32> = s.kept.windows(2).map(|w| w[1].iteration - w[0].iteration).collect();
+        assert!(gaps.windows(2).all(|g| g[0] == g[1]), "{gaps:?}");
+    }
+
+    fn decoded(out: &SolveOutput) -> (WireSurfaceField, WireVolumeField) {
+        let sf = WireSurfaceField::from_bytes(&out.surface_field.to_bytes().expect("encode")).expect("FXSF decodes");
+        let vf = WireVolumeField::from_bytes(&out.volume_field.as_ref().expect("FXVF").to_bytes().expect("encode")).expect("FXVF decodes");
+        (sf, vf)
+    }
+
+    /// Quadratic Tet10 elements run the same loop: the compliance falls, the volume target is met
+    /// and the fields decode.
+    #[test]
+    fn tet10_design_improves_and_meets_the_volume() {
+        let mut job = topology_cantilever_job(true);
+        job.mesh.target_size_m = Some(0.01);
+        job.export_volume_vtu = true;
+        job.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.5, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 6 };
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("Tet10 topology solves");
+        let t = out.summary.topology.clone().expect("topology summary");
+        assert!((t.volume_fraction_achieved - 0.5).abs() < 0.02, "{t:?}");
+        assert!(t.compliance_final_j < t.compliance_initial_j, "{t:?}");
+        assert_eq!(t.compliance_history_j.len(), t.iterations as usize + 1);
+        assert!(out.summary.equilibrium_error_rel < 1e-4, "{}", out.summary.equilibrium_error_rel);
+        let (sf, vf) = decoded(&out);
+        assert_eq!(sf.frames.last().map(|f| f.label.as_str()), Some("final"));
+        assert_eq!(sf.frames.first().map(|f| f.label.as_str()), Some("iter 0"));
+        assert!(vf.field(FIELD_DENSITY).is_some_and(|d| d.values.iter().all(|v| (0.0..=1.0).contains(v))));
+        let vtu = out.volume_vtu.expect("volume VTU");
+        assert!(vtu.contains("Name=\"Density\"") && vtu.contains("Name=\"Density_elem\""));
+    }
+
+    /// The same study gives the same design bit for bit, whatever the thread count.
+    #[test]
+    fn the_design_is_deterministic() {
+        let mut job = topology_cantilever_job(false);
+        job.mesh.target_size_m = Some(0.01);
+        job.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.4, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 4 };
+        let mut one = job.clone();
+        one.limits.max_threads = Some(1);
+        let a = FieldCraftBackend.solve(&one, &mut no_progress()).expect("solves");
+        let mut many = job;
+        many.limits.max_threads = Some(4);
+        let b = FieldCraftBackend.solve(&many, &mut no_progress()).expect("solves");
+        assert_eq!(a.summary.topology, b.summary.topology);
+        assert_eq!(a.surface_field.to_bytes().expect("encode"), b.surface_field.to_bytes().expect("encode"));
+    }
+}

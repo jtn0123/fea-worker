@@ -39,18 +39,26 @@ pub struct Check {
     pub what: String,
     pub measured: f64,
     pub expected: f64,
-    /// Allowed relative error; `None` makes `expected` an upper bound for `measured`.
+    /// Allowed relative error; `None` makes `expected` a bound for `measured` (an upper bound
+    /// unless `lower_bound`).
     pub tolerance: Option<f64>,
+    /// With no tolerance: `expected` is a lower bound for `measured` instead of an upper one.
+    pub lower_bound: bool,
 }
 
 impl Check {
     pub fn new(what: &str, measured: f64, expected: f64, tolerance: f64) -> Self {
-        Check { what: what.into(), measured, expected, tolerance: Some(tolerance) }
+        Check { what: what.into(), measured, expected, tolerance: Some(tolerance), lower_bound: false }
     }
 
     /// `measured` must not exceed `limit`.
     pub fn at_most(what: &str, measured: f64, limit: f64) -> Self {
-        Check { what: what.into(), measured, expected: limit, tolerance: None }
+        Check { what: what.into(), measured, expected: limit, tolerance: None, lower_bound: false }
+    }
+
+    /// `measured` must be at least `limit`.
+    pub fn at_least(what: &str, measured: f64, limit: f64) -> Self {
+        Check { what: what.into(), measured, expected: limit, tolerance: None, lower_bound: true }
     }
 
     pub fn rel_err(&self) -> f64 {
@@ -60,6 +68,7 @@ impl Check {
     pub fn passes(&self) -> bool {
         match self.tolerance {
             Some(tol) => self.rel_err().is_finite() && self.rel_err() <= tol,
+            None if self.lower_bound => self.measured.is_finite() && self.measured >= self.expected,
             None => self.measured.is_finite() && self.measured <= self.expected,
         }
     }
@@ -75,7 +84,10 @@ impl Check {
                 self.rel_err() * 100.0,
                 tol
             ),
-            None => format!("  {:<54} measured={:>13.6e} limit   ={:>13.6e} {verdict}", self.what, self.measured, self.expected),
+            None => {
+                let bound = if self.lower_bound { "at least" } else { "limit   " };
+                format!("  {:<54} measured={:>13.6e} {bound}={:>13.6e} {verdict}", self.what, self.measured, self.expected)
+            }
         }
     }
 }
@@ -692,6 +704,59 @@ pub fn mesh_controls_oracle() -> OracleResult<Vec<Check>> {
     ])
 }
 
+/// The Gate 13 topology optimization study: a `100 × 30 × 10 mm` steel cantilever clamped on
+/// `X_MIN` with a `1 kN` downward tip load on `X_MAX`, optimized for 45% of its volume
+/// (`p = 3`, automatic filter radius, 20 iterations) on linear (`quadratic = false`) or quadratic
+/// tetrahedra of `6 mm`.
+pub fn topology_cantilever_job(quadratic: bool) -> WireJob {
+    let mut job = job(
+        "oracle-topology-cantilever",
+        build_box_geometry_mm(100.0, 30.0, 10.0),
+        WireMeshSettings { quadratic, ..mesh(0.006) },
+        vec![fixed("Clamp", &["X_MIN"])],
+        vec![WireLoad::ForceOnFaces {
+            name: "Tip".into(),
+            face_refs: Vec::new(),
+            face_names: faces_of(&["X_MAX"]),
+            force_n: [0.0, -1000.0, 0.0],
+        }],
+    );
+    job.analysis = WireAnalysisType::TopologyOpt { volume_fraction: 0.45, penalty: 3.0, filter_radius_m: 0.0, max_iterations: 20 };
+    job
+}
+
+/// Gate 13 (Phase 5D): SIMP on the Tet4 cantilever keeps 45% (±0.02) of the volume, makes the
+/// part at least 30% stiffer than the uniform 45% block (`C_final < 0.70 C_initial`), separates
+/// solid from void (at least 15% of the nodes above `ρ = 0.75` and 15% below `0.25`), writes
+/// multi-frame `FXSF` and `FXVF` fields that decode with densities in `[0, 1]`, and stays in
+/// equilibrium.
+pub fn topology_cantilever_simp_gate() -> OracleResult<Vec<Check>> {
+    use fx_sim_wire::{FIELD_DENSITY, WireVolumeField};
+    let out = FieldCraftBackend.solve(&topology_cantilever_job(false), &mut no_progress())?;
+    let t = out.summary.topology.clone().ok_or("the study wrote no topology summary")?;
+    let surface = WireSurfaceField::from_bytes(&out.surface_field.to_bytes()?)?;
+    let volume = WireVolumeField::from_bytes(&out.volume_field.as_ref().ok_or("the study wrote no volume field")?.to_bytes()?)?;
+    let in_unit = |v: &f32| v.is_finite() && (0.0..=1.0).contains(v);
+    let surface_ok = surface.frames.len() >= 2
+        && surface.frames.first().is_some_and(|f| f.label == "iter 0")
+        && surface.frames.last().is_some_and(|f| f.label == "final")
+        && surface.frames.iter().all(|f| f.fields.iter().find(|x| x.name == FIELD_DENSITY).is_some_and(|d| d.values.iter().all(in_unit)));
+    let density = volume.field(FIELD_DENSITY).ok_or("the volume field has no density")?;
+    let volume_ok = density.values.iter().all(in_unit) && volume.field("von_mises_avg").is_some() && volume.field("disp_mag").is_some();
+    let n = density.values.len().max(1) as f64;
+    let solid = density.values.iter().filter(|&&v| v > 0.75).count() as f64 / n;
+    let void = density.values.iter().filter(|&&v| v < 0.25).count() as f64 / n;
+    Ok(vec![
+        Check::at_most("|V_f achieved − 0.45|", (t.volume_fraction_achieved - 0.45).abs(), 0.02),
+        Check::at_most("C_final / C_initial (≥ 30% stiffer)", t.compliance_final_j / t.compliance_initial_j, 0.70),
+        Check::at_least("share of nodes with ρ > 0.75", solid, 0.15),
+        Check::at_least("share of nodes with ρ < 0.25", void, 0.15),
+        Check::new("FXSF v2 frames decode with ρ in [0, 1]", f64::from(u8::from(surface_ok)), 1.0, 0.0),
+        Check::new("FXVF v1 decodes with ρ in [0, 1]", f64::from(u8::from(volume_ok)), 1.0, 0.0),
+        Check::at_most("equilibrium error (relative)", out.summary.equilibrium_error_rel, 1e-4),
+    ])
+}
+
 /// Every Phase 2C oracle, by name.
 pub fn all_oracles() -> Vec<(&'static str, Oracle)> {
     vec![
@@ -752,5 +817,10 @@ mod tests {
     #[test]
     fn local_sizes_and_wall_layers_refine_the_mesh() {
         assert_all(mesh_controls_oracle());
+    }
+
+    #[test]
+    fn simp_cantilever_passes_gate_13() {
+        assert_all(topology_cantilever_simp_gate());
     }
 }

@@ -157,6 +157,36 @@ pub enum WireAnalysisType {
         #[serde(default)]
         log_spacing: bool,
     },
+    /// SIMP topology optimization (Phase 5D): maximizes stiffness at a target volume fraction.
+    TopologyOpt {
+        /// Target kept volume fraction in `(0.05, 0.95]` (default `0.40`).
+        #[serde(default = "default_topo_volume_fraction")]
+        volume_fraction: f64,
+        /// SIMP penalization exponent `p` in `[1.0, 5.0]` (default `3.0`).
+        #[serde(default = "default_topo_penalty")]
+        penalty: f64,
+        /// Sensitivity filter radius in metres (`<= 0.0` auto-picks `1.8 * mean element size V_e^(1/3)`; default `0.0`).
+        #[serde(default)]
+        filter_radius_m: f64,
+        /// Maximum optimality-criteria iterations in `1..=100` (default `25`).
+        #[serde(default = "default_topo_max_iterations")]
+        max_iterations: u32,
+    },
+}
+
+/// Default target kept volume fraction of a topology optimization (Phase 5D).
+pub fn default_topo_volume_fraction() -> f64 {
+    0.40
+}
+
+/// Default SIMP penalization exponent of a topology optimization (Phase 5D).
+pub fn default_topo_penalty() -> f64 {
+    3.0
+}
+
+/// Default maximum optimality-criteria iterations of a topology optimization (Phase 5D).
+pub fn default_topo_max_iterations() -> u32 {
+    25
 }
 
 /// Default θ of a transient thermal study (backward Euler).
@@ -226,6 +256,21 @@ impl WireAnalysisType {
     /// thermal).
     pub fn uses_thermal(&self) -> bool {
         self.is_thermal() || self.is_thermal_stress() || self.is_transient_thermal()
+    }
+
+    /// `true` for [`WireAnalysisType::TopologyOpt`] (Phase 5D).
+    pub fn is_topology(&self) -> bool {
+        matches!(self, Self::TopologyOpt { .. })
+    }
+
+    /// A topology optimization with the default settings (Phase 5D).
+    pub fn topology_default() -> Self {
+        Self::TopologyOpt {
+            volume_fraction: default_topo_volume_fraction(),
+            penalty: default_topo_penalty(),
+            filter_radius_m: 0.0,
+            max_iterations: default_topo_max_iterations(),
+        }
     }
 
     /// `true` for [`WireAnalysisType::NonlinearStatic`] (Phase 4A).
@@ -904,6 +949,33 @@ pub struct WireResultSummary {
     /// Optional relative path to the volumetric section-cut field (`volume_field.bin`, `FXVF`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_field_file: Option<String>,
+    /// SIMP topology optimization summary (Phase 5D).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<WireTopologySummary>,
+}
+
+/// Results of a SIMP topology optimization (Phase 5D).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireTopologySummary {
+    /// Requested kept volume fraction.
+    pub volume_fraction_target: f64,
+    /// Kept volume fraction of the final design (`Σ ρ_e V_e / Σ V_e`).
+    pub volume_fraction_achieved: f64,
+    /// SIMP penalization exponent used.
+    pub penalty: f64,
+    /// Sensitivity filter radius used, in metres (the auto-picked one when the study gave `0`).
+    pub filter_radius_m: f64,
+    /// Compliance `fᵀu` of the uniform starting design, in joules.
+    pub compliance_initial_j: f64,
+    /// Compliance `fᵀu` of the final design, in joules.
+    pub compliance_final_j: f64,
+    /// Optimality-criteria iterations run.
+    pub iterations: u32,
+    /// `true` when the largest density change fell below the tolerance before the iteration cap.
+    pub converged: bool,
+    /// Compliance of every iteration's design, in joules (iteration 0 first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compliance_history_j: Vec<f64>,
 }
 
 /// Mean-stress correction of an S–N fatigue evaluation (Phase 5C).
@@ -1225,6 +1297,8 @@ pub const FIELD_CONTACT_PRESSURE: &str = "contact_pressure";
 pub const FIELD_FATIGUE_LOG_LIFE: &str = "fatigue_log_life";
 pub const FIELD_FATIGUE_DAMAGE: &str = "fatigue_damage";
 pub const FIELD_FATIGUE_SF: &str = "fatigue_sf";
+/// Node-averaged SIMP pseudo-density (`0.0` void .. `1.0` solid), Phase 5D topology optimization.
+pub const FIELD_DENSITY: &str = "density";
 
 /// Byte length of the fixed `FXSF` header.
 const SURFACE_HEADER_BYTES: usize = 28;

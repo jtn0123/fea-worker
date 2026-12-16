@@ -155,7 +155,29 @@ fn cell_layout(kind: ElementKind) -> Result<(u8, &'static [usize]), WorkerError>
 /// stress at any node of the element's own (unaveraged) stress, and for a multi-body assembly
 /// (`body_ids` not empty) `body_id`, the 0-based body of each cell.
 pub fn volume_vtu(qmesh: &QualityMesh, res: &StaticResult, body_ids: &[i32]) -> Result<String, WorkerError> {
-    static_document(qmesh, res, body_ids, &[])
+    static_document(qmesh, res, body_ids, &[], &[])
+}
+
+/// The final design of a topology optimization (Phase 5D): everything [`volume_vtu`] writes,
+/// then the point data `Density` (the node-averaged SIMP density, `density[i]` at mesh node `i`)
+/// and the cell data `Density_elem` (each element's own density, `element_density[e]`).
+pub fn topology_volume_vtu(
+    qmesh: &QualityMesh,
+    res: &StaticResult,
+    body_ids: &[i32],
+    density: &[f64],
+    element_density: &[f64],
+) -> Result<String, WorkerError> {
+    let (n, ne) = (qmesh.points.len(), qmesh.elements.len());
+    if density.len() != n || element_density.len() != ne {
+        return Err(WorkerError::Internal(format!(
+            "{} nodal and {} element densities for {n} nodes and {ne} elements in mesh.vtu",
+            density.len(),
+            element_density.len()
+        )));
+    }
+    let column = |values: &[f64]| values.iter().map(|&v| [v]).collect::<Vec<[f64; 1]>>();
+    static_document(qmesh, res, body_ids, &[("Density", column(density))], &[("Density_elem", column(element_density))])
 }
 
 /// The solved volume mesh of a nonlinear static study: everything [`volume_vtu`] writes, then the
@@ -180,15 +202,17 @@ pub fn nonlinear_volume_vtu(
     if let Some(p) = contact_pressure {
         extra.push(("ContactPressure_Pa", column("contact pressure", p)?));
     }
-    static_document(qmesh, res, body_ids, &extra)
+    static_document(qmesh, res, body_ids, &extra, &[])
 }
 
-/// [`volume_vtu`]'s document with `extra` scalar point arrays after the stresses.
+/// [`volume_vtu`]'s document with `extra` scalar point arrays after the stresses and
+/// `extra_cells` scalar cell arrays after the element stresses.
 fn static_document(
     qmesh: &QualityMesh,
     res: &StaticResult,
     body_ids: &[i32],
     extra: &[(&str, Vec<[f64; 1]>)],
+    extra_cells: &[(&str, Vec<[f64; 1]>)],
 ) -> Result<String, WorkerError> {
     check_body_ids(qmesh, body_ids)?;
     let f = volume_fields(qmesh, res);
@@ -205,6 +229,9 @@ fn static_document(
 
         out.write_str("      <CellData Scalars=\"von_mises_elem_max_pa\">\n")?;
         float_array(out, Some("von_mises_elem_max_pa"), &f.elem_max_von_mises)?;
+        for (name, values) in extra_cells {
+            float_array(out, Some(name), values)?;
+        }
         if !body_ids.is_empty() {
             body_id_array(out, body_ids)?;
         }

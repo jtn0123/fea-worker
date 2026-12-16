@@ -849,6 +849,7 @@ fn base_summary(job: &WireJob, sh: &WireShellSection, mesh: &ShellMesh, stats: &
         harmonic: None,
         fatigue: None,
         volume_field_file: None,
+        topology: None,
     }
 }
 

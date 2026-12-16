@@ -165,7 +165,8 @@ pub fn fieldcraft_thermal(analysis: &WireAnalysisType, m: &WireMaterial) -> Opti
         | WireAnalysisType::Modal { .. }
         | WireAnalysisType::Buckle { .. }
         | WireAnalysisType::NonlinearStatic { .. }
-        | WireAnalysisType::Harmonic { .. } => return None,
+        | WireAnalysisType::Harmonic { .. }
+        | WireAnalysisType::TopologyOpt { .. } => return None,
     };
     // Only a transient study stores heat.
     let specific_heat = if analysis.is_transient_thermal() { m.specific_heat_j_kg_k } else { None };
@@ -535,6 +536,7 @@ pub fn solve_thermal_job(job: &WireJob, prepared: Prepared, progress: ProgressSi
         harmonic: None,
         fatigue: None,
         volume_field_file: None,
+        topology: None,
     };
     let volume_field = volume_field::or_warn(
         volume_field::build(
@@ -808,6 +810,7 @@ pub fn solve_transient_thermal_job(
         harmonic: None,
         fatigue: None,
         volume_field_file: None,
+        topology: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field: None })
 }

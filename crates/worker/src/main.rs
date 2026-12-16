@@ -14,6 +14,7 @@ mod suggest_ties;
 mod supports;
 mod thermal;
 mod tied;
+mod topology;
 mod volume_field;
 mod vtu;
 
@@ -136,9 +137,10 @@ fn active_loads(job: &WireJob) -> Vec<&WireLoad> {
     job.loads
         .iter()
         .filter(|l| match job.analysis {
-            WireAnalysisType::Static | WireAnalysisType::Buckle { .. } | WireAnalysisType::NonlinearStatic { .. } => {
-                !l.is_thermal()
-            }
+            WireAnalysisType::Static
+            | WireAnalysisType::Buckle { .. }
+            | WireAnalysisType::NonlinearStatic { .. }
+            | WireAnalysisType::TopologyOpt { .. } => !l.is_thermal(),
             WireAnalysisType::Modal { .. } => false,
             WireAnalysisType::Thermal | WireAnalysisType::TransientThermal { .. } => l.is_thermal(),
             WireAnalysisType::ThermalStress { .. } => true,
@@ -160,7 +162,8 @@ fn active_constraints(job: &WireJob) -> Vec<&WireConstraint> {
             | WireAnalysisType::Modal { .. }
             | WireAnalysisType::Buckle { .. }
             | WireAnalysisType::NonlinearStatic { .. }
-            | WireAnalysisType::Harmonic { .. } => !c.is_thermal(),
+            | WireAnalysisType::Harmonic { .. }
+            | WireAnalysisType::TopologyOpt { .. } => !c.is_thermal(),
         })
         .collect()
 }
@@ -176,6 +179,7 @@ fn analysis_name(analysis: &WireAnalysisType) -> &'static str {
         WireAnalysisType::NonlinearStatic { .. } => "nonlinear static",
         WireAnalysisType::TransientThermal { .. } => "transient thermal",
         WireAnalysisType::Harmonic { .. } => "harmonic",
+        WireAnalysisType::TopologyOpt { .. } => "topology optimization",
     }
 }
 
@@ -689,6 +693,10 @@ impl FieldCraftBackend {
                 let settings = harmonic::HarmonicSettings { start_hz, stop_hz, points, damping_ratio, log_spacing };
                 harmonic::solve_harmonic_job(job, prepared, &settings, progress)
             }
+            WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations } => {
+                let settings = topology::TopologySettings { volume_fraction, penalty, filter_radius_m, max_iterations };
+                topology::solve_topology_job(job, prepared, &settings, progress)
+            }
         }
     }
 }
@@ -798,6 +806,12 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
             let settings = harmonic::HarmonicSettings { start_hz, stop_hz, points, damping_ratio, log_spacing };
             harmonic::validate_harmonic_job(job, &asm, &settings)?;
             vec![(HARMONIC_STEP, settings.procedure())]
+        }
+        WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations } => {
+            // A linear static model: the optimizer re-scales its element stiffnesses itself.
+            let settings = topology::TopologySettings { volume_fraction, penalty, filter_radius_m, max_iterations };
+            topology::validate_topology_job(job, &asm, &settings)?;
+            vec![(STATIC_STEP, Procedure::Static {})]
         }
     };
     // Supports and loads a study does not apply (a modal study says so once, above).
@@ -1366,6 +1380,7 @@ fn static_results(
         harmonic: None,
         fatigue: None,
         volume_field_file: None,
+        topology: None,
     };
 
     (summary, surface_field)
@@ -1481,6 +1496,13 @@ fn extract_surface_field(
     faces: &[WireFace],
 ) -> WireSurfaceField {
     let surface = SurfaceMesh::new(qmesh);
+    let frame = static_frame(&surface, res, "Static");
+    surface.into_field(faces, vec![frame])
+}
+
+/// One static result frame labelled `label` on `surface`: the [`STATIC_FIELD_NAMES`] fields of
+/// [`extract_surface_field`].
+fn static_frame(surface: &SurfaceMesh, res: &fieldcraft_solver::StaticResult, label: &str) -> SurfaceFrame {
     // Map 1-based solver node label -> index into `res.displacement` / `res.stress`.
     let solver_idx_of = label_index(&res.nodes);
 
@@ -1532,13 +1554,7 @@ fn extract_surface_field(
         scalar_field("disp_y", "m", FieldLocation::Node, comp(1)),
         scalar_field("disp_z", "m", FieldLocation::Node, comp(2)),
     ];
-    let frame = SurfaceFrame {
-        label: "Static".into(),
-        displacements_m,
-        max_displacement_m: max_displacement_m.max(0.0),
-        fields,
-    };
-    surface.into_field(faces, vec![frame])
+    SurfaceFrame { label: label.into(), displacements_m, max_displacement_m: max_displacement_m.max(0.0), fields }
 }
 
 /// 1-based solver node label -> its index in a solver result's per-node arrays.
@@ -2324,6 +2340,24 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
         ("Shell cantilever 100×20×1 mm: tip deflection FL³/3EI and root stress 6FL/bt²", shell::shell_cantilever_oracle),
     ];
     for (title, oracle) in gate_12 {
+        let t0 = Instant::now();
+        let checks = oracle()?;
+        println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
+        for c in &checks {
+            println!("{}", c.line());
+        }
+        if let Some(bad) = checks.iter().find(|c| !c.passes()) {
+            return Err(format!("self-test failed: {title}: {}", bad.line().trim()).into());
+        }
+    }
+
+    // --- Gate 13: Phase 5D SIMP topology optimization ---
+    println!("=== Gate 13: Phase 5D SIMP Topology Optimization (Light-Weighting) ===");
+    let gate_13: [(&str, oracles::Oracle); 1] = [(
+        "SIMP cantilever 100×30×10 mm, 45% volume: compliance, 0/1 separation, FXSF/FXVF density",
+        oracles::topology_cantilever_simp_gate,
+    )];
+    for (title, oracle) in gate_13 {
         let t0 = Instant::now();
         let checks = oracle()?;
         println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
