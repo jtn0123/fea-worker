@@ -1,8 +1,12 @@
 //! Phase 5C thin-wall shell idealization (FieldCraft `Tri3` MITC3 shells).
 //!
 //! A sheet-metal part or a thin-walled housing meshed with solid tetrahedra needs several
-//! elements through its wall to bend correctly. A shell study instead takes the part's CAD faces
-//! ([`WireShellSection::face_names`], every face when empty) as the shell's reference surface:
+//! elements through its wall to bend correctly. A shell study instead takes the CAD faces the
+//! user picked ([`WireShellSection::face_names`]: one skin, or the mid-surface, of each wall) as
+//! the shell's reference surface. An empty face list, or picked faces that close around a volume
+//! (every face of the solid), is refused: both skins and the edges would each become a shell of
+//! the full wall thickness, a closed box section several times too stiff in bending. Two picked
+//! faces that face each other about one thickness apart (both skins of one wall) get a warning.
 //!
 //! 1. The faces' CAD triangles are welded (coincident vertices within the geometry's weld
 //!    distance become one node) and refined by conforming longest-edge bisection until no edge
@@ -59,6 +63,18 @@ const FACE_REACH: f64 = 1.01;
 
 const OWNER: &str = "shell";
 
+/// Refusal of a shell study with no faces.
+pub const NO_SHELL_FACES: &str = "the thin-wall shell has no faces picked; every face of the solid would become a shell, so both skins and \
+the edges would each get the full wall thickness and the part would come out several times too stiff";
+/// Refusal of a shell whose faces close around a volume.
+pub const CLOSED_SHELL_FACES: &str = "the thin-wall shell's faces close around a volume (they are the whole skin of the solid), so both skins \
+and the edges would each get the full wall thickness and the part would come out several times too stiff";
+/// What to do instead of an empty or closed face list.
+const PICK_ONE_SKIN_HINT: &str =
+    "Pick the faces of one skin of each wall (or its mid-surface) as the shell's faces; with a skin, an offset of 0.5 puts the wall behind it.";
+/// Two picked faces closer than this many thicknesses that face each other are both skins of one wall.
+const OPPOSED_SKIN_REACH: f64 = 1.5;
+
 /// True when a job asks for the shell idealization (on the job or on a body).
 pub fn is_shell_job(job: &WireJob) -> bool {
     job.shell.is_some() || job.bodies.iter().any(|b| b.shell.is_some())
@@ -95,6 +111,9 @@ fn validate_shell(job: &WireJob) -> Result<&WireShellSection, WorkerError> {
             format!("the shell offset is a fraction of the thickness in -0.5..=0.5, got {}", sh.offset),
             "Use 0 for faces on the mid-surface, 0.5 or -0.5 for faces on one skin.",
         ));
+    }
+    if sh.face_names.is_empty() {
+        return Err(WorkerError::invalid_hint(Some(OWNER), NO_SHELL_FACES, PICK_ONE_SKIN_HINT));
     }
     if !job.ties.is_empty() || !job.contacts.is_empty() {
         return Err(WorkerError::invalid(Some(OWNER), "a shell study has a single body, so it has no ties or contacts"));
@@ -416,6 +435,18 @@ impl ShellMesh {
             .sum()
     }
 
+    /// Whether the mesh closes around a volume: it has triangles and every edge is shared by
+    /// two or more of them (no free boundary).
+    pub fn is_closed(&self) -> bool {
+        let mut count: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        for t in &self.tris {
+            for k in 0..3 {
+                *count.entry(edge_key(t[k], t[(k + 1) % 3])).or_default() += 1;
+            }
+        }
+        !count.is_empty() && count.values().all(|&c| c >= 2)
+    }
+
     pub fn min_quality(&self) -> f64 {
         self.tris
             .iter()
@@ -559,6 +590,61 @@ fn shares(mesh: &ShellMesh, on: &FaceNodes) -> (BTreeMap<u32, f64>, Option<f64>)
 const SHELL_SET: &str = "SHELL_ELEMS";
 const SHELL_SECTION: &str = "SHELL_SEC";
 
+/// The area vector, scalar area and area centroid of CAD face `f`'s triangles.
+fn face_plane(g: &WireGeometry, f: u32) -> ([f64; 3], f64, [f64; 3]) {
+    let (mut av, mut area, mut moment) = ([0.0; 3], 0.0, [0.0; 3]);
+    for (t, _) in g.triangles.iter().zip(&g.tri_face).filter(|(_, tf)| **tf == f) {
+        let [Some(a), Some(b), Some(c)] = t.map(|v| g.positions_m.get(v as usize).copied()) else {
+            continue;
+        };
+        let v = area_vector(a, b, c);
+        let s = vec3_norm(v);
+        av = add(av, v);
+        area += s;
+        moment = add(moment, scale(add(add(a, b), c), s / 3.0));
+    }
+    let centroid = if area > 0.0 { scale(moment, 1.0 / area) } else { [0.0; 3] };
+    (av, area, centroid)
+}
+
+/// A warning when two picked planar faces face each other at most [`OPPOSED_SKIN_REACH`]
+/// thicknesses apart and overlap sideways: most likely both skins of one wall, which would make
+/// two shells of the full thickness where there is one wall.
+fn opposed_skins_warning(g: &WireGeometry, fids: &BTreeSet<u32>, thickness: f64, label: impl Fn(u32) -> String) -> Option<String> {
+    /// Faces compared pairwise at most (the check is quadratic).
+    const MAX_FACES: usize = 400;
+    let planes: Vec<(u32, [f64; 3], f64, [f64; 3])> = fids
+        .iter()
+        .take(MAX_FACES)
+        .filter_map(|&f| {
+            let (av, area, c) = face_plane(g, f);
+            let len = vec3_norm(av);
+            // Planar: the area vector's length is (nearly) the area.
+            (area > 0.0 && len >= 0.999 * area).then(|| (f, scale(av, 1.0 / len), area, c))
+        })
+        .collect();
+    for (i, &(fa, na, sa, ca)) in planes.iter().enumerate() {
+        for &(fb, nb, sb, cb) in planes.iter().skip(i + 1) {
+            if dot(na, nb) > -0.99 {
+                continue;
+            }
+            let d = sub(cb, ca);
+            let gap = dot(d, na).abs();
+            let lateral = vec3_norm(sub(d, scale(na, dot(d, na))));
+            if gap > 0.0 && gap <= OPPOSED_SKIN_REACH * thickness && lateral <= 0.5 * (sa.sqrt() + sb.sqrt()) {
+                return Some(format!(
+                    "Shell faces {} and {} face each other {:.3} mm apart, about one wall thickness: if they are the two skins of one wall, \
+keep only one of them, or the wall counts twice and comes out too stiff",
+                    label(fa),
+                    label(fb),
+                    gap * 1e3
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// A shell model ready to solve, with what the results need.
 struct ShellModel {
     mesh: ShellMesh,
@@ -614,13 +700,13 @@ fn build_model(job: &WireJob, sh: &WireShellSection, progress: ProgressSink<'_>)
     }
     let g = &job.geometry;
 
-    // The shell faces.
-    let fids: BTreeSet<u32> = if sh.face_names.is_empty() {
-        (0..g.faces.len()).filter_map(|f| u32::try_from(f).ok()).collect()
-    } else {
-        let refs: Vec<fx_sim_wire::WireFaceRef> = sh.face_names.iter().map(|n| fx_sim_wire::WireFaceRef { body: 0, face: n.clone() }).collect();
-        asm.resolve(OWNER, &refs)?.into_iter().collect()
-    };
+    // The shell faces (never empty: `validate_shell` refuses that).
+    let refs: Vec<fx_sim_wire::WireFaceRef> = sh.face_names.iter().map(|n| fx_sim_wire::WireFaceRef { body: 0, face: n.clone() }).collect();
+    let fids: BTreeSet<u32> = asm.resolve(OWNER, &refs)?.into_iter().collect();
+    if !g.faces.is_empty() && fids.len() >= g.faces.len() {
+        return Err(WorkerError::invalid_hint(Some(OWNER), CLOSED_SHELL_FACES, PICK_ONE_SKIN_HINT));
+    }
+    warnings.extend(opposed_skins_warning(g, &fids, sh.thickness_m, |f| asm.face_label(f)));
 
     progress(WireStage::Meshing, "Building the shell mesh", 0.15);
     let mesh_start = Instant::now();
@@ -630,6 +716,9 @@ fn build_model(job: &WireJob, sh: &WireShellSection, progress: ProgressSink<'_>)
     let weld = if g.weld_distance_m.is_finite() && g.weld_distance_m > 0.0 { g.weld_distance_m.max(eps) } else { eps };
     let size = job.mesh.target_size_m.unwrap_or(DEFAULT_SIZE_FRACTION * diag).max(4.0 * weld);
     let mesh = ShellMesh::build(g, &fids, size, weld, job.mesh.max_tets)?;
+    if mesh.is_closed() {
+        return Err(WorkerError::invalid_hint(Some(OWNER), CLOSED_SHELL_FACES, PICK_ONE_SKIN_HINT));
+    }
     let mesh_elapsed_ms = mesh_start.elapsed().as_millis() as u64;
 
     progress(WireStage::Assembling, "Building the shell model", 0.45);
@@ -1062,6 +1151,67 @@ pub fn shell_cantilever_oracle() -> crate::oracles::OracleResult<Vec<crate::orac
     ])
 }
 
+/// Side (m), thickness (m), Poisson's ratio and pressure (Pa) of the clamped square plate oracle:
+/// a `100 × 100 × 1 mm` steel plate under `1 kPa`.
+pub const CLAMPED_PLATE: (f64, f64, f64, f64) = (0.1, 0.001, 0.3, 1000.0);
+/// Element size (m) of the clamped plate oracle.
+const CLAMPED_PLATE_MESH_M: f64 = 0.005;
+/// Centre deflection coefficient `α` of a clamped square Kirchhoff plate under a uniform
+/// pressure, `w = α q a⁴ / D` (S. Timoshenko, S. Woinowsky-Krieger, *Theory of Plates and
+/// Shells*, 2nd ed., 1959, §44 and Table 35: 0.00126; B. G. Galerkin's and T. H. Evans's series
+/// give 0.001265).
+pub const CLAMPED_SQUARE_PLATE_ALPHA: f64 = 0.001_265;
+
+/// The `100 × 100 × 1 mm` steel plate (`E = 200 GPa`, `ν = 0.3`) as a shell of its top face
+/// `Z_MAX`, clamped on its four thin side faces and pressed by `1 kPa` on `Z_MAX`: a plate in
+/// two-way bending, so Poisson coupling and the plate rigidity `D = E t³ / 12 (1 − ν²)` both act.
+pub fn clamped_plate_job() -> WireJob {
+    let (a, t, nu, q) = CLAMPED_PLATE;
+    let mut job = crate::oracles::job(
+        "oracle-shell-clamped-plate",
+        crate::build_box_geometry_mm(a * 1e3, a * 1e3, t * 1e3),
+        crate::oracles::mesh(CLAMPED_PLATE_MESH_M),
+        vec![crate::oracles::fixed("Clamp", &["X_MIN", "X_MAX", "Y_MIN", "Y_MAX"])],
+        vec![WireLoad::Pressure { name: "Pressure".into(), face_refs: Vec::new(), face_names: vec!["Z_MAX".into()], pressure_pa: q }],
+    );
+    job.material = crate::steel_no_poisson();
+    job.material.poisson = nu;
+    job.shell = Some(WireShellSection { face_names: vec!["Z_MAX".into()], thickness_m: t, offset: 0.0 });
+    job
+}
+
+/// Kirchhoff centre deflection `α q a⁴ / D` of the clamped plate oracle (m). With `a / t = 100`
+/// the Mindlin shear correction is of order `(t / a)² ≈ 1e-4`, far below the tolerance.
+pub fn clamped_plate_centre_deflection() -> f64 {
+    let (a, t, nu, q) = CLAMPED_PLATE;
+    let d = 200e9 * t.powi(3) / (12.0 * (1.0 - nu * nu));
+    CLAMPED_SQUARE_PLATE_ALPHA * q * a.powi(4) / d
+}
+
+/// Gate 12 shell plate oracle: the clamped square plate's centre deflection against Kirchhoff
+/// plate theory (3 %), and the load it carries.
+pub fn shell_clamped_plate_oracle() -> crate::oracles::OracleResult<Vec<crate::oracles::Check>> {
+    use crate::oracles::Check;
+    let out = crate::SimBackend::solve(&crate::FieldCraftBackend, &clamped_plate_job(), &mut crate::no_progress())?;
+    let (a, _, _, q) = CLAMPED_PLATE;
+    let centre = -nearest_value(&out.surface_field, "disp_z", [0.5 * a, 0.5 * a])?;
+    Ok(vec![
+        Check::new("plate centre deflection w = α q a⁴ / D (m)", centre, clamped_plate_centre_deflection(), 0.03),
+        Check::new("plate applied force q a² (N)", -out.summary.applied_force_n[2], q * a * a, 1e-9),
+        Check::at_most("plate equilibrium error", out.summary.equilibrium_error_rel, 1e-6),
+    ])
+}
+
+/// Node field `name` at the shell node nearest `(x, y)`.
+fn nearest_value(field: &WireSurfaceField, name: &str, at: [f64; 2]) -> crate::oracles::OracleResult<f64> {
+    let f = field.field(0, name).ok_or_else(|| format!("no {name} field"))?;
+    let d2 = |p: &[f32; 3]| (f64::from(p[0]) - at[0]).powi(2) + (f64::from(p[1]) - at[1]).powi(2);
+    let k = (0..field.positions_m.len().min(f.values.len()))
+        .min_by(|&i, &j| d2(&field.positions_m[i]).total_cmp(&d2(&field.positions_m[j])))
+        .ok_or("the shell has no nodes")?;
+    Ok(f64::from(f.values[k]))
+}
+
 /// Mean of node field `name` over the shell nodes at `x = L` (the loaded tip).
 fn tip_mean(field: &WireSurfaceField, name: &str) -> crate::oracles::OracleResult<f64> {
     let f = field.field(0, name).ok_or_else(|| format!("no {name} field"))?;
@@ -1212,6 +1362,54 @@ mod tests {
         // 30 MPa ≪ S_e = 200 MPa.
         assert!(f.infinite_life);
         assert!(out.surface_field.field(0, fx_sim_wire::FIELD_FATIGUE_SF).is_some());
+    }
+
+    /// Gate 12 plate oracle: two-way bending with Poisson coupling against Kirchhoff.
+    #[test]
+    fn gate_12_clamped_plate_oracle_passes() {
+        let checks = shell_clamped_plate_oracle().expect("plate oracle runs");
+        for c in &checks {
+            println!("{}", c.line());
+        }
+        assert!(checks.iter().all(crate::oracles::Check::passes));
+    }
+
+    /// An empty face list once meant every face: both skins and the edges of the plate became a
+    /// closed box of full-thickness shells, about 8 times too stiff in bending
+    /// (`2 t³/12 + 2 t (t/2)² = 2 t³/3` against `t³/12`). It is refused, and so is naming every face.
+    #[test]
+    fn an_empty_or_closed_shell_face_list_is_refused() {
+        let mut job = clamped_plate_job();
+        job.shell = Some(WireShellSection { face_names: Vec::new(), thickness_m: 0.001, offset: 0.0 });
+        let err = solve(&job).err().expect("an empty face list is refused").to_wire();
+        assert_eq!(err.code, fx_sim_wire::WireErrorCode::InvalidInput, "{err:?}");
+        assert!(err.message.contains("no faces picked"), "{}", err.message);
+        assert!(err.hint.as_deref().is_some_and(|h| h.contains("one skin")), "{err:?}");
+
+        let every: Vec<String> = job.geometry.faces.iter().map(|f| f.persistent_name.clone()).collect();
+        job.shell = Some(WireShellSection { face_names: every, thickness_m: 0.001, offset: 0.0 });
+        let err = solve(&job).err().expect("every face is refused").to_wire();
+        assert_eq!(err.code, fx_sim_wire::WireErrorCode::InvalidInput, "{err:?}");
+        assert!(err.message.contains("close around a volume"), "{}", err.message);
+
+        // The welded mesh of every face is closed; one skin is open.
+        let all: BTreeSet<u32> = (0..6).collect();
+        assert!(ShellMesh::build(&job.geometry, &all, 0.01, 1e-9, 1_000_000).expect("mesh").is_closed());
+        let skin: BTreeSet<u32> = [5].into_iter().collect();
+        assert!(!ShellMesh::build(&job.geometry, &skin, 0.01, 1e-9, 1_000_000).expect("mesh").is_closed());
+    }
+
+    #[test]
+    fn both_skins_of_one_wall_warn() {
+        let job = clamped_plate_job();
+        let g = &job.geometry;
+        let name = |f: u32| g.faces[f as usize].persistent_name.clone();
+        let skins: BTreeSet<u32> = [4, 5].into_iter().collect(); // Z_MIN, Z_MAX: 1 mm apart.
+        let w = opposed_skins_warning(g, &skins, 0.001, name).expect("both skins warn");
+        assert!(w.contains("Z_MIN") && w.contains("Z_MAX") && w.contains("1.000 mm"), "{w}");
+        // A skin and a side face, or two sides 100 mm apart, do not.
+        assert_eq!(opposed_skins_warning(g, &[0, 5].into_iter().collect(), 0.001, name), None);
+        assert_eq!(opposed_skins_warning(g, &[0, 1].into_iter().collect(), 0.001, name), None);
     }
 
     #[test]

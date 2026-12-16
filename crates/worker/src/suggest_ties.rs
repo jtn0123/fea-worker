@@ -456,7 +456,7 @@ pub fn run_suggest_folder(dir: &Path) -> Result<WireSuggestTiesResponse, WorkerE
         Some(v) => return Err(WorkerError::ProtocolMismatch(u32::try_from(v).unwrap_or(u32::MAX))),
         None => return Err(WorkerError::invalid(Some(REQUEST_FILE), "protocol_version is missing")),
     }
-    let req: WireSuggestTiesRequest = serde_json::from_value(raw)?;
+    let req: WireSuggestTiesRequest = serde_json::from_value(raw).map_err(WorkerError::from_job_json)?;
     let response = suggest_ties(&req)?;
     let out = serde_json::to_vec_pretty(&response).map_err(|e| WorkerError::Internal(e.to_string()))?;
     write_atomic(&dir.join(RESPONSE_FILE), &out)?;

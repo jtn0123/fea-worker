@@ -36,6 +36,11 @@ pub enum WorkerError {
     Io(#[from] std::io::Error),
     #[error("request.json is not a valid job: {0}")]
     Json(#[from] serde_json::Error),
+    /// A job (in this worker's protocol version) with a field or kind this build does not know:
+    /// it was written by a newer SolidCraft. Refused, since ignoring the setting would solve a
+    /// different study and report success.
+    #[error("request.json has a setting this fea-worker does not understand ({0}); it was written by a newer SolidCraft")]
+    NewerJob(String),
 }
 
 impl WorkerError {
@@ -48,13 +53,20 @@ impl WorkerError {
         WorkerError::InvalidInput { owner: owner.map(str::to_string), message: message.into(), hint: Some(hint.into()) }
     }
 
+    /// A request that does not decode: a field or kind this build does not know is a
+    /// [`WorkerError::NewerJob`] (update the worker), anything else plain invalid JSON.
+    pub fn from_job_json(err: serde_json::Error) -> Self {
+        let text = err.to_string();
+        if text.starts_with("unknown field") || text.starts_with("unknown variant") { WorkerError::NewerJob(text) } else { WorkerError::Json(err) }
+    }
+
     /// The structured form written to `results/error.json`.
     pub fn to_wire(&self) -> WireError {
         let (code, owner, hint, free_motions): (WireErrorCode, Option<String>, Option<&str>, Vec<String>) = match self {
             WorkerError::ProtocolMismatch(_) => (
                 WireErrorCode::ProtocolMismatch,
                 None,
-                Some("SolidCraft and fea-worker speak different protocol versions; update them to matching releases."),
+                Some("SolidCraft and fea-worker speak different protocol versions; update fea-worker (or SolidCraft) so their releases match."),
                 Vec::new(),
             ),
             WorkerError::UnknownFace { owner, .. } => (
@@ -105,6 +117,7 @@ impl WorkerError {
             WorkerError::NotConverged { .. } => (WireErrorCode::LimitExceeded, Some("analysis".into()), Some(NOT_CONVERGED_HINT), Vec::new()),
             WorkerError::Internal(_) | WorkerError::Io(_) => (WireErrorCode::Internal, None, None, Vec::new()),
             WorkerError::Json(_) => (WireErrorCode::InvalidInput, Some("request.json".into()), None, Vec::new()),
+            WorkerError::NewerJob(_) => (WireErrorCode::ProtocolMismatch, Some("request.json".into()), Some(NEWER_JOB_HINT), Vec::new()),
             WorkerError::Mesh(e) => {
                 let (code, hint) = mesh_code(e);
                 (code, None, hint, Vec::new())
@@ -122,6 +135,8 @@ impl WorkerError {
     }
 }
 
+const NEWER_JOB_HINT: &str =
+    "This fea-worker is older than the SolidCraft that wrote the study: update fea-worker to the matching release (or rebuild it from source).";
 const MESH_HINT: &str = "The mesher could not build valid elements; simplify tiny features or slivers, or try a different element size.";
 const LIMIT_HINT: &str = "The model is too large for the current limits; use a larger element size, linear elements, or raise the limit.";
 const FACTOR_HINT: &str = "The solver needs more memory than allowed; use a larger element size or raise max_factor_entries in the study limits.";

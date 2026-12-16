@@ -743,6 +743,13 @@ fn solver_limits(job: &WireJob) -> (Limits, usize) {
     (limits, job.limits.max_threads.unwrap_or_else(default_worker_threads))
 }
 
+/// Run `f` on the job's thread cap (`limits.max_threads`, else [`default_worker_threads`]), for
+/// solvers that take their own limits type and so do not use [`solver_limits`]'s.
+fn with_job_threads<R: Send>(job: &WireJob, f: impl FnOnce() -> R + Send) -> R {
+    let (_, threads) = solver_limits(job);
+    fieldcraft_parallel::with_threads(threads, f)
+}
+
 /// Adds, for every tie FieldCraft reports with secondary nodes that stay free (no main face
 /// within the position tolerance), a warning naming the tie as the user called it.
 fn surface_tie_warnings(warnings: &mut Vec<String>, tie_names: &[(String, String)]) {
@@ -2284,10 +2291,11 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
 
     // --- Gate 12: Phase 5C fatigue life, section-cut volume field and thin-wall shells ---
     println!("=== Gate 12: Phase 5C Fatigue (S–N), Section-Cut Volume Field & Shells vs Analytical Oracles ===");
-    let gate_12: [(&str, oracles::Oracle); 3] = [
+    let gate_12: [(&str, oracles::Oracle); 4] = [
         ("Fatigue bar: Basquin S–N life, Goodman mean stress, endurance limit", fatigue::fatigue_oracle),
         ("Section-cut volume field (FXVF v1) of the axial bar", volume_field::volume_field_oracle),
         ("Shell cantilever 100×20×1 mm: tip deflection FL³/3EI and root stress 6FL/bt²", shell::shell_cantilever_oracle),
+        ("Shell clamped square plate 100×100×1 mm, ν = 0.3, 1 kPa: centre deflection α q a⁴/D (Kirchhoff)", shell::shell_clamped_plate_oracle),
     ];
     for (title, oracle) in gate_12 {
         let t0 = Instant::now();
@@ -2380,6 +2388,10 @@ fn default_worker_threads() -> usize {
 
 /// Exit when the parent closes our stdin (it died or cancelled the job). With a job folder,
 /// leave a `cancelled` error behind so the parent never mistakes the folder for a result.
+///
+/// Everything before the exit is best effort: a parent that died has usually closed our stderr
+/// too, and `eprintln!` panics on a closed pipe, which would end only this thread and leave the
+/// solve running as an orphan.
 fn spawn_stdin_eof_watchdog(job_dir: Option<PathBuf>) {
     std::thread::spawn(move || {
         use std::io::Read;
@@ -2392,7 +2404,7 @@ fn spawn_stdin_eof_watchdog(job_dir: Option<PathBuf>) {
                 Err(_) => break "parent stdin read error",
             }
         };
-        eprintln!("fea-worker: {why}; exiting");
+        log_stderr(format_args!("fea-worker: {why}; exiting"));
         if let Some(dir) = job_dir {
             write_error_json(&dir, &WorkerError::Cancelled);
         }
@@ -2547,8 +2559,14 @@ fn write_error_json(job_dir: &Path, err: &WorkerError) {
         .and_then(|()| serde_json::to_vec_pretty(&err.to_wire()).map_err(std::io::Error::other))
         .and_then(|bytes| write_atomic(&results_dir.join("error.json"), &bytes));
     if let Err(e) = written {
-        eprintln!("fea-worker: could not write results/error.json: {e}");
+        log_stderr(format_args!("fea-worker: could not write results/error.json: {e}"));
     }
+}
+
+/// One line on stderr, best effort: unlike `eprintln!`, a closed stderr (a parent that died)
+/// never panics.
+fn log_stderr(line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// One newline-delimited [`WireProgress`] JSON object on stdout, flushed at once.
@@ -2574,7 +2592,7 @@ fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(),
         Some(v) => return Err(WorkerError::ProtocolMismatch(u32::try_from(v).unwrap_or(u32::MAX))),
         None => return Err(WorkerError::invalid(Some("request.json"), "protocol_version is missing")),
     }
-    let mut job: WireJob = serde_json::from_value(raw)?;
+    let mut job: WireJob = serde_json::from_value(raw).map_err(WorkerError::from_job_json)?;
     if let Some(t) = max_threads_override {
         job.limits.max_threads = Some(t);
     }
@@ -2612,15 +2630,15 @@ fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(),
     }
     write_atomic(&results_dir.join("summary.json"), &serde_json::to_vec_pretty(&summary)?)?;
     match (&summary.modal, &summary.buckling) {
-        (_, Some(b)) => eprintln!(
+        (_, Some(b)) => log_stderr(format_args!(
             "fea-worker: {} solved: {} nodes, {} elements, {} buckling modes: load factors {}",
             summary.job_id,
             summary.node_count,
             summary.element_count,
             b.modes.len(),
             b.modes.iter().map(|m| format!("{:.4}", m.load_factor)).collect::<Vec<_>>().join(", ")
-        ),
-        (Some(modal), None) => eprintln!(
+        )),
+        (Some(modal), None) => log_stderr(format_args!(
             "fea-worker: {} solved: {} nodes, {} elements, {} modes ({} rigid-body): {} Hz",
             summary.job_id,
             summary.node_count,
@@ -2628,15 +2646,15 @@ fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(),
             modal.modes.len(),
             modal.rigid_body_mode_count,
             modal.modes.iter().map(|m| format!("{:.2}", m.frequency_hz)).collect::<Vec<_>>().join(", ")
-        ),
-        (None, None) => eprintln!(
+        )),
+        (None, None) => log_stderr(format_args!(
             "fea-worker: {} solved: {} nodes, {} elements, max von Mises {:.4} MPa, max displacement {:.6} mm",
             summary.job_id,
             summary.node_count,
             summary.element_count,
             summary.max_von_mises_pa * 1e-6,
             summary.max_displacement_m * 1e3
-        ),
+        )),
     }
     Ok(())
 }
@@ -2662,9 +2680,13 @@ fn run_command(args: &[String]) -> ! {
         Err(e) => {
             write_error_json(&dir, &e);
             let wire = e.to_wire();
-            eprintln!("fea-worker: error [{}]: {}", serde_json::to_string(&wire.code).unwrap_or_default().trim_matches('"'), wire.message);
+            log_stderr(format_args!(
+                "fea-worker: error [{}]: {}",
+                serde_json::to_string(&wire.code).unwrap_or_default().trim_matches('"'),
+                wire.message
+            ));
             if let Some(hint) = &wire.hint {
-                eprintln!("fea-worker: hint: {hint}");
+                log_stderr(format_args!("fea-worker: hint: {hint}"));
             }
             std::process::exit(1);
         }
@@ -3389,5 +3411,18 @@ mod tests {
         assert_eq!(summary_of().volume_vtu_file, None);
         assert!(!dir.join("results/mesh.vtu").exists(), "a stale volume export was left behind");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Solvers with their own limits type (CFD's lattice Boltzmann) run on the job's thread cap,
+    /// not on the default pool of every core.
+    #[test]
+    fn with_job_threads_applies_the_job_thread_cap() {
+        let mut job = axial_bar_job();
+        job.limits.max_threads = Some(2);
+        assert_eq!(with_job_threads(&job, fieldcraft_parallel::current_threads), 2);
+        job.limits.max_threads = Some(1);
+        assert_eq!(with_job_threads(&job, fieldcraft_parallel::current_threads), 1);
+        job.limits.max_threads = None;
+        assert_eq!(with_job_threads(&job, fieldcraft_parallel::current_threads), default_worker_threads());
     }
 }

@@ -1,12 +1,12 @@
 {
   "worker_info": {
-    "protocol_version": 2,
+    "protocol_version": 3,
     "worker_version": "0.1.0",
     "worker_git_rev": "abc1234",
     "fieldcraft_rev": "cd61ee70"
   },
   "job": {
-    "protocol_version": 2,
+    "protocol_version": 3,
     "job_id": "job-0001",
     "study_id": "study-bracket",
     "geometry": {
@@ -202,7 +202,7 @@
     "fraction": 0.55
   },
   "summary": {
-    "protocol_version": 2,
+    "protocol_version": 3,
     "job_id": "job-0001",
     "study_id": "study-bracket",
     "node_count": 730,
@@ -238,10 +238,10 @@
     "surface_field_file": "surface_field.bin",
     "surface_max_von_mises_pa": 10000000.0,
     "stress_is_nodal_averaged": true,
-    "worker_fingerprint": "p2:0.1.0:abc1234:cd61ee70"
+    "worker_fingerprint": "p3:0.1.0:abc1234:cd61ee70"
   },
   "error": {
-    "protocol_version": 2,
+    "protocol_version": 3,
     "code": "under_constrained",
     "message": "the supports leave the part free to move: free to slide along Y; free to rotate about X",
     "owner": "constraints",

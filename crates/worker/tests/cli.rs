@@ -303,6 +303,102 @@ fn old_protocol_request_is_a_protocol_mismatch() {
     assert!(err.hint.is_some());
 }
 
+/// A job written by a newer SolidCraft (same protocol version, one setting this worker does not
+/// know) is refused with advice to update the worker, never solved without the setting.
+#[test]
+fn a_job_with_an_unknown_setting_is_refused_with_update_advice() {
+    let dir = job_dir("unknown-setting");
+    let mut request = serde_json::to_value(box_job(
+        "cli-newer",
+        vec![WireConstraint::Fixed { name: "Clamp".into(), face_refs: Vec::new(), face_names: vec!["X_MIN".into()] }],
+    ))
+    .expect("job");
+    request["shell"] = serde_json::json!({ "thickness_m": 0.002, "offset_from_the_future": 0.5 });
+    let out = run_job(&dir, &request);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let err = read_error(&dir);
+    assert_eq!(err.code, WireErrorCode::ProtocolMismatch);
+    assert!(err.message.contains("offset_from_the_future"), "{}", err.message);
+    assert!(err.hint.as_deref().is_some_and(|h| h.contains("update fea-worker")), "{:?}", err.hint);
+    assert!(!dir.join("results/summary.json").exists());
+    // A protocol-2 request (any app from before the v3 bump) is refused the same way.
+    request["protocol_version"] = 2.into();
+    let out = run_job(&dir, &request);
+    assert_eq!(out.status.code(), Some(1));
+    let err = read_error(&dir);
+    assert_eq!(err.code, WireErrorCode::ProtocolMismatch);
+    assert!(err.hint.as_deref().is_some_and(|h| h.contains("update fea-worker")), "{:?}", err.hint);
+}
+
+/// A static job on the box with a finer mesh (about 0.6 s in release): long enough, next to the
+/// watchdog's millisecond reaction, that a cancel always lands mid-solve, and short enough that
+/// a broken watchdog fails the test quickly instead of hanging it.
+fn slow_job(job_id: &str) -> WireJob {
+    let mut job = box_job(job_id, vec![WireConstraint::Fixed { name: "Clamp".into(), face_refs: Vec::new(), face_names: vec!["X_MIN".into()] }]);
+    job.mesh.target_size_m = Some(SLOW_MESH_SIZE_M);
+    job.mesh.max_tets = 2_000_000;
+    job
+}
+
+const SLOW_MESH_SIZE_M: f64 = 0.0025;
+
+/// Wait up to `limit` for `child` to exit; kill it (so a failing test leaves no solver behind)
+/// and return `None` if it does not.
+fn wait_with_deadline(child: &mut std::process::Child, limit: std::time::Duration) -> Option<std::process::ExitStatus> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < limit {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            return Some(status);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn spawn_watched(dir: &Path, stderr: Stdio) -> std::process::Child {
+    worker().arg("run").arg(dir).arg("--watch-stdin").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).spawn().expect("spawn worker")
+}
+
+/// Cancel from the app: the job is running (its first progress line is out) when the parent
+/// closes the worker's stdin. The worker stops at once with exit 130 and a `cancelled`
+/// error.json, and leaves no summary for the parent to mistake for a result.
+#[test]
+fn closing_stdin_mid_solve_cancels_the_job() {
+    use std::io::BufRead;
+    let dir = job_dir("cancel-mid-solve");
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&slow_job("cli-cancel")).expect("request")).expect("write request");
+    let mut child = spawn_watched(&dir, Stdio::piped());
+    let stdout = child.stdout.take().expect("stdout");
+    let mut first = String::new();
+    std::io::BufReader::new(stdout).read_line(&mut first).expect("first progress line");
+    let p: WireProgress = serde_json::from_str(first.trim()).expect("progress");
+    assert_eq!(p.stage, WireStage::Validating);
+    drop(child.stdin.take());
+    let status = wait_with_deadline(&mut child, std::time::Duration::from_secs(5)).expect("the worker exits within 5 s of a cancel");
+    assert_eq!(status.code(), Some(130));
+    assert_eq!(read_error(&dir).code, WireErrorCode::Cancelled);
+    assert!(!dir.join("results/summary.json").exists());
+}
+
+/// The parent died: its end of the worker's stdin and stderr closed together. Writing the
+/// watchdog's message to the dead stderr must not stop it from exiting (an `eprintln!` there
+/// panicked and left the solve running as an orphan).
+#[test]
+fn parent_death_with_stderr_closed_still_exits() {
+    let dir = job_dir("parent-died");
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&slow_job("cli-orphan")).expect("request")).expect("write request");
+    let mut child = spawn_watched(&dir, Stdio::piped());
+    drop(child.stderr.take());
+    drop(child.stdin.take());
+    // The progress pipe stays open but unread, as a dead parent would leave it.
+    let status = wait_with_deadline(&mut child, std::time::Duration::from_secs(5)).expect("the worker exits within 5 s of its parent");
+    assert_eq!(status.code(), Some(130), "the watchdog must exit the process, not just its own thread");
+    assert_eq!(read_error(&dir).code, WireErrorCode::Cancelled);
+    assert!(!dir.join("results/summary.json").exists());
+}
+
 #[test]
 fn garbage_request_is_invalid_input() {
     let dir = job_dir("garbage");

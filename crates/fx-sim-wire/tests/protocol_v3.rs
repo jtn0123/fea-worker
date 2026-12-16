@@ -1,7 +1,11 @@
-//! Protocol v2 golden fixture: SolidCraft (`fx-fea-types`) mirrors these bytes exactly.
+//! Protocol v3 golden fixture: SolidCraft (`fx-fea-types`) mirrors these bytes exactly.
 //!
-//! Regenerate after an intentional protocol change with
-//! `FX_UPDATE_GOLDEN=1 cargo test -p fx-sim-wire --test protocol_v2`.
+//! Regenerate after an intentional protocol change (and bump [`PROTOCOL_VERSION`]) with
+//! `FX_UPDATE_GOLDEN=1 cargo test -p fx-sim-wire --test protocol_v3`, then copy the fixture to
+//! SolidCraft's `crates/fx-fea-types/tests/fixtures/`.
+//!
+//! v2 -> v3: only the version changed in this bundle (`protocol_version` 2 -> 3, and the
+//! worker fingerprint `p2:` -> `p3:`); its fields and tags are unchanged.
 
 use fx_sim_wire::*;
 use serde::{Deserialize, Serialize};
@@ -15,7 +19,7 @@ struct GoldenBundle {
     error: WireError,
 }
 
-const GOLDEN_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/protocol_v2_golden.json");
+const GOLDEN_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/protocol_v3_golden.json");
 
 fn golden_bundle() -> GoldenBundle {
     let worker_info = WireWorkerInfo {
@@ -191,14 +195,14 @@ fn golden_fixture_round_trips_byte_for_byte() {
 #[test]
 fn golden_fixture_uses_the_frozen_tags() {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(GOLDEN_PATH).expect("fixture")).expect("json");
-    assert_eq!(v["worker_info"]["protocol_version"], 2);
+    assert_eq!(v["worker_info"]["protocol_version"], 3);
     assert_eq!(v["progress"]["stage"], "solving");
     assert_eq!(v["error"]["code"], "under_constrained");
     assert_eq!(v["job"]["constraints"][0]["kind"], "fixed");
     assert_eq!(v["job"]["loads"][0]["kind"], "force_on_faces");
     assert_eq!(v["job"]["geometry"]["faces"][1]["analytic"]["kind"], "cylinder");
     assert!(v["job"]["geometry"]["triangles"].is_array());
-    assert_eq!(v["summary"]["worker_fingerprint"], "p2:0.1.0:abc1234:cd61ee70");
+    assert_eq!(v["summary"]["worker_fingerprint"], "p3:0.1.0:abc1234:cd61ee70");
 }
 
 #[test]
@@ -242,7 +246,7 @@ fn optional_fields_are_omitted_and_defaulted() {
         free_motions: Vec::new(),
     };
     let text = serde_json::to_string(&bare).expect("serializes");
-    assert_eq!(text, r#"{"protocol_version":2,"code":"internal","message":"boom"}"#);
+    assert_eq!(text, r#"{"protocol_version":3,"code":"internal","message":"boom"}"#);
     assert_eq!(serde_json::from_str::<WireError>(&text).expect("parses"), bare);
 
     let p = WireProgress { stage: WireStage::Meshing, message: "Meshing".into(), fraction: None };
@@ -263,6 +267,52 @@ fn v1_summary_without_new_fields_still_reads() {
     assert_eq!(s.surface_max_von_mises_pa, 0.0);
     assert!(!s.stress_is_nodal_averaged);
     assert!(s.worker_fingerprint.is_empty());
+}
+
+/// v3: a job field this build does not know is refused, never dropped. A stale worker that
+/// silently ignored a newer `shell`, `contacts` or analysis setting would solve a different
+/// study and report success. Summaries and errors (worker -> app) stay lenient.
+#[test]
+fn a_job_with_an_unknown_field_is_refused_at_every_level() {
+    let job = serde_json::to_value(golden_bundle().job).expect("job");
+    let refused = |edit: &dyn Fn(&mut serde_json::Value), field: &str| {
+        let mut v = job.clone();
+        edit(&mut v);
+        let err = serde_json::from_value::<WireJob>(v).expect_err("unknown field must be refused").to_string();
+        assert!(err.contains("unknown field") && err.contains(field), "{field}: {err}");
+    };
+    refused(&|v| v["shell_from_the_future"] = 1.into(), "shell_from_the_future");
+    refused(&|v| v["geometry"]["sheen"] = 1.into(), "sheen");
+    refused(&|v| v["geometry"]["faces"][0]["colour"] = "red".into(), "colour");
+    refused(&|v| v["geometry"]["faces"][0]["analytic"]["tilt"] = 1.into(), "tilt");
+    refused(&|v| v["material"]["creep"] = 1.into(), "creep");
+    refused(&|v| v["mesh"]["adaptive"] = true.into(), "adaptive");
+    refused(&|v| v["limits"]["max_gpus"] = 1.into(), "max_gpus");
+    refused(&|v| v["constraints"][0]["stiffness"] = 1.into(), "stiffness");
+    refused(&|v| v["loads"][0]["ramp"] = 1.into(), "ramp");
+    refused(&|v| v["analysis"] = serde_json::json!({"kind": "modal", "modes": 3, "damping": 0.02}), "damping");
+    refused(
+        &|v| {
+            v["contacts"] = serde_json::json!([{"name": "C", "main": [], "secondary": [], "friction": 0.1, "adhesion": 1.0}]);
+        },
+        "adhesion",
+    );
+    // An analysis kind this build does not know is refused as well.
+    let mut v = job.clone();
+    v["analysis"] = serde_json::json!({"kind": "acoustics"});
+    let err = serde_json::from_value::<WireJob>(v).expect_err("unknown kind").to_string();
+    assert!(err.contains("unknown variant"), "{err}");
+    // The suggest-ties request is a job too.
+    let err = serde_json::from_str::<WireSuggestTiesRequest>(r#"{"protocol_version":3,"bodies":[],"tolerance_m":0.001,"angle":5}"#)
+        .expect_err("unknown field")
+        .to_string();
+    assert!(err.contains("unknown field `angle`"), "{err}");
+    // The golden job itself still parses: deny_unknown_fields refuses only what is unknown.
+    assert_eq!(serde_json::from_value::<WireJob>(job).expect("golden job"), golden_bundle().job);
+    // Worker output stays lenient, so an older app can still read a newer summary.
+    let mut summary = serde_json::to_value(golden_bundle().summary).expect("summary");
+    summary["field_from_the_future"] = 1.into();
+    assert!(serde_json::from_value::<WireResultSummary>(summary).is_ok());
 }
 
 /// Phase 2C additions: every new support, load and mesh control round-trips, uses its frozen
@@ -1240,6 +1290,7 @@ fn phase_5a_cfd_flow_and_summary_round_trip() {
         max_solid_temperature_c: Some(23.55),
         streamlines: vec![WireStreamline { points_m: vec![[-0.0275, 0.0, 0.0], [-0.026, 0.0, 0.0]], speed_m_s: vec![2.0, 2.0] }],
         convergence: None,
+        fluid_conductivity_factor: Some(31.48),
     });
     let text = serde_json::to_string_pretty(&summary).expect("summary");
     let parsed: WireResultSummary = serde_json::from_str(&text).expect("summary parses");
@@ -1248,6 +1299,7 @@ fn phase_5a_cfd_flow_and_summary_round_trip() {
     let v: serde_json::Value = serde_json::from_str(&text).expect("json");
     assert_eq!(v["cfd"]["grid_dims"][0], 66);
     assert_eq!(v["cfd"]["mode"], "external");
+    assert_eq!(v["cfd"]["fluid_conductivity_factor"], 31.48);
 
     // A flow without heat leaves its temperatures and an empty streamline list out.
     let bare = WireCfdSummary {
@@ -1255,11 +1307,12 @@ fn phase_5a_cfd_flow_and_summary_round_trip() {
         max_temperature_c: None,
         max_solid_temperature_c: None,
         streamlines: Vec::new(),
+        fluid_conductivity_factor: None,
         ..summary.cfd.clone().expect("cfd")
     };
     let v = serde_json::to_value(&bare).expect("bare cfd");
     let obj = v.as_object().expect("object");
-    for key in ["min_temperature_c", "max_temperature_c", "max_solid_temperature_c", "streamlines", "convergence"] {
+    for key in ["min_temperature_c", "max_temperature_c", "max_solid_temperature_c", "streamlines", "convergence", "fluid_conductivity_factor"] {
         assert!(!obj.contains_key(key), "{key}");
     }
     assert_eq!(serde_json::from_value::<WireCfdSummary>(v).expect("parses"), bare);

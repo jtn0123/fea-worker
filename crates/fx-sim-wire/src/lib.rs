@@ -10,8 +10,12 @@
 use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. v2 adds worker identity, typed errors, stage progress and honest
-/// stress metrics; v1 requests are refused with [`WireErrorCode::ProtocolMismatch`].
-pub const PROTOCOL_VERSION: u32 = 2;
+/// stress metrics. v3 covers everything added since (assemblies, ties, contacts, fatigue, shells
+/// and the thermal, nonlinear, transient, harmonic, topology, drop-test, random-vibration and CFD
+/// analyses) and makes the worker refuse a job field it does not know (`deny_unknown_fields` on
+/// every job-side type) instead of dropping it. Bump this on every wire change; a request in any
+/// other version is refused with [`WireErrorCode::ProtocolMismatch`].
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Pinned FieldCraft numerical-crate revision the worker is built against.
 pub const FIELDCRAFT_REV: &str = "cd61ee70";
@@ -37,6 +41,7 @@ pub fn mm3_to_m3(vol_mm3: f64) -> f64 {
 
 /// Top-level immutable analysis job written to `request.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireJob {
     pub protocol_version: u32,
     pub job_id: String,
@@ -78,7 +83,7 @@ pub struct WireJob {
 
 /// The kind of analysis a [`WireJob`] asks for.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WireAnalysisType {
     #[default]
     Static,
@@ -407,6 +412,7 @@ pub fn default_cfd_inlet_temp_c() -> f64 {
 
 /// Riks–Crisfield arc-length control for snap-through / limit points (Phase 5B).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireArcLength {
     /// `false` = Crisfield cylindrical arc (default), `true` = spherical arc.
     #[serde(default)]
@@ -621,6 +627,7 @@ fn is_zero_f64(v: &f64) -> bool {
 
 /// Face-tagged closed boundary triangulation in SI metres, plus exact analytic surfaces.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireGeometry {
     /// Vertex positions in metres.
     pub positions_m: Vec<[f64; 3]>,
@@ -638,6 +645,7 @@ pub struct WireGeometry {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireFace {
     pub persistent_name: String,
     /// True when SolidCraft history naming fell back to geometric inference.
@@ -650,7 +658,7 @@ pub struct WireFace {
 
 /// Analytic surface primitives in SI metres (matching `fieldcraft_mesh::tet::geometry::AnalyticSurface`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WireAnalyticSurface {
     Plane { point_m: [f64; 3], normal: [f64; 3] },
     Cylinder { origin_m: [f64; 3], axis: [f64; 3], radius_m: f64 },
@@ -661,6 +669,7 @@ pub enum WireAnalyticSurface {
 
 /// Isotropic engineering material in SI units.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireMaterial {
     pub name: String,
     pub young_pa: f64,
@@ -686,6 +695,7 @@ pub struct WireMaterial {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireMeshSettings {
     /// Target element edge length in metres (`None` = automatic).
     pub target_size_m: Option<f64>,
@@ -704,6 +714,7 @@ pub struct WireMeshSettings {
 
 /// A finer element size on some faces (a mesh size control).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireLocalMeshSize {
     pub name: String,
     #[serde(default)]
@@ -729,7 +740,7 @@ fn default_max_tets() -> usize {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WireConstraint {
     Fixed {
         name: String,
@@ -844,7 +855,7 @@ impl WireConstraint {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WireLoad {
     /// Total force distributed over faces in newtons (converted to uniform face traction = F / A).
     ForceOnFaces {
@@ -991,6 +1002,7 @@ fn resolve_face_refs(refs: &[WireFaceRef], names: &[String]) -> Vec<WireFaceRef>
 
 /// One solid body in a multi-body assembly job (SI units).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireBody {
     /// World/display identifier for diagnostics, face tags, and per-body summaries.
     pub id: String,
@@ -1005,6 +1017,7 @@ pub struct WireBody {
 
 /// Body-qualified face reference in a multi-body `WireJob`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireFaceRef {
     /// 0-based index into `WireJob.bodies`.
     pub body: u32,
@@ -1013,6 +1026,7 @@ pub struct WireFaceRef {
 
 /// Bonded mortar tie between two non-matching body surfaces (`fieldcraft_model::Tie`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireTie {
     pub name: String,
     pub main: Vec<WireFaceRef>,
@@ -1023,6 +1037,7 @@ pub struct WireTie {
 
 /// Unilateral (no-tension) penalty contact between two body surfaces (Phase 4A).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireContact {
     pub name: String,
     pub main: Vec<WireFaceRef>,
@@ -1058,6 +1073,7 @@ fn default_suggest_tolerance_m() -> f64 {
 
 /// `<dir>/suggest_request.json` of `fea-worker suggest-ties <dir>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireSuggestTiesRequest {
     pub protocol_version: u32,
     pub bodies: Vec<WireBody>,
@@ -1085,6 +1101,7 @@ pub struct WireSuggestTiesResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireLimits {
     #[serde(default)]
     pub max_threads: Option<usize>,
@@ -1308,6 +1325,13 @@ pub struct WireCfdSummary {
     /// residual. Absent from older workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convergence: Option<WireCfdConvergence>,
+    /// With heat (CHT): how many times the fluid's conductivity was raised so the grid carries
+    /// its heat free of over- and undershoot (absent when it was not raised). A raise thickens
+    /// the thermal boundary layer and so overstates the heat the air takes from the part: the
+    /// part's temperature rise above the inlet comes out too small, and the part temperatures
+    /// are indicative only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fluid_conductivity_factor: Option<f64>,
 }
 
 /// Why a CFD run stopped.
@@ -1460,6 +1484,7 @@ pub fn default_design_cycles() -> f64 {
 
 /// S–N (Basquin) fatigue post-processing settings (Phase 5C, SI units).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireFatigueConfig {
     /// Load ratio `R = σ_min / σ_max` (`-1` fully reversed, `0` pulsating).
     #[serde(default = "default_load_ratio")]
@@ -1495,10 +1520,11 @@ pub struct WireFatigueSummary {
     pub infinite_life: bool,
 }
 
-/// Thin-wall shell idealization (Phase 5C): the named faces (all faces when empty) become
-/// `Tri3` shell elements of `thickness_m`, with the reference surface `offset` (a fraction of
+/// Thin-wall shell idealization (Phase 5C): the named faces (one skin or the mid-surface of each
+/// wall; an empty or closed list is refused) become `Tri3` shell elements of `thickness_m`, with the reference surface `offset` (a fraction of
 /// the thickness in `-0.5..=0.5`) from the mid-surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireShellSection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub face_names: Vec<String>,

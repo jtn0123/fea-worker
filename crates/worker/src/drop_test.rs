@@ -56,6 +56,9 @@ pub const MAX_FLOOR_FRICTION: f64 = 2.0;
 pub const MAX_DROP_HEIGHT_M: f64 = 1_000.0;
 /// History samples over the step (energies and the floor force).
 const HISTORY_SAMPLES: f64 = 2_000.0;
+/// Numbers the impact pass may keep in its frames together (8 bytes each): its frame spacing
+/// grows past one time step only when every step's frame would not fit.
+pub const IMPACT_OUTPUT_VALUES: usize = 12_000_000;
 /// Warning when a quadratic mesh setting is replaced by linear tetrahedra.
 pub const LINEAR_MESH_WARNING: &str = "The drop test meshes with linear tetrahedra (Tet4): the explicit solver integrates average-nodal-pressure Tet4 elements, so the quadratic element setting is ignored";
 
@@ -308,12 +311,47 @@ pub fn solve_drop_test_job(
     let Prepared { qmesh, mut model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, .. } = prepared;
     let s = DropSettings::of(&job.analysis)?;
     warnings.extend(extra_warning);
-    let n_unit = s.unit_normal().ok_or_else(|| WorkerError::invalid(Some("analysis"), "the floor normal must not be zero"))?;
     let v0 = s.initial_velocity();
     if layout.is_multi() {
         warnings.push("The bodies of a drop test fall together but do not touch each other: only the floor is in contact".into());
     }
 
+    let gravity = drop_model(job, &s, &qmesh, &mut model)?;
+
+    progress(WireStage::Solving, "Integrating the impact in time", 0.5);
+    let solve_start = Instant::now();
+    let (limits, threads) = solver_limits(job);
+    let explicit_limits = ExplicitLimits { max_increments: MAX_DROP_INCREMENTS, max_dofs: limits.max_dofs, ..ExplicitLimits::default() };
+    let res = fieldcraft_parallel::with_threads(threads, || solve_explicit(&model, Some(DROP_STEP), &explicit_limits)).map_err(explicit_error)?;
+    let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
+    warnings.extend(res.warnings.iter().cloned());
+    if !res.completed {
+        warnings.push(format!(
+            "The drop test stopped at its cap of {MAX_DROP_INCREMENTS} time increments, at t = {:.4e} s of {:.4e} s; shorten the duration or coarsen the mesh",
+            res.time, s.duration_s
+        ));
+    }
+
+    progress(WireStage::RecoveringStress, "Tracking the impact peak at every time step", 0.75);
+    let peak_start = Instant::now();
+    let impact = fieldcraft_parallel::with_threads(threads, || impact_pass(job, &s, &model, &qmesh, &layout, &res, v0, gravity, &explicit_limits))?;
+    let solve_elapsed_ms = solve_elapsed_ms + peak_start.elapsed().as_millis() as u64;
+
+    progress(WireStage::RecoveringStress, "Recovering the impact frames", 0.85);
+    finish(job, &s, &qmesh, &layout, &res, impact, v0, gravity, warnings, (mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel))
+}
+
+/// Completes a prepared drop test's model: the floor `floor_offset_m` below the lowest node,
+/// every node at the drop velocity, and gravity toward the floor unless the study has its own.
+/// Returns the gravity that acts.
+fn drop_model(
+    job: &WireJob,
+    s: &DropSettings,
+    qmesh: &fieldcraft_mesh::tet::QualityMesh,
+    model: &mut fieldcraft_model::Model,
+) -> Result<[f64; 3], WorkerError> {
+    let n_unit = s.unit_normal().ok_or_else(|| WorkerError::invalid(Some("analysis"), "the floor normal must not be zero"))?;
+    let v0 = s.initial_velocity();
     // The floor: `floor_offset_m` below the lowest node along the normal.
     let min_proj = qmesh.points.iter().map(|p| p[0] * n_unit[0] + p[1] * n_unit[1] + p[2] * n_unit[2]).fold(f64::INFINITY, f64::min);
     if !min_proj.is_finite() {
@@ -350,23 +388,211 @@ pub fn solve_drop_test_job(
         friction: if s.floor_friction == 0.0 { Friction::NONE } else { Friction::coulomb(s.floor_friction) },
     }];
     model.replace_step(step)?;
+    Ok(gravity)
+}
 
-    progress(WireStage::Solving, "Integrating the impact in time", 0.5);
-    let solve_start = Instant::now();
-    let (limits, threads) = solver_limits(job);
-    let explicit_limits = ExplicitLimits { max_increments: MAX_DROP_INCREMENTS, max_dofs: limits.max_dofs, ..ExplicitLimits::default() };
-    let res = fieldcraft_parallel::with_threads(threads, || solve_explicit(&model, Some(DROP_STEP), &explicit_limits)).map_err(explicit_error)?;
-    let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
-    warnings.extend(res.warnings.iter().cloned());
-    if !res.completed {
-        warnings.push(format!(
-            "The drop test stopped at its cap of {MAX_DROP_INCREMENTS} time increments, at t = {:.4e} s of {:.4e} s; shorten the duration or coarsen the mesh",
-            res.time, s.duration_s
-        ));
+/// What the impact pass found: the peak at (nearly) every explicit time step through the impact,
+/// which the output frames (`duration / (frames − 1)` apart) can step over.
+struct ImpactPeak {
+    /// The frame of the highest nodal von Mises stress, on the main run's time axis and
+    /// displacement (`None` when no stress built up).
+    frame: Option<NodalFrame>,
+    /// Floor force (N) and energies at that frame.
+    contact_force_n: f64,
+    energies: fieldcraft_explicit::Energies,
+    /// Largest floor force along the normal over every step (N), averaged over
+    /// [`FORCE_WINDOW_TRANSITS`] critical increments.
+    peak_contact_force_n: f64,
+    /// First and last time with a floor force (s), at step resolution.
+    contact: Option<(f64, f64)>,
+    /// Time between the pass's frames (s) and the smallest time step it took (s).
+    spacing_s: f64,
+    min_dt_s: f64,
+}
+
+/// Element wave transits (critical time increments) the reported floor force is averaged over.
+///
+/// The rigid floor stops the first layer of nodes within one time step, so the per-step force
+/// starts with a spike of about `m_layer v / Δt` (two to six times the plane-wave force
+/// `ρ c_L v A`, depending on where the touch falls within the step): a mesh artefact. Averaging
+/// over ten transits of a wave through one element removes it while keeping any feature longer
+/// than ten elements, such as the plateau of the impact.
+pub const FORCE_WINDOW_TRANSITS: f64 = 10.0;
+
+/// The largest mean of `values` over a trailing window `window` long (time-weighted: each sample
+/// holds over the step before it), over samples at `times`.
+fn windowed_peak(times: &[f64], values: &[f64], window: f64) -> f64 {
+    let n = times.len().min(values.len());
+    let mut cum = Vec::with_capacity(n);
+    let mut sum = 0.0;
+    for k in 0..n {
+        let dt = if k == 0 { 0.0 } else { times.get(k).copied().unwrap_or(0.0) - times.get(k - 1).copied().unwrap_or(0.0) };
+        let v = values.get(k).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+        sum += v * dt.max(0.0);
+        cum.push(sum);
     }
+    let raw = values.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
+    if window.is_nan() || window <= 0.0 || n < 2 {
+        return raw;
+    }
+    let mut best: f64 = 0.0;
+    let mut j = 0;
+    for i in 1..n {
+        let ti = times.get(i).copied().unwrap_or(0.0);
+        while j + 1 < i && times.get(j + 1).copied().unwrap_or(0.0) <= ti - window {
+            j += 1;
+        }
+        let span = ti - times.get(j).copied().unwrap_or(0.0);
+        if span >= 0.5 * window {
+            best = best.max((cum.get(i).copied().unwrap_or(0.0) - cum.get(j).copied().unwrap_or(0.0)) / span);
+        }
+    }
+    // Samples sparser than the window: the window holds one sample, so its value stands.
+    if best > 0.0 { best } else { raw }
+}
 
-    progress(WireStage::RecoveringStress, "Recovering the impact frames", 0.85);
-    finish(job, &s, &qmesh, &layout, &res, v0, gravity, warnings, (mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel))
+/// The first time `t > 0` the lowest node of a body in free flight, `offset` above the floor and
+/// moving at `v0`, reaches the floor under `gravity` (`None` when it never does).
+fn free_flight_contact_time(offset: f64, v0: [f64; 3], gravity: [f64; 3], n: [f64; 3]) -> Option<f64> {
+    if offset <= 0.0 {
+        return Some(0.0);
+    }
+    // offset + (v0·n) t + ½ (g·n) t² = 0.
+    let b = v0[0] * n[0] + v0[1] * n[1] + v0[2] * n[2];
+    let a = 0.5 * (gravity[0] * n[0] + gravity[1] * n[1] + gravity[2] * n[2]);
+    if a.abs() <= f64::EPSILON * b.abs().max(1.0) {
+        return (b < 0.0).then(|| -offset / b);
+    }
+    let disc = b * b - 4.0 * a * offset;
+    if disc < 0.0 {
+        return None;
+    }
+    let r = disc.sqrt();
+    [(-b - r) / (2.0 * a), (-b + r) / (2.0 * a)].into_iter().filter(|t| t.is_finite() && *t > 0.0).reduce(f64::min)
+}
+
+/// Bar-wave contact time `2 L / c` of the stiffest body (`L` the mesh's extent along the floor
+/// normal, `c = √(E / ρ)`): how long a stiff compact part touches a rigid floor (s).
+fn bar_wave_contact_time(qmesh: &fieldcraft_mesh::tet::QualityMesh, layout: &crate::assembly::BodyLayout, n: [f64; 3]) -> Option<f64> {
+    let along = qmesh.points.iter().map(|p| p[0] * n[0] + p[1] * n[1] + p[2] * n[2]);
+    let (lo, hi) = along.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+    let c = layout
+        .materials
+        .iter()
+        .filter_map(|m| m.density_kg_m3.filter(|d| *d > 0.0).map(|d| (m.young_pa / d).sqrt()))
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .reduce(f64::max)?;
+    let t = 2.0 * (hi - lo) / c;
+    (t.is_finite() && t > 0.0).then_some(t)
+}
+
+/// Re-runs the impact with a frame at every time step (or as close as [`IMPACT_OUTPUT_VALUES`]
+/// allows) and finds its peak nodal von Mises stress and floor force.
+///
+/// When gravity is the only load, the part falls without deforming until it touches, so the
+/// pass starts at the free-flight contact time `t_c` with the velocity `v0 + g t_c`, the floor
+/// against the lowest node and no stress, and covers the impact alone. Otherwise it replays the
+/// main run from `t = 0` (bit for bit: the time steps do not depend on the output) to the end of
+/// the contact.
+#[allow(clippy::too_many_arguments)]
+fn impact_pass(
+    job: &WireJob,
+    s: &DropSettings,
+    model: &fieldcraft_model::Model,
+    qmesh: &fieldcraft_mesh::tet::QualityMesh,
+    layout: &crate::assembly::BodyLayout,
+    res: &ExplicitResult,
+    v0: [f64; 3],
+    gravity: [f64; 3],
+    limits: &ExplicitLimits,
+) -> Result<Option<ImpactPeak>, WorkerError> {
+    let n_unit = s.unit_normal().unwrap_or([0.0, 0.0, 1.0]);
+    let h = &res.history;
+    let along = |f: &[f64; 3]| (f[0] * n_unit[0] + f[1] * n_unit[1] + f[2] * n_unit[2]).max(0.0);
+    let touched: Vec<f64> = h.time.iter().zip(&h.constraint_force).filter(|(_, f)| along(f) > 0.0).map(|(t, _)| *t).collect();
+    let sample_gap = s.duration_s / HISTORY_SAMPLES;
+    let bar = bar_wave_contact_time(qmesh, layout, n_unit).unwrap_or(sample_gap);
+    let gravity_only = active_loads(job).iter().all(|l| matches!(l, WireLoad::Gravity { .. }));
+    let shift = if gravity_only { free_flight_contact_time(s.floor_offset_m, v0, gravity, n_unit) } else { None };
+    let first = match (shift, touched.first()) {
+        (Some(t), _) => t,
+        (None, Some(&t)) => (t - sample_gap).max(0.0),
+        (None, None) => return Ok(None),
+    };
+    if first >= res.time {
+        return Ok(None);
+    }
+    // The impact: to a sample past the last floor force, and at least two bar-wave times.
+    let last_touch = touched.last().copied().unwrap_or(first);
+    let end = (last_touch + 2.0 * sample_gap).max(first + 2.0 * bar).min(res.time);
+    let start = shift.unwrap_or(0.0);
+    let span = end - start;
+    if span.is_nan() || span <= 0.0 {
+        return Ok(None);
+    }
+    let dt = res.initial_increment.max(f64::MIN_POSITIVE);
+    let per_frame = 6 * res.nodes.len() + 9 * res.elements.len() + 1;
+    let frames_fit = ((IMPACT_OUTPUT_VALUES / per_frame).max(2) as f64).min(0.99 * fieldcraft_model::steps::MAX_FRAMES);
+    // Below the smallest step: a frame at every step (the run keeps one per step at most).
+    let spacing = span / frames_fit;
+
+    let mut pass = model.clone();
+    let mut step = pass.step(DROP_STEP).cloned().ok_or_else(|| WorkerError::Internal("the drop test has no explicit step".into()))?;
+    let Procedure::ExplicitDynamic(explicit) = &mut step.procedure else {
+        return Err(WorkerError::Internal("the drop test step is not explicit".into()));
+    };
+    explicit.end_time = span;
+    explicit.output_interval = Some(spacing);
+    explicit.history_interval = Some((0.5 * dt).min(span / (0.99 * fieldcraft_model::steps::MAX_HISTORY_SAMPLES)));
+    let rigid = if let Some(tc) = shift {
+        let vc: [f64; 3] = std::array::from_fn(|k| v0[k] + gravity[k] * tc);
+        explicit.initial_velocities = vec![InitialVelocity { set: ALL_NODES_SET.into(), velocity: vc }];
+        for wall in &mut explicit.rigid_walls {
+            // The lowest node is on the floor at t_c.
+            let p = wall.point;
+            wall.point = std::array::from_fn(|k| p[k] + s.floor_offset_m * n_unit[k]);
+        }
+        std::array::from_fn(|k| v0[k] * tc + 0.5 * gravity[k] * tc * tc)
+    } else {
+        [0.0; 3]
+    };
+    pass.replace_step(step)?;
+    let out = solve_explicit(&pass, Some(DROP_STEP), limits).map_err(explicit_error)?;
+
+    let node_index = label_index(&out.nodes);
+    let element_index = label_index(&out.elements);
+    let n = qmesh.points.len();
+    let vm_peak = |f: &Frame| {
+        let vm_elem: Vec<f64> = f.stress.iter().map(fieldcraft_fem::von_mises).collect();
+        element_to_nodes(&qmesh.elements, n, &element_index, &vm_elem).into_iter().filter(|v| v.is_finite()).fold(0.0, f64::max)
+    };
+    let best = out.frames.iter().map(|f| (f, vm_peak(f))).filter(|(_, v)| *v > 0.0).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(f, _)| f);
+    let oh = &out.history;
+    let contact: Vec<f64> = oh.constraint_force.iter().map(along).collect();
+    let crit = out.initial_increment / s.dt_scale.max(f64::MIN_POSITIVE);
+    let peak_contact_force_n = windowed_peak(&oh.time, &contact, FORCE_WINDOW_TRANSITS * crit);
+    let times: Vec<f64> = oh.time.iter().map(|t| t + start).collect();
+    let touching = || times.iter().zip(&contact).filter(|(_, f)| **f > 0.0).map(|(t, _)| *t);
+    let contact_span = touching().next().zip(touching().next_back());
+    let frame = best.map(|f| {
+        let mut nf = NodalFrame::new(f, &qmesh.elements, n, &node_index, &element_index);
+        nf.time += start;
+        for u in &mut nf.displacement {
+            *u = std::array::from_fn(|k| u[k] + rigid[k]);
+        }
+        nf
+    });
+    let at = frame.as_ref().and_then(|f| nearest_sample(&times, f.time));
+    let min_dt_s = oh.increment.iter().copied().filter(|d| d.is_finite() && *d > 0.0).fold(out.initial_increment, f64::min);
+    Ok(Some(ImpactPeak {
+        frame,
+        contact_force_n: at.and_then(|k| contact.get(k)).copied().unwrap_or(0.0),
+        energies: at.and_then(|k| oh.energies.get(k)).copied().unwrap_or_default(),
+        peak_contact_force_n,
+        contact: contact_span,
+        spacing_s: spacing,
+        min_dt_s,
+    }))
 }
 
 /// The frames, summary and fields of a solved drop test.
@@ -377,6 +603,7 @@ fn finish(
     qmesh: &fieldcraft_mesh::tet::QualityMesh,
     layout: &crate::assembly::BodyLayout,
     res: &ExplicitResult,
+    impact: Option<ImpactPeak>,
     v0: [f64; 3],
     gravity: [f64; 3],
     mut warnings: Vec<String>,
@@ -387,20 +614,23 @@ fn finish(
     let n = qmesh.points.len();
     let node_index = label_index(&res.nodes);
     let element_index = label_index(&res.elements);
-    let nodal: Vec<NodalFrame> = res.frames.iter().map(|f| NodalFrame::new(f, &qmesh.elements, n, &node_index, &element_index)).collect();
+    let mut nodal: Vec<NodalFrame> = res.frames.iter().map(|f| NodalFrame::new(f, &qmesh.elements, n, &node_index, &element_index)).collect();
     let plastic = layout.materials.iter().any(|m| nonlinear::fieldcraft_plastic(&job.analysis, m).is_some());
 
     // The floor force along its normal at every history sample.
     let h = &res.history;
     let contact: Vec<f64> = h.constraint_force.iter().map(|f| (f[0] * n_unit[0] + f[1] * n_unit[1] + f[2] * n_unit[2]).max(0.0)).collect();
-    let peak_contact_force_n = contact.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
+    let sampled_contact_force_n = contact.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
+    // The impact pass covers every floor contact of the run (to past the last one), at every step.
+    let peak_contact_force_n = impact.as_ref().map_or(sampled_contact_force_n, |p| p.peak_contact_force_n);
     if peak_contact_force_n == 0.0 {
         warnings.push("The part did not reach the floor within the simulated duration; lengthen the duration or lower the floor clearance".into());
     }
     let mass = res.total_mass;
     let peak_deceleration_g = if mass > 0.0 { peak_contact_force_n / (mass * G0) } else { 0.0 };
     let min_dt_s = h.increment.iter().copied().filter(|d| d.is_finite() && *d > 0.0).fold(res.initial_increment, f64::min);
-    let history: Vec<WireDropHistoryPoint> = nodal
+    let min_dt_s = impact.as_ref().map_or(min_dt_s, |p| p.min_dt_s.min(min_dt_s));
+    let mut history: Vec<WireDropHistoryPoint> = nodal
         .iter()
         .map(|f| {
             let k = nearest_sample(&h.time, f.time);
@@ -415,7 +645,53 @@ fn finish(
             }
         })
         .collect();
-    let peak = nodal.iter().enumerate().max_by(|a, b| a.1.max_von_mises().total_cmp(&b.1.max_von_mises())).map(|(k, _)| k);
+    let frame_peak = nodal.iter().map(NodalFrame::max_von_mises).fold(0.0, f64::max);
+
+    // Frames `duration / (frames − 1)` apart can step over a stiff part's impact entirely; the
+    // impact pass's peak (at every time step through it) joins the frames when it is higher.
+    let frame_spacing = s.duration_s / f64::from(s.frames.saturating_sub(1).max(1));
+    let mut peak_kept: Option<usize> = None;
+    if let Some(p) = impact {
+        if let Some((t0, t1)) = p.contact {
+            let lasted = (t1 - t0).max(p.min_dt_s);
+            if frame_spacing > lasted {
+                warnings.push(format!(
+                    "The output frames are {:.1} µs apart, longer than the impact (the floor force lasted about {:.1} µs): the peak stress, safety \
+factor and floor force are tracked at every {} through the impact instead, and the peak-stress frame is added to the frames",
+                    frame_spacing * 1e6,
+                    lasted * 1e6,
+                    if p.spacing_s <= p.min_dt_s { "time step".to_owned() } else { format!("{:.2} µs", p.spacing_s * 1e6) }
+                ));
+            }
+        }
+        if p.spacing_s > p.min_dt_s {
+            warnings.push(format!(
+                "The impact peak was sampled every {:.2} µs, not at every {:.3} µs time step, to bound the memory of a large mesh; a finer \
+peak needs a coarser mesh",
+                p.spacing_s * 1e6,
+                p.min_dt_s * 1e6
+            ));
+        }
+        if let Some(f) = p.frame
+            && f.max_von_mises() > frame_peak
+        {
+            let at = nodal.partition_point(|x| x.time <= f.time);
+            history.insert(
+                at,
+                WireDropHistoryPoint {
+                    time_s: f.time,
+                    max_displacement_m: f.max_displacement(),
+                    max_von_mises_pa: f.max_von_mises(),
+                    kinetic_energy_j: p.energies.kinetic,
+                    internal_energy_j: p.energies.internal,
+                    contact_force_n: p.contact_force_n,
+                },
+            );
+            nodal.insert(at, f);
+            peak_kept = Some(at);
+        }
+    }
+    let peak = peak_kept.or_else(|| nodal.iter().enumerate().max_by(|a, b| a.1.max_von_mises().total_cmp(&b.1.max_von_mises())).map(|(k, _)| k));
     let peak_frame = peak.and_then(|k| nodal.get(k)).ok_or_else(|| WorkerError::Internal("the drop test wrote no frames".into()))?;
     let peak_von_mises_pa = peak_frame.max_von_mises();
     let peak_displacement_m = nodal.iter().map(NodalFrame::max_displacement).fold(0.0, f64::max);
@@ -426,7 +702,18 @@ fn finish(
 
     // Frames: at most `frames`, evenly thinned, keeping the first and the last.
     let surface = SurfaceMesh::new(qmesh);
-    let frames: Vec<SurfaceFrame> = nonlinear::thin_indices(nodal.len(), s.frames as usize)
+    // The peak frame is always kept (one frame over `frames` at most).
+    let mut kept: Vec<usize> = match peak_kept {
+        Some(at) => {
+            let others: Vec<usize> = (0..nodal.len()).filter(|&k| k != at).collect();
+            nonlinear::thin_indices(others.len(), s.frames as usize).into_iter().filter_map(|k| others.get(k).copied()).collect()
+        }
+        None => nonlinear::thin_indices(nodal.len(), s.frames as usize),
+    };
+    kept.extend(peak_kept);
+    kept.sort_unstable();
+    kept.dedup();
+    let frames: Vec<SurfaceFrame> = kept
         .into_iter()
         .filter_map(|k| nodal.get(k))
         .map(|f| {
@@ -549,10 +836,29 @@ pub fn drop_block_job() -> WireJob {
     job
 }
 
-/// Gate 14 (1): the block hits the floor (a wall force, a stress and a deceleration above 10 g),
-/// conserves energy to 5%, rebounds, and writes `FXSF` (≥ 5 frames) and `FXVF` fields that
-/// decode. The plane-wave stress `ρ c_L v` bounds the peak stress from below to within the
-/// mesh's smearing.
+/// Gate 14 (1): the block hits the floor with the plane-wave force, a peak stress between the
+/// plane-wave bounds, conserves energy to 5%, rebounds, and writes `FXSF` (≥ 5 frames) and
+/// `FXVF` fields that decode.
+///
+/// At the first touch the contact face is in uniaxial strain, so a plane wave of axial stress
+/// `σ = ρ c_L v` runs up the block, `c_L = √(E (1 − ν) / ((1 + ν)(1 − 2ν) ρ))` the dilatational
+/// wave speed (K. F. Graff, *Wave Motion in Elastic Solids*, 1975, §2.1 and §5.1); the floor
+/// force is `σ A` until lateral release from the free sides lowers it toward the bar value
+/// `ρ c v A`, `c = √(E / ρ)`. For this block `ρ c_L v A = 36.8 kN`.
+///
+/// - Floor force (the per-step force averaged over ten element transits, so the one-step spike
+///   of the first node layer stopping is not counted): within 10 % of `ρ c_L v A`. Measured
+///   −5.1 % on this 4 mm mesh (−8 %, −5 %, −4 %, +1 %, +3 % from 5 mm to 2 mm meshes: the plateau
+///   rises as the averaging window and the front sharpen); 10 % is twice the error at 4 mm.
+///   The deceleration is the same force over `m g₀`, so the same band.
+/// - Peak von Mises stress (nodal average, every time step): at least the uniaxial-strain value
+///   `ρ c_L v (1 − 2ν)/(1 − ν)` = 52.6 MPa (the contact face at the first touch, in the
+///   continuum) and at most `1.5 ρ c_L v` = 138 MPa: the axial stress plus the central-difference
+///   overshoot at a stress front. Measured 121 MPa = 1.31 `ρ c_L v` (107–135 MPa from 5 mm to
+///   2 mm meshes); a factor-of-two scaling error in either direction fails.
+///
+/// The bands hold a mesh change between platforms: the tet mesh and the explicit run are
+/// deterministic, and libm differences move these numbers far below a percent.
 pub fn drop_block_oracle() -> OracleResult<Vec<Check>> {
     let out = crate::SimBackend::solve(&crate::FieldCraftBackend, &drop_block_job(), &mut crate::no_progress())?;
     drop_block_checks(&out)
@@ -566,10 +872,16 @@ pub fn drop_block_checks(out: &SolveOutput) -> OracleResult<Vec<Check>> {
     let volume_ok = volume.field(volume_field::VON_MISES).is_some() && volume.tet_corners.len() == out.summary.element_count;
     let first_ke = d.history.first().map_or(0.0, |p| p.kinetic_energy_j);
     let last_ke = d.history.last().map_or(0.0, |p| p.kinetic_energy_j);
+    let (rho, e, nu): (f64, f64, f64) = (7850.0, 200e9, 0.3);
+    let c_l = (e * (1.0 - nu) / ((1.0 + nu) * (1.0 - 2.0 * nu) * rho)).sqrt();
+    let plane_wave_stress = rho * c_l * d.impact_velocity_m_s;
+    let (area, mass) = (0.02 * 0.02, rho * 0.02 * 0.02 * 0.02);
+    let plane_wave_force = plane_wave_stress * area;
     Ok(vec![
-        Check::at_least("peak floor contact force (N) > 0", d.peak_contact_force_n, 1.0),
-        Check::at_least("peak von Mises stress (Pa) > 0", d.peak_von_mises_pa, 1.0),
-        Check::at_least("peak deceleration (g) > 10", d.peak_deceleration_g, 10.0),
+        Check::new("peak floor force ≈ ρ c_L v A (N)", d.peak_contact_force_n, plane_wave_force, 0.10),
+        Check::new("peak deceleration ≈ ρ c_L v A / (m g₀) (g)", d.peak_deceleration_g, plane_wave_force / (mass * G0), 0.10),
+        Check::at_least("peak von Mises ≥ ρ c_L v (1−2ν)/(1−ν) (Pa)", d.peak_von_mises_pa, plane_wave_stress * (1.0 - 2.0 * nu) / (1.0 - nu)),
+        Check::at_most("peak von Mises ≤ 1.5 ρ c_L v (Pa)", d.peak_von_mises_pa, 1.5 * plane_wave_stress),
         Check::at_most("energy balance (relative) < 5%", d.energy_balance_rel, 0.05),
         Check::new("impact velocity (m/s) ≈ 2.0", d.impact_velocity_m_s, ORACLE_SPEED_M_S, 0.01),
         Check::at_least("rebound keeps kinetic energy (KE_end / KE_0)", last_ke / first_ke.max(f64::MIN_POSITIVE), 0.5),
@@ -642,6 +954,71 @@ mod tests {
                 d.history.len()
             )
         }
+    }
+
+    /// The block of the oracle with the floor 0.12 mm below it: it touches at 60 µs and leaves
+    /// by about 69 µs, between the 55.6 µs and 83.3 µs frames, so frames alone miss the impact.
+    fn missed_impact_job() -> WireJob {
+        edit(|s| {
+            s.floor_offset_m = 0.00012;
+            s.duration_s = 0.0001;
+            s.frames = 4;
+        })
+    }
+
+    /// Every step of `job`'s explicit run from `t = 0`: the highest nodal von Mises stress of any
+    /// step and the largest per-step floor force along the normal.
+    fn step_level_peaks(job: &WireJob) -> (f64, Vec<(f64, f64)>, f64) {
+        let (linear, _) = linear_job(job);
+        let prepared = crate::prepare_model(&linear, &mut no_progress()).expect("prepared");
+        let s = DropSettings::of(&linear.analysis).unwrap();
+        let mut model = prepared.model;
+        drop_model(&linear, &s, &prepared.qmesh, &mut model).expect("drop model");
+        let mut step = model.step(DROP_STEP).cloned().unwrap();
+        let Procedure::ExplicitDynamic(explicit) = &mut step.procedure else { panic!("explicit") };
+        explicit.output_interval = Some(s.duration_s / 9_999.0);
+        explicit.history_interval = Some(s.duration_s / 999_999.0);
+        model.replace_step(step).unwrap();
+        let limits = ExplicitLimits { max_increments: MAX_DROP_INCREMENTS, max_output_values: usize::MAX / 16, ..ExplicitLimits::default() };
+        let res = solve_explicit(&model, Some(DROP_STEP), &limits).unwrap();
+        assert!(res.frames.len() as u64 > res.increments, "a frame at every step");
+        let n = prepared.qmesh.points.len();
+        let (nodes, elements) = (label_index(&res.nodes), label_index(&res.elements));
+        let vm = res.frames.iter().map(|f| NodalFrame::new(f, &prepared.qmesh.elements, n, &nodes, &elements).max_von_mises()).fold(0.0, f64::max);
+        let force = res.history.time.iter().zip(&res.history.constraint_force).map(|(t, f)| (*t, f[2].max(0.0))).collect();
+        (vm, force, res.initial_increment / s.dt_scale)
+    }
+
+    /// The frames step over this impact; the reported peak is the step-level one.
+    #[test]
+    fn the_impact_peak_is_tracked_at_every_time_step() {
+        let job = missed_impact_job();
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("solves");
+        let d = out.summary.drop_test.clone().expect("drop summary");
+        let (step_vm, force, crit) = step_level_peaks(&job);
+        let step_force = force.iter().map(|f| f.1).fold(0.0, f64::max);
+        let frame_max = d.history.iter().map(|p| p.max_von_mises_pa).fold(0.0, f64::max);
+        let first_frames: Vec<f64> = d.history.iter().map(|p| p.time_s).collect();
+        println!("reported {:.6e} step-level {:.6e} frames {:?}", d.peak_von_mises_pa, step_vm, first_frames);
+        println!("reported force {:.6e} step-level raw {:.6e} warnings {:?}", d.peak_contact_force_n, step_force, out.summary.warnings);
+        // The reported peak is at least every frame's and is the step-level peak: the pass
+        // starts at the free-flight contact time instead of t = 0, so its steps fall a fraction
+        // of a step apart from the full run's (0.01 % measured).
+        assert!(d.peak_von_mises_pa >= frame_max);
+        assert!((d.peak_von_mises_pa - step_vm).abs() <= 0.01 * step_vm, "{} vs {}", d.peak_von_mises_pa, step_vm);
+        // The frames alone step over the impact: their peak is ringing after it.
+        let frames_only = d.history.iter().filter(|p| p.max_von_mises_pa < d.peak_von_mises_pa).map(|p| p.max_von_mises_pa).fold(0.0, f64::max);
+        assert!(frames_only < 0.9 * step_vm, "frames alone {frames_only} vs {step_vm}");
+        assert!(out.summary.warnings.iter().any(|w| w.contains("longer than the impact")), "{:?}", out.summary.warnings);
+        // The floor force, averaged over ten element transits, against the full run's per-step
+        // force averaged the same way (the one-step spike as the floor stops the first node layer
+        // carries the same momentum m v wherever it falls in a step, so the means agree).
+        let times: Vec<f64> = force.iter().map(|f| f.0).collect();
+        let values: Vec<f64> = force.iter().map(|f| f.1).collect();
+        let step_avg = windowed_peak(&times, &values, FORCE_WINDOW_TRANSITS * crit);
+        println!("windowed step-level force {step_avg:.6e}");
+        assert!((d.peak_contact_force_n - step_avg).abs() <= 0.02 * step_avg, "{} vs {step_avg}", d.peak_contact_force_n);
+        assert!(d.peak_contact_force_n < 0.6 * step_force, "the one-step spike is averaged out");
     }
 
     #[test]

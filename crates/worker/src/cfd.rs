@@ -630,7 +630,7 @@ fn choose_lattice(p: &CfdParams, h: f64, warnings: &mut Vec<String>) -> Result<L
         if tau_t < margin {
             let floor = margin * h * h / (4.0 * time_step) * rho_c * 1.001;
             warnings.push(format!(
-                "The grid cannot resolve the fluid's heat transport at this speed (cell Péclet number {:.0}); the fluid's conductivity was raised {:.2}× to {floor:.4} W/(m·K) so the temperatures stay free of numerical over- and undershoot, which spreads heat more than the real fluid would (the part runs cooler than in the real fluid)",
+                "The grid cannot resolve the fluid's heat transport at this speed (cell Péclet number {:.0}); the fluid's conductivity was raised {:.2}× to {floor:.4} W/(m·K) so the temperatures stay free of numerical over- and undershoot, which spreads heat more than the real fluid would, so the part temperatures are indicative only: the part runs cooler than in the real fluid, by a factor this run cannot measure",
                 p.velocity * h / alpha,
                 floor / p.conductivity
             ));
@@ -638,6 +638,15 @@ fn choose_lattice(p: &CfdParams, h: f64, warnings: &mut Vec<String>) -> Result<L
         }
     }
     Ok(Lattice { time_step, speed, les, regularized, conductivity })
+}
+
+/// How many times the lattice raised the fluid's conductivity above the one given (the
+/// thermal Péclet floor of [`choose_lattice`]), or `None` when it ran on the real one. A raised
+/// conductivity thickens the thermal boundary layer and so overstates the heat transfer
+/// coefficient, which leaves the part temperatures indicative only; the result carries the
+/// factor so the panel and report can say so.
+fn conductivity_factor(p: &CfdParams, lattice: &Lattice) -> Option<f64> {
+    (p.thermal && p.conductivity > 0.0 && lattice.conductivity > p.conductivity).then(|| lattice.conductivity / p.conductivity)
 }
 
 /// How the bodies sit in the flow.
@@ -912,7 +921,8 @@ pub fn solve_cfd_job(job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveO
 
     progress(WireStage::Solving, "Solving the flow (lattice Boltzmann)", 0.3);
     let solve_start = Instant::now();
-    let result = solve_fluid(&built.model, Some(STEP), &built.obstacles, &Limits::default()).map_err(lbm_error)?;
+    // On the job's thread cap like every other analysis, not the default pool of every core.
+    let result = crate::with_job_threads(job, || solve_fluid(&built.model, Some(STEP), &built.obstacles, &Limits::default())).map_err(lbm_error)?;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
 
     progress(WireStage::WritingResults, "Writing the flow results", 0.9);
@@ -969,7 +979,7 @@ pub fn solve_cfd_job(job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveO
         topology: None,
         drop_test: None,
         psd: None,
-        cfd: Some(post.summary),
+        cfd: Some(WireCfdSummary { fluid_conductivity_factor: conductivity_factor(&p, &lattice), ..post.summary }),
     };
     progress(WireStage::WritingResults, "Flow results ready", 1.0);
     Ok(SolveOutput { summary, surface_field, volume_vtu: None, volume_field: Some(volume_field) })
@@ -1391,6 +1401,7 @@ fn post_process(p: &CfdParams, plan: &Plan, built: &Built, result: &FluidResult)
         max_solid_temperature_c: max_solid,
         streamlines,
         convergence: convergence(result, built),
+        fluid_conductivity_factor: None,
     };
     Ok(Post { summary, fluid_cells, fluid, conducting, frame: frame_index })
 }
@@ -1902,7 +1913,7 @@ fn air_flow(mode: WireFlowMode, velocity: f64, cell_size_m: f64, max_steps: u32,
         outlet_pressure_pa: 0.0,
         fluid_density_kg_m3: 1.204,
         fluid_viscosity_pa_s: 1.825e-5,
-        fluid_conductivity_w_m_k: 0.0257,
+        fluid_conductivity_w_m_k: AIR_CONDUCTIVITY,
         fluid_specific_heat_j_kg_k: 1007.0,
         cell_size_m,
         max_steps,
@@ -2006,10 +2017,50 @@ fn convergence_check(out: &SolveOutput, c: &WireCfdSummary, max_steps: u32) -> C
     }
 }
 
-/// Gate 15 (1): the duct's pressure drop, its peak speed against the developing square-duct
-/// profile (the fully developed peak is 2.096 U), the Reynolds number on the hydraulic diameter,
-/// its steady stop ([`convergence_check`]), a flow free of compressibility warnings (Mach, density spread, low-Mach envelope) and the
-/// streamlines and `FXSF` and `FXVF` round trips.
+/// Shah's apparent Fanning friction for laminar flow developing from a uniform inlet in a
+/// square duct (Shah 1978; Shah & London, *Laminar Flow Forced Convection in Ducts*, 1978):
+/// `f_app Re = 3.44/√x⁺ + (fRe + K(∞)/(4x⁺) − 3.44/√x⁺)/(1 + C/x⁺²)` with `x⁺ = L/(D_h Re)`
+/// and, for the square duct, `fRe = 14.227`, `K(∞) = 1.43`, `C = 2.9e-4`. It folds the
+/// developing boundary layers' extra shear and the core's acceleration into one friction
+/// factor; Shah gives it as within ±2.4 % of the numerical solutions it fits. The pressure
+/// drop over `L` is `4 f_app (L/D_h) ½ρU²`.
+fn square_duct_developing_pressure_drop(density: f64, viscosity: f64, velocity: f64, side: f64, length: f64) -> f64 {
+    const FRE: f64 = 14.227;
+    const K_INF: f64 = 1.43;
+    const C: f64 = 2.9e-4;
+    let re = density * velocity * side / viscosity;
+    let x_plus = length / (side * re);
+    let short = 3.44 / x_plus.sqrt();
+    let f_app_re = short + (FRE + K_INF / (4.0 * x_plus) - short) / (1.0 + C / (x_plus * x_plus));
+    4.0 * f_app_re / re * (length / side) * 0.5 * density * velocity * velocity
+}
+
+/// The relative band of the duct's pressure drop about [`square_duct_developing_pressure_drop`]
+/// (0.02067 Pa for the gate's duct): Shah's own ±2.4 %; about 3 % for the lattice, whose
+/// half-way bounce-back puts the walls within a small fraction of a cell of the faces (16
+/// cells across, and Δp ∝ 1/D_h² at a fixed mean speed); and about 2 % for the uniform-velocity
+/// inlet and fixed-pressure outlet planes, which the correlation does not model. The run gives
+/// 0.021663 Pa (+4.8 %) on macOS arm64; the 3.2 % left over is far more than the platforms can
+/// differ by, since the run stops on a 1e-3 steady tolerance and the floating-point sums of
+/// Linux x86-64 and macOS arm64 differ by parts in 10¹².
+const DUCT_DP_BAND: f64 = 0.08;
+
+/// The duct's peak speed over the inlet speed, release build. The top is the fully developed
+/// square-duct peak 2.096 U plus 3 % for the lattice: flow entering at a uniform speed
+/// accelerates its core monotonically toward it. The run is at `x⁺ = L/(D_h Re) = 0.038`,
+/// about two-fifths of the square duct's entrance length (`x⁺ ≈ 0.09` for 99 % of the developed
+/// peak), and gives 1.939 U; no closed form for the developing peak is used, so the floor sits
+/// 7 % below that measured value (the same allowance as the pressure drop's band, which the
+/// same boundary layers set), at 1.80 U.
+const DUCT_PEAK_BAND: (f64, f64) = (1.80, 2.096 * 1.03);
+
+/// Gate 15 (1): the duct's pressure drop against Shah's developing-flow friction
+/// ([`DUCT_DP_BAND`]), its peak speed against the developing square-duct profile
+/// ([`DUCT_PEAK_BAND`]), the Reynolds number on the hydraulic diameter, its steady stop
+/// ([`convergence_check`]), a flow free of compressibility warnings (Mach, density spread,
+/// low-Mach envelope) and the streamlines and `FXSF` and `FXVF` round trips. A debug build stops
+/// at its cheap step limit before the flow develops, so there only the loose plausibility
+/// bands apply (a positive drop, 1.4–2.3 U).
 pub fn cfd_duct_oracle() -> OracleResult<Vec<Check>> {
     let out = crate::SimBackend::solve(&crate::FieldCraftBackend, &duct_job(), &mut crate::no_progress())?;
     let c = out.summary.cfd.as_ref().ok_or("the CFD study wrote no CFD summary")?;
@@ -2017,23 +2068,73 @@ pub fn cfd_duct_oracle() -> OracleResult<Vec<Check>> {
     let fxsf = fxsf_has(&out, &[FIELD_VELOCITY_MAG, FIELD_PRESSURE])?;
     let fxvf = fxvf_has(&out, &[FIELD_VELOCITY_MAG, FIELD_PRESSURE])?;
     let compressible = out.summary.warnings.iter().filter(|w| ["Mach", "density varies", "envelope"].iter().any(|k| w.contains(k))).count();
-    Ok(vec![
-        Check::at_least("pressure drop inlet → outlet (Pa) > 0", c.pressure_drop_pa, 1e-6),
-        Check::at_least("peak speed / U ≥ 1.4 (developing duct flow)", c.max_velocity_m_s / DUCT_VELOCITY, 1.4),
-        Check::at_most("peak speed / U ≤ 2.3 (fully developed 2.096)", c.max_velocity_m_s / DUCT_VELOCITY, 2.3),
+    let peak = c.max_velocity_m_s / DUCT_VELOCITY;
+    let mut checks = if cfg!(debug_assertions) {
+        vec![
+            Check::at_least("pressure drop inlet → outlet (Pa) > 0", c.pressure_drop_pa, 1e-6),
+            Check::at_least("peak speed / U ≥ 1.4 (developing duct flow)", peak, 1.4),
+            Check::at_most("peak speed / U ≤ 2.3 (fully developed 2.096)", peak, 2.3),
+        ]
+    } else {
+        let [lx, side, _] = DUCT_MM.map(|mm| mm * 1e-3);
+        let shah = square_duct_developing_pressure_drop(1.204, 1.825e-5, DUCT_VELOCITY, side, lx);
+        vec![
+            Check::new("pressure drop (Pa): Shah's developing square-duct friction ± 8 %", c.pressure_drop_pa, shah, DUCT_DP_BAND),
+            Check::at_least("peak speed / U ≥ 1.80 (developing, x⁺ = 0.038)", peak, DUCT_PEAK_BAND.0),
+            Check::at_most("peak speed / U ≤ 2.16 (fully developed 2.096 + 3 %)", peak, DUCT_PEAK_BAND.1),
+        ]
+    };
+    checks.extend([
         Check::new("Reynolds number ρ U D_h / μ = 131.9", c.reynolds_number, re, 1e-9),
         convergence_check(&out, c, DUCT_STEPS),
         Check::at_most("compressibility warnings (Mach, density spread)", compressible as f64, 0.0),
         Check::at_least("streamlines traced", c.streamlines.len() as f64, 1.0),
         Check::new("FXSF v2 velocity_mag + pressure decode", f64::from(u8::from(fxsf)), 1.0, 0.0),
         Check::new("FXVF v1 velocity_mag + pressure decode", f64::from(u8::from(fxvf)), 1.0, 0.0),
-    ])
+    ]);
+    Ok(checks)
 }
 
-/// Gate 15 (2): the heated cube's drag (and its drag coefficient's plausibility); its steady
-/// stop on running means ([`convergence_check`]); its steady heat (the cube is the hottest point, well above the inlet, and the air nowhere numerically
-/// colder than the inlet); a flow free of compressibility warnings with a local Mach number
-/// below 0.15; and the streamlines and the `FXSF` and `FXVF` round trips with temperature.
+/// A sharp-edged cube's drag coefficient face-on in an unbounded stream (Hoerner,
+/// *Fluid-Dynamic Drag*): about 1.05, and insensitive to the Reynolds number above about 10³
+/// because its edges fix the separation.
+const CUBE_DRAG_COEFFICIENT: f64 = 1.05;
+
+/// The cube's drag coefficient band, release build. The cube (Re = 2639) fills S/C = 6.25 % of
+/// the 80 × 80 mm tunnel, whose side faces are slip walls, so its wake is blocked: Maskell's
+/// bluff-body correction raises the measured dynamic pressure by `1 + θ Cd S/C` with θ ≈ 2.5,
+/// so the cube should read between 1.05 (no blockage) and 1.05 × (1 + 2.5 × 1.05 × 0.0625) =
+/// 1.22 (full blockage). Around that interval, ± 6 % for the 12 cells across the cube with its
+/// subgrid turbulence model and for the running means behind the steady stop, whose 1–2 %
+/// statistical scatter is the one part that can differ between Linux x86-64 and macOS arm64
+/// (the wake's realisation does): 0.987–1.296. The run gives Cd = 1.106 on macOS arm64, 12 %
+/// above the floor and 15 % below the top.
+const CUBE_DRAG_BAND: (f64, f64) = (CUBE_DRAG_COEFFICIENT * 0.94, CUBE_DRAG_COEFFICIENT * (1.0 + 2.5 * CUBE_DRAG_COEFFICIENT * 0.0625) * 1.06);
+
+/// The gate fluid's conductivity: air at 20 °C, W/(m·K).
+const AIR_CONDUCTIVITY: f64 = 0.0257;
+
+/// The ceiling on the heated cube's solid temperature rise: the same 5 W conducted away
+/// through a still, unbounded fluid of the lattice's conductivity from a sphere inscribed in
+/// the cube, `P / (2π L k_lat)`, plus `P / (k_s L)` for the aluminium's own spread. Flow only
+/// carries heat away faster than still fluid conducts it (forced convection's Nusselt number
+/// rises from its still-fluid value with the Péclet number), and the cube's surface encloses
+/// the sphere's, so its still-fluid rise is lower still. The bound uses the raised
+/// conductivity the run reports, because that is the fluid the lattice solved; with the
+/// gate's ×31.48 it is 50.4 K, against a measured rise of 9.15 K.
+fn cube_conduction_rise_ceiling(power: f64, side: f64, lattice_conductivity: f64, solid_conductivity: f64) -> f64 {
+    power / (2.0 * std::f64::consts::PI * side * lattice_conductivity) + power / (solid_conductivity * side)
+}
+
+/// Gate 15 (2): the heated cube's drag coefficient against a sharp-edged cube's
+/// ([`CUBE_DRAG_BAND`]); its steady stop on running means ([`convergence_check`]); its steady
+/// heat (the cube is the hottest point, above the inlet by no more than the still-fluid
+/// conduction ceiling [`cube_conduction_rise_ceiling`], with the raised conductivity reported
+/// and its "indicative only" warning, and the air nowhere numerically colder than the inlet);
+/// a flow free of compressibility warnings with a local Mach number below 0.15; and the
+/// streamlines and the `FXSF` and `FXVF` round trips with temperature. A debug build stops at
+/// its cheap step limit, mid-way through the wake's development, so there the drag keeps the
+/// loose 0.3–3 plausibility band.
 pub fn cfd_heated_block_oracle() -> OracleResult<Vec<Check>> {
     let out = crate::SimBackend::solve(&crate::FieldCraftBackend, &heated_block_job(), &mut crate::no_progress())?;
     let c = out.summary.cfd.as_ref().ok_or("the CFD study wrote no CFD summary")?;
@@ -2042,27 +2143,38 @@ pub fn cfd_heated_block_oracle() -> OracleResult<Vec<Check>> {
     let solid = c.max_solid_temperature_c.ok_or("the heated cube has no solid temperature")?;
     let hottest = c.max_temperature_c.ok_or("the flow has no temperature")?;
     let coldest = c.min_temperature_c.ok_or("the flow has no temperature")?;
+    let factor = c.fluid_conductivity_factor.ok_or("the heated cube reports no raised fluid conductivity")?;
+    let solid_k = aluminium().conductivity_w_m_k.ok_or("aluminium has no conductivity")?;
+    let ceiling = cube_conduction_rise_ceiling(BLOCK_POWER_W, side, AIR_CONDUCTIVITY * factor, solid_k);
+    let indicative = out.summary.warnings.iter().any(|w| w.contains("conductivity was raised") && w.contains("indicative only"));
     let fields = [FIELD_VELOCITY_MAG, FIELD_PRESSURE, FIELD_TEMPERATURE];
     let fxsf = fxsf_has(&out, &fields)?;
     let fxvf = fxvf_has(&out, &fields)?;
     let mach_warnings = out.summary.warnings.iter().filter(|w| w.contains("Mach")).count();
     // The heated cube's grid runs the inlet at the preferred lattice speed (Mach = u_lat √3).
     let local_mach = c.max_velocity_m_s / BLOCK_VELOCITY * LATTICE_SPEED * 3f64.sqrt();
-    Ok(vec![
-        Check::at_least("drag on the cube (N) > 0", c.drag_force_n, 1e-9),
-        convergence_check(&out, c, BLOCK_STEPS),
-        Check::at_least("drag coefficient ≥ 0.3 (a cube's is about 1.05)", cd, 0.3),
-        Check::at_most("drag coefficient ≤ 3", cd, 3.0),
+    let mut checks = vec![Check::at_least("drag on the cube (N) > 0", c.drag_force_n, 1e-9), convergence_check(&out, c, BLOCK_STEPS)];
+    if cfg!(debug_assertions) {
+        checks.push(Check::at_least("drag coefficient ≥ 0.3 (a cube's is about 1.05)", cd, 0.3));
+        checks.push(Check::at_most("drag coefficient ≤ 3", cd, 3.0));
+    } else {
+        checks.push(Check::at_least("drag coefficient ≥ 0.987 (a free cube's 1.05 − 6 %)", cd, CUBE_DRAG_BAND.0));
+        checks.push(Check::at_most("drag coefficient ≤ 1.296 (1.05 with Maskell's blockage, + 6 %)", cd, CUBE_DRAG_BAND.1));
+    }
+    checks.extend([
         Check::at_least("peak solid temperature (°C) > 25", solid, 25.0),
-        Check::at_most("peak solid temperature (°C) < 500", solid, 500.0),
+        Check::at_most("solid rise (K) ≤ still-fluid conduction ceiling at the lattice's conductivity", solid - BLOCK_INLET_C, ceiling),
         Check::at_least("peak solid − peak temperature (K) ≥ −0.5 (the cube is the hottest)", solid - hottest, -0.5),
         Check::at_least("lowest temperature (°C) ≥ 19.5 (no undershoot below the 20 °C inlet)", coldest, BLOCK_INLET_C - 0.5),
+        Check::at_least("raised fluid conductivity factor reported (> 1)", factor, 1.0 + 1e-9),
+        Check::new("raised conductivity warned as indicative only", f64::from(u8::from(indicative)), 1.0, 0.0),
         Check::at_most("peak local Mach number < 0.15", local_mach, 0.15),
         Check::at_most("compressibility (Mach) warnings", mach_warnings as f64, 0.0),
         Check::at_least("streamlines traced", c.streamlines.len() as f64, 1.0),
         Check::new("FXSF v2 velocity_mag + pressure + temperature decode", f64::from(u8::from(fxsf)), 1.0, 0.0),
         Check::new("FXVF v1 velocity_mag + pressure + temperature decode", f64::from(u8::from(fxvf)), 1.0, 0.0),
-    ])
+    ]);
+    Ok(checks)
 }
 
 #[cfg(test)]
