@@ -728,6 +728,8 @@ pub fn topology_cantilever_job(quadratic: bool) -> WireJob {
         max_iterations: 20,
         preserve_bc_regions: true,
         symmetry_plane: None,
+        crisp_edges: true,
+        min_member_thickness_m: 0.0,
     };
     job
 }
@@ -738,8 +740,23 @@ pub fn topology_cantilever_job(quadratic: bool) -> WireJob {
 /// clamped and loaded faces solid (`preserve_bc_regions`: every node on `X_MIN` and `X_MAX` at
 /// `ρ ≥ 0.99`), writes multi-frame `FXSF` and `FXVF` fields that decode with densities in
 /// `[0, 1]`, and stays in equilibrium.
+///
+/// Crisp edges (the default: density filter, Heaviside projection, `β` doubling to 64 by
+/// iteration 13 of 20) add:
+///
+/// - the grey measure `M_n = 4 mean ρ(1 − ρ)` at most `0.10`: the grey-edged SIMP leaves
+///   `M_n ≈ 0.45`; at `β = 64` only elements whose filtered density lies within
+///   `atanh(0.9) / 64 ≈ 0.023` of `η = 0.5` are grey, about `2 / β ≈ 3%` of the filter's
+///   transition band (measured `0.035`);
+/// - `C_final / C_initial ≤ 0.194`, no more than 10% above the grey-edged design's `0.1757` on the
+///   same mesh (measured `0.1325`: a 0/1 design wastes no penalized half-dense material);
+/// - `β` at the cap and the FXVF filtered density `ρ̃` for the STL export;
+/// - a minimum member thickness of 8 mm raises the filter radius from the automatic ≈ 5.6 mm to
+///   `8 mm` (radius = thickness × 1.0: a design bar at least one radius wide keeps its full
+///   width through the filter and the projection at `η = 0.5`), and that design still meets the
+///   volume and stays crisp.
 pub fn topology_cantilever_simp_gate() -> OracleResult<Vec<Check>> {
-    use fx_sim_wire::{FIELD_DENSITY, WireVolumeField};
+    use fx_sim_wire::{FIELD_DENSITY, FIELD_DENSITY_FILTERED, TOPOLOGY_PROJECTION_BETA_MAX, TOPOLOGY_THICKNESS_TO_RADIUS, WireVolumeField};
     let out = FieldCraftBackend.solve(&topology_cantilever_job(false), &mut no_progress())?;
     let t = out.summary.topology.clone().ok_or("the study wrote no topology summary")?;
     let surface = WireSurfaceField::from_bytes(&out.surface_field.to_bytes()?)?;
@@ -762,6 +779,13 @@ pub fn topology_cantilever_simp_gate() -> OracleResult<Vec<Check>> {
         .map(|(_, v)| *v)
         .collect();
     let lowest_bc = bc_nodes.iter().copied().fold(if bc_nodes.is_empty() { 0.0 } else { 1.0 }, f32::min);
+    let filtered_ok = volume.field(FIELD_DENSITY_FILTERED).is_some_and(|d| d.values.iter().all(in_unit));
+    let mut thick_job = topology_cantilever_job(false);
+    let min_thickness = 0.008;
+    if let WireAnalysisType::TopologyOpt { min_member_thickness_m, .. } = &mut thick_job.analysis {
+        *min_member_thickness_m = min_thickness;
+    }
+    let thick = FieldCraftBackend.solve(&thick_job, &mut no_progress())?.summary.topology.ok_or("the 8 mm study wrote no topology summary")?;
     Ok(vec![
         Check::at_most("|V_f achieved − 0.45|", (t.volume_fraction_achieved - 0.45).abs(), 0.02),
         Check::at_most("C_final / C_initial (≥ 30% stiffer)", t.compliance_final_j / t.compliance_initial_j, 0.70),
@@ -771,6 +795,13 @@ pub fn topology_cantilever_simp_gate() -> OracleResult<Vec<Check>> {
         Check::new("FXSF v2 frames decode with ρ in [0, 1]", f64::from(u8::from(surface_ok)), 1.0, 0.0),
         Check::new("FXVF v1 decodes with ρ in [0, 1]", f64::from(u8::from(volume_ok)), 1.0, 0.0),
         Check::at_most("equilibrium error (relative)", out.summary.equilibrium_error_rel, 1e-4),
+        Check::at_most("grey measure M_n (crisp edges)", t.grey_measure.unwrap_or(1.0), 0.10),
+        Check::at_most("C_final / C_initial (≤ 1.10 × grey-edged 0.1757)", t.compliance_final_j / t.compliance_initial_j, 0.194),
+        Check::new("projection β reached its cap", t.projection_beta.unwrap_or(0.0), TOPOLOGY_PROJECTION_BETA_MAX, 0.0),
+        Check::new("FXVF carries the filtered density ρ̃ in [0, 1]", f64::from(u8::from(filtered_ok)), 1.0, 0.0),
+        Check::at_least("8 mm minimum thickness: filter radius (m)", thick.filter_radius_m, TOPOLOGY_THICKNESS_TO_RADIUS * min_thickness),
+        Check::at_most("8 mm minimum thickness: |V_f achieved − 0.45|", (thick.volume_fraction_achieved - 0.45).abs(), 0.02),
+        Check::at_most("8 mm minimum thickness: grey measure M_n", thick.grey_measure.unwrap_or(1.0), 0.10),
     ])
 }
 

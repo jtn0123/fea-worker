@@ -726,15 +726,26 @@ impl FieldCraftBackend {
                 let settings = harmonic::HarmonicSettings { start_hz, stop_hz, points, damping_ratio, log_spacing };
                 harmonic::solve_harmonic_job(job, prepared, &settings, progress)
             }
-            WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane } => {
-                let settings = topology::TopologySettings {
+            WireAnalysisType::TopologyOpt {
                 volume_fraction,
                 penalty,
                 filter_radius_m,
                 max_iterations,
                 preserve_bc_regions,
                 symmetry_plane,
-            };
+                crisp_edges,
+                min_member_thickness_m,
+            } => {
+                let settings = topology::TopologySettings {
+                    volume_fraction,
+                    penalty,
+                    filter_radius_m,
+                    max_iterations,
+                    preserve_bc_regions,
+                    symmetry_plane,
+                    crisp_edges,
+                    min_member_thickness_m,
+                };
                 topology::solve_topology_job(job, prepared, &settings, progress)
             }
             WireAnalysisType::DropTest { .. } => drop_test::solve_drop_test_job(job, prepared, None, progress),
@@ -857,7 +868,16 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
             harmonic::validate_harmonic_job(job, &asm, &settings)?;
             vec![(HARMONIC_STEP, settings.procedure())]
         }
-        WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane } => {
+        WireAnalysisType::TopologyOpt {
+            volume_fraction,
+            penalty,
+            filter_radius_m,
+            max_iterations,
+            preserve_bc_regions,
+            symmetry_plane,
+            crisp_edges,
+            min_member_thickness_m,
+        } => {
             // A linear static model: the optimizer re-scales its element stiffnesses itself.
             let settings = topology::TopologySettings {
                 volume_fraction,
@@ -866,6 +886,8 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                 max_iterations,
                 preserve_bc_regions,
                 symmetry_plane,
+                crisp_edges,
+                min_member_thickness_m,
             };
             topology::validate_topology_job(job, &asm, &settings)?;
             vec![(STATIC_STEP, Procedure::Static {})]
@@ -2432,7 +2454,7 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     // --- Gate 13: Phase 5D SIMP topology optimization ---
     println!("=== Gate 13: Phase 5D SIMP Topology Optimization (Light-Weighting) ===");
     let gate_13: [(&str, oracles::Oracle); 1] = [(
-        "SIMP cantilever 100×30×10 mm, 45% volume: compliance, 0/1 separation, FXSF/FXVF density",
+        "SIMP cantilever 100×30×10 mm, 45% volume: compliance, 0/1 separation, grey measure, min thickness, FXSF/FXVF density",
         oracles::topology_cantilever_simp_gate,
     )];
     for (title, oracle) in gate_13 {

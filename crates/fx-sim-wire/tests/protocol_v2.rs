@@ -937,6 +937,8 @@ fn phase_5d_topology_round_trip() {
             max_iterations: 25,
             preserve_bc_regions: true,
             symmetry_plane: None,
+            crisp_edges: true,
+            min_member_thickness_m: 0.0,
         }
     );
     assert_eq!(bare, WireAnalysisType::topology_default());
@@ -950,6 +952,8 @@ fn phase_5d_topology_round_trip() {
         max_iterations: 20,
         preserve_bc_regions: true,
         symmetry_plane: None,
+        crisp_edges: true,
+        min_member_thickness_m: 0.0,
     };
     let text = serde_json::to_string_pretty(&job).expect("job");
     let parsed: WireJob = serde_json::from_str(&text).expect("job parses");
@@ -971,6 +975,8 @@ fn phase_5d_topology_round_trip() {
         iterations: 20,
         converged: false,
         compliance_history_j: vec![2.5e-2, 1.8e-2, 1.1e-2],
+        grey_measure: Some(0.035),
+        projection_beta: Some(64.0),
     });
     let text = serde_json::to_string_pretty(&summary).expect("summary");
     let parsed: WireResultSummary = serde_json::from_str(&text).expect("summary parses");
@@ -986,6 +992,40 @@ fn phase_5d_topology_round_trip() {
     assert!(!v.as_object().expect("object").contains_key("compliance_history_j"));
     assert_eq!(serde_json::from_value::<WireTopologySummary>(v).expect("parses"), bare);
     assert_eq!(FIELD_DENSITY, "density");
+}
+
+/// Crisp edges and the minimum member thickness: a Phase 5D/6 request without them parses with
+/// crisp edges on and no minimum, their defaults stay out of the JSON (so the default request
+/// is byte-identical), set values round-trip, and an older topology summary without the grey
+/// measure or projection sharpness still parses.
+#[test]
+fn topology_crisp_edges_and_min_thickness_round_trip() {
+    let old: WireAnalysisType = serde_json::from_str(
+        r#"{"kind":"topology_opt","volume_fraction":0.45,"penalty":3.0,"filter_radius_m":0.004,"max_iterations":20,"symmetry_plane":"y"}"#,
+    )
+    .expect("older topology request");
+    let WireAnalysisType::TopologyOpt { crisp_edges, min_member_thickness_m, symmetry_plane, .. } = old else {
+        panic!("not a topology study");
+    };
+    assert!(crisp_edges);
+    assert_eq!((min_member_thickness_m, symmetry_plane), (0.0, Some(WireSymmetryAxis::Y)));
+    let text = serde_json::to_string(&WireAnalysisType::topology_default()).expect("serializes");
+    assert_eq!(text, r#"{"kind":"topology_opt","volume_fraction":0.4,"penalty":3.0,"filter_radius_m":0.0,"max_iterations":25}"#);
+
+    let custom: WireAnalysisType =
+        serde_json::from_value(serde_json::json!({"kind": "topology_opt", "crisp_edges": false, "min_member_thickness_m": 0.003})).expect("custom");
+    let text = serde_json::to_string(&custom).expect("serializes");
+    assert!(text.contains("\"crisp_edges\":false") && text.contains("\"min_member_thickness_m\":0.003"), "{text}");
+    assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).expect("parses"), custom);
+
+    let older = serde_json::json!({
+        "volume_fraction_target": 0.45, "volume_fraction_achieved": 0.45, "penalty": 3.0, "filter_radius_m": 0.0056,
+        "compliance_initial_j": 1.0, "compliance_final_j": 0.18, "iterations": 20, "converged": false
+    });
+    let parsed: WireTopologySummary = serde_json::from_value(older).expect("older summary parses");
+    assert_eq!((parsed.grey_measure, parsed.projection_beta), (None, None));
+    assert_eq!(FIELD_DENSITY_FILTERED, "density_filtered");
+    assert_eq!((TOPOLOGY_PROJECTION_ETA, TOPOLOGY_PROJECTION_BETA_MAX), (0.5, 64.0));
 }
 
 /// Phase 5B additions: an older nonlinear request stays byte-identical, the arc length, preloads,
@@ -1176,6 +1216,7 @@ fn phase_5a_cfd_flow_and_summary_round_trip() {
         max_temperature_c: Some(24.2),
         max_solid_temperature_c: Some(23.55),
         streamlines: vec![WireStreamline { points_m: vec![[-0.0275, 0.0, 0.0], [-0.026, 0.0, 0.0]], speed_m_s: vec![2.0, 2.0] }],
+        convergence: None,
     });
     let text = serde_json::to_string_pretty(&summary).expect("summary");
     let parsed: WireResultSummary = serde_json::from_str(&text).expect("summary parses");
@@ -1195,10 +1236,49 @@ fn phase_5a_cfd_flow_and_summary_round_trip() {
     };
     let v = serde_json::to_value(&bare).expect("bare cfd");
     let obj = v.as_object().expect("object");
-    for key in ["min_temperature_c", "max_temperature_c", "max_solid_temperature_c", "streamlines"] {
+    for key in ["min_temperature_c", "max_temperature_c", "max_solid_temperature_c", "streamlines", "convergence"] {
         assert!(!obj.contains_key(key), "{key}");
     }
     assert_eq!(serde_json::from_value::<WireCfdSummary>(v).expect("parses"), bare);
+
+    // The convergence record: why the run stopped and its final residuals, round-tripped; an
+    // older summary without it still parses.
+    let record = WireCfdConvergence {
+        stop_reason: WireCfdStopReason::StepLimit,
+        tolerance: 1e-3,
+        window_steps: 412,
+        averaged: true,
+        residuals: vec![
+            WireCfdResidual { quantity: "velocity".into(), value: 4.2e-3 },
+            WireCfdResidual { quantity: "temperature".into(), value: 1.7e-2 },
+            WireCfdResidual { quantity: "drag".into(), value: 9.0e-3 },
+        ],
+    };
+    assert_eq!(record.largest_residual().map(|r| r.quantity.as_str()), Some("temperature"));
+    let converged = WireCfdSummary { convergence: Some(record), ..bare.clone() };
+    let v = serde_json::to_value(&converged).expect("converged cfd");
+    assert_eq!(v["convergence"]["stop_reason"], "step_limit");
+    assert_eq!(v["convergence"]["window_steps"], 412);
+    assert_eq!(v["convergence"]["averaged"], true);
+    assert_eq!(v["convergence"]["residuals"][1]["quantity"], "temperature");
+    assert_eq!(serde_json::from_value::<WireCfdSummary>(v).expect("parses"), converged);
+    let steady: WireCfdConvergence =
+        serde_json::from_value(serde_json::json!({ "stop_reason": "steady", "tolerance": 1e-3, "window_steps": 900 })).expect("no residuals");
+    assert_eq!(steady.stop_reason, WireCfdStopReason::Steady);
+    assert!(!steady.averaged && steady.residuals.is_empty() && steady.largest_residual().is_none());
+    let text = serde_json::to_string(&steady).expect("serializes");
+    assert!(!text.contains("averaged") && !text.contains("residuals"), "{text}");
+    let nan = WireCfdConvergence {
+        residuals: vec![WireCfdResidual { quantity: "velocity".into(), value: 0.5 }, WireCfdResidual { quantity: "drag".into(), value: f64::NAN }],
+        ..steady
+    };
+    assert_eq!(nan.largest_residual().map(|r| r.quantity.as_str()), Some("drag"), "a residual that is not a number is the worst");
+    let old = serde_json::json!({
+        "mode": "internal", "grid_dims": [80, 16, 16], "cell_size_m": 0.00125, "fluid_cells": 20480, "steps_run": 3000,
+        "steady_converged": false, "max_velocity_m_s": 0.2, "mean_inlet_pressure_pa": 0.02, "mean_outlet_pressure_pa": 0.0,
+        "pressure_drop_pa": 0.02, "drag_force_n": 1.3e-5, "lift_force_n": 0.0, "total_force_n": [1.3e-5, 0.0, 0.0], "reynolds_number": 131.9
+    });
+    assert_eq!(serde_json::from_value::<WireCfdSummary>(old).expect("an older summary parses").convergence, None);
 }
 
 /// Phase 6 polish additions: topology preserve regions and mirror symmetry, and named internal

@@ -45,8 +45,13 @@
 //!   own steady-state floor, so the part's own thermal time constant (minutes for aluminium in
 //!   air) shrinks to a few hundred lattice steps and the run lands on the steady temperatures.
 //!
-//! The run stops once the flow is steady (relative change below 10⁻³) or after `max_steps` time
-//! steps.
+//! The run stops once the flow is steady or after `max_steps` time steps. Steady means the
+//! whole velocity field (and, with heat, the temperature of the fluid and the conducting solids)
+//! and the reported force (the bodies' drag, or the duct walls' force) each changed by less than
+//! 10⁻³ of their size over a window of a quarter flow-through, two windows running, after the
+//! inlet ramp; a flow with the subgrid model is judged on running means instead. The summary
+//! records why the run stopped and each quantity's last change, and a run stopped by its limit
+//! says so in a "Not converged" warning.
 //!
 //! Results:
 //! - [`WireCfdSummary`]: the peak speed, the mean inlet and outlet pressures and their drop,
@@ -85,14 +90,15 @@ use std::time::Instant;
 use fieldcraft_lbm::voxel::{Grid, voxelise};
 use fieldcraft_lbm::{FluidResult, Limits, Obstacle, StopReason, solve_fluid};
 use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
+use fieldcraft_model::steps::MAX_MONITOR_FACES;
 use fieldcraft_model::units::CELSIUS_ZERO;
 use fieldcraft_model::{
-    BoxFace, BoxFaces, Collision, ConductingSolid, Directional, FaceCondition, Fluid, FluidDomain, FluidThermal, Material, Model,
-    Outflow, Procedure, Profile, Steady, Step, Thermal, ThermalCondition, Turbulence,
+    Averaging, BoxFace, BoxFaces, Collision, ConductingSolid, Directional, FaceCondition, FlowMonitor, Fluid, FluidBoundary, FluidDomain,
+    FluidThermal, GeometryRef, Material, Model, Outflow, Procedure, Profile, Steady, Step, Thermal, ThermalCondition, Turbulence,
 };
 use fx_sim_wire::{
     FIELD_PRESSURE, FIELD_TEMPERATURE, FIELD_VELOCITY_MAG, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType,
-    WireCfdSummary, WireFlowAxis, WireFlowMode, WireGeometry, WireJob, WireMaterial, WireResultSummary, WireStage, WireStreamline,
+    WireCfdConvergence, WireCfdResidual, WireCfdStopReason, WireCfdSummary, WireFlowAxis, WireFlowMode, WireGeometry, WireJob, WireMaterial, WireResultSummary, WireStage, WireStreamline,
     WireSurfaceField, WireVolumeField, WireVolumeScalar,
 };
 
@@ -172,8 +178,21 @@ const TAU_MARGIN_TURBULENT: f64 = 0.0002;
 /// Smagorinsky's constant (Lilly's value) and the turbulent Prandtl number.
 const SMAGORINSKY: f64 = 0.17;
 const TURBULENT_PRANDTL: f64 = 0.9;
-/// The steady-state rule's relative change.
+/// The steady-state rule's relative change: every monitored quantity's relative spread over a
+/// window (FieldCraft's measure: `‖max q − min q‖ / max ‖q‖` over the window's samples, the
+/// whole velocity and temperature fields included) must stay below it for two windows running.
 const STEADY_TOLERANCE: f64 = 1e-3;
+/// The steady-state window in flow-through times `L / U` (L the box's length along the flow, or
+/// along the inlet's and the outlet's axes of a bend). A window fixed in flow time, not a share of
+/// the step limit, gives the tolerance one meaning whatever the limit: a field drifting toward its
+/// steady state (Gate 15's duct and the L-bend settle about one flow-through per e-fold) is within
+/// about 0.4 % of it when the rule fires.
+const STEADY_WINDOW_FLOWS: f64 = 0.25;
+/// A flow with the subgrid model (a wake that sheds eddies) never stops fluctuating, so its rule
+/// judges running means instead (statistically steady): they start this many flow-throughs after
+/// the inlet ramp, once the start-up has been carried out of the box. Gate 15's cube (Re 2640)
+/// keeps a 2.6e-3 field and a 1.5e-2 drag spread per window however long it runs.
+const STEADY_AVERAGE_FLOWS: f64 = 1.0;
 /// The frames the solve writes after the initial field: the pressures are averaged over those
 /// in the run's second half, where start-up pressure waves have mostly left.
 const FRAMES: u32 = 8;
@@ -855,6 +874,12 @@ struct Built {
     conducting: Vec<String>,
     /// The length of the Reynolds number.
     length: f64,
+    /// The steady rule's extra monitors (after `velocity` and, with heat, `temperature`).
+    monitors: Vec<String>,
+    /// Lattice steps per steady-state window.
+    window_steps: u64,
+    /// Whether the rule judges running means (a flow with the subgrid model).
+    averaged: bool,
 }
 
 /// Solve a CFD study.
@@ -896,6 +921,7 @@ pub fn solve_cfd_job(job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveO
 
     progress(WireStage::WritingResults, "Writing the flow results", 0.9);
     let post = post_process(&p, &plan, &built, &result)?;
+    warnings.extend(not_converged_warning(&post.summary, p.max_steps));
     for w in &result.warnings {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -1133,6 +1159,10 @@ fn build_model(
         refinement: Vec::new(),
     };
     model.add_fluid_domain(DOMAIN, domain)?;
+    let ramp = inlet_ramp(plan, lattice.time_step, p.max_steps);
+    let (steady, monitors) = steady_rule(p, plan, layout, &obstacles, ramp, lattice.les);
+    let averaged = steady.averaging.is_some();
+    let window_steps = steady.window.map_or(0, |w| (w / lattice.time_step).round().max(1.0) as u64);
     let collision = lattice.regularized.then_some(Collision::Regularized);
     let turbulence = lattice
         .les
@@ -1147,9 +1177,9 @@ fn build_model(
         sigma: None,
         collision,
         turbulence,
-        steady: Some(Steady { monitors: Vec::new(), tolerance: STEADY_TOLERANCE, window: None, min_time: None, divergence: None, averaging: None }),
+        steady: Some(steady),
         walls: Default::default(),
-        inlet_ramp: Some(inlet_ramp(plan, lattice.time_step, p.max_steps)),
+        inlet_ramp: Some(ramp),
         trace_bulk_one: false,
     };
     model.add_step(Step::new(STEP, procedure), None)?;
@@ -1168,7 +1198,47 @@ fn build_model(
     if lattice.speed > LATTICE_SPEED + 1e-9 {
         warnings.push(format!("The lattice Mach number is {:.3}: compressibility errors of a few percent are possible", lattice.speed / 3f64.sqrt().recip()));
     }
-    Ok(Built { model, obstacles, layout, conducting, length })
+    Ok(Built { model, obstacles, layout, conducting, length, monitors, window_steps, averaged })
+}
+
+/// The box's length along the flow: along the inlet's axis, plus along the outlet's when the
+/// flow turns (an L-bend).
+fn flow_length(p: &CfdParams, plan: &Plan) -> f64 {
+    let along = |a: usize| plan.max.get(a).zip(plan.min.get(a)).map_or(0.0, |(hi, lo)| (hi - lo).max(0.0));
+    let (inlet, outlet) = (p.inlet.axis(), p.outlet.axis());
+    along(inlet) + if outlet == inlet { 0.0 } else { along(outlet) }
+}
+
+/// The steady-state rule: FieldCraft's velocity field monitor (and, with heat, its temperature
+/// field monitor over the fluid and the conducting solids), plus the force the summary reports
+/// (the bodies' drag in a wind tunnel; in a duct the force on its walls, which balances the
+/// pressure drop), each to [`STEADY_TOLERANCE`] over a window of [`STEADY_WINDOW_FLOWS`]
+/// flow-throughs, never before the inlet ramp (`ramp` seconds) has ended. With the subgrid model
+/// (`les`) the rule judges running means from [`STEADY_AVERAGE_FLOWS`] flow-throughs after the
+/// ramp. Returns the rule and the names of its extra monitors, in order.
+fn steady_rule(p: &CfdParams, plan: &Plan, layout: Layout, obstacles: &[Obstacle], ramp: f64, les: bool) -> (Steady, Vec<String>) {
+    let mut faces = Vec::new();
+    if layout != Layout::External {
+        faces.extend(BoxFace::ALL.iter().filter(|f| **f != p.inlet && **f != p.outlet).map(|f| FluidBoundary::Box(*f)));
+    }
+    if layout != Layout::FluidVolume {
+        for o in obstacles.iter().filter(|o| o.body.starts_with("Part")) {
+            faces.extend(o.faces.iter().filter_map(|f| GeometryRef::face(o.body.as_str(), f.as_str()).ok()).map(FluidBoundary::Surface));
+        }
+    }
+    let mut monitors = Vec::new();
+    let mut names = Vec::new();
+    if (1..=MAX_MONITOR_FACES).contains(&faces.len()) {
+        monitors.push(FlowMonitor::Force { faces });
+        names.push(if layout == Layout::External { "drag" } else { "wall force" }.to_string());
+    }
+    let flow_time = if p.velocity > 0.0 { flow_length(p, plan) / p.velocity } else { 0.0 };
+    let window = (STEADY_WINDOW_FLOWS * flow_time).is_finite().then_some(STEADY_WINDOW_FLOWS * flow_time).filter(|w| *w > 0.0);
+    let ramp = if ramp.is_finite() { ramp.max(0.0) } else { 0.0 };
+    let min_time = (ramp > 0.0).then_some(ramp);
+    let start = ramp + STEADY_AVERAGE_FLOWS * flow_time;
+    let averaging = (les && start.is_finite()).then_some(Averaging { start });
+    (Steady { monitors, tolerance: STEADY_TOLERANCE, window, min_time, divergence: None, averaging }, names)
 }
 
 /// The inlet ramp's length in seconds: [`RAMP_PERIODS`] acoustic periods `4 L / c_s` of the
@@ -1317,8 +1387,50 @@ fn post_process(p: &CfdParams, plan: &Plan, built: &Built, result: &FluidResult)
         max_temperature_c: max_t,
         max_solid_temperature_c: max_solid,
         streamlines,
+        convergence: convergence(result, built),
     };
     Ok(Post { summary, fluid_cells, fluid, conducting, frame: frame_index })
+}
+
+/// The convergence record of a run with a stop rule: why it stopped and each monitored
+/// quantity's relative change over the last full window it measured.
+fn convergence(result: &FluidResult, built: &Built) -> Option<WireCfdConvergence> {
+    let report = result.steady.as_ref()?;
+    let stop_reason = if report.reason == StopReason::Steady { WireCfdStopReason::Steady } else { WireCfdStopReason::StepLimit };
+    // FieldCraft's own field monitors come first, then the rule's monitors in order.
+    let fields = report.quantities.len().saturating_sub(built.monitors.len());
+    let residuals = report
+        .quantities
+        .iter()
+        .enumerate()
+        .filter_map(|(i, label)| {
+            let quantity = if i < fields { label.clone() } else { built.monitors.get(i - fields)?.clone() };
+            let value = report.samples.iter().rev().find_map(|s| s.changes.get(i).copied().flatten())?;
+            Some(WireCfdResidual { quantity, value })
+        })
+        .collect();
+    Some(WireCfdConvergence { stop_reason, tolerance: report.tolerance, window_steps: built.window_steps, averaged: built.averaged, residuals })
+}
+
+/// The warning of a run that reached its step limit before the flow settled, naming the
+/// quantity furthest from settling and its last relative change.
+fn not_converged_warning(c: &WireCfdSummary, max_steps: u32) -> Option<String> {
+    let record = c.convergence.as_ref()?;
+    if record.stop_reason == WireCfdStopReason::Steady {
+        return None;
+    }
+    let mean = if record.averaged { "time-averaged " } else { "" };
+    let change = match record.largest_residual() {
+        Some(r) => format!(
+            "its {mean}{} still changed by {:.1e} over the last {} steps (the steady tolerance is {:.0e})",
+            r.quantity, r.value, record.window_steps, record.tolerance
+        ),
+        None if record.averaged => "it ended before its running means began (a flow-through after the inlet ramp)".to_string(),
+        None => "the run was too short to measure its change".to_string(),
+    };
+    Some(format!(
+        "Not converged: the flow did not settle within the {max_steps}-step limit; {change}, so the results are a snapshot of a flow still changing. Raise the step limit and solve again"
+    ))
 }
 
 /// The cells around `p` and their trilinear weights over the cell centres (clamped to the
@@ -1768,13 +1880,17 @@ fn volume_field(p: &CfdParams, plan: &Plan, result: &FluidResult, post: &Post) -
 pub const DUCT_MM: [f64; 3] = [100.0, 20.0, 20.0];
 pub const DUCT_VELOCITY: f64 = 0.1;
 pub const DUCT_CELL_M: f64 = 0.00125;
-pub const DUCT_STEPS: u32 = 3000;
+/// Gate 15's step limits. The release `self-test` gives each gate room to reach its steady
+/// stop (the duct settles near 9000 steps, the cube's running means near 9400); a debug build,
+/// where the unit tests run `self-test` unoptimized, keeps the earlier cheap limits, and its gates
+/// check instead that the run reports it did not converge.
+pub const DUCT_STEPS: u32 = if cfg!(debug_assertions) { 3000 } else { 15_000 };
 /// Gate 15 (2): a 20 mm aluminium cube in a 2 m/s stream at 20 °C, generating 5 W.
 pub const BLOCK_MM: f64 = 20.0;
 pub const BLOCK_VELOCITY: f64 = 2.0;
 pub const BLOCK_POWER_W: f64 = 5.0;
 pub const BLOCK_INLET_C: f64 = 20.0;
-pub const BLOCK_STEPS: u32 = 2500;
+pub const BLOCK_STEPS: u32 = if cfg!(debug_assertions) { 2500 } else { 14_000 };
 
 /// Air at 20 °C, flowing along +X at `velocity`.
 fn air_flow(mode: WireFlowMode, velocity: f64, cell_size_m: f64, max_steps: u32, thermal: bool, power: f64) -> WireAnalysisType {
@@ -1867,9 +1983,28 @@ fn fxsf_has(out: &SolveOutput, names: &[&str]) -> OracleResult<bool> {
         }))
 }
 
+/// Gate 15's convergence check. With the release limits the run reaches its steady stop before
+/// the limit, with a steady convergence record of measured residuals and no "Not converged"
+/// warning; a debug build's cheap limit comes first, so there the run must say so: the flag, a
+/// step-limit record and the warning. (The cube's 2500 debug steps end before its running means
+/// begin, so its record has no residuals.)
+fn convergence_check(out: &SolveOutput, c: &WireCfdSummary, max_steps: u32) -> Check {
+    let warned = out.summary.warnings.iter().any(|w| w.starts_with("Not converged"));
+    let record = c.convergence.as_ref();
+    let stop = record.map(|r| r.stop_reason);
+    let measured = record.is_some_and(|r| !r.residuals.is_empty() && r.window_steps > 0);
+    if cfg!(debug_assertions) {
+        let honest = !c.steady_converged && warned && stop == Some(WireCfdStopReason::StepLimit) && c.steps_run == u64::from(max_steps);
+        Check::new("debug step limit: reported as not converged (flag, record, warning)", f64::from(u8::from(honest)), 1.0, 0.0)
+    } else {
+        let steady = c.steady_converged && !warned && measured && stop == Some(WireCfdStopReason::Steady) && c.steps_run < u64::from(max_steps);
+        Check::new("steady stop before the step limit (flag, record, no warning)", f64::from(u8::from(steady)), 1.0, 0.0)
+    }
+}
+
 /// Gate 15 (1): the duct's pressure drop, its peak speed against the developing square-duct
 /// profile (the fully developed peak is 2.096 U), the Reynolds number on the hydraulic diameter,
-/// a flow free of compressibility warnings (Mach, density spread, low-Mach envelope) and the
+/// its steady stop ([`convergence_check`]), a flow free of compressibility warnings (Mach, density spread, low-Mach envelope) and the
 /// streamlines and `FXSF` and `FXVF` round trips.
 pub fn cfd_duct_oracle() -> OracleResult<Vec<Check>> {
     let out = crate::SimBackend::solve(&crate::FieldCraftBackend, &duct_job(), &mut crate::no_progress())?;
@@ -1883,6 +2018,7 @@ pub fn cfd_duct_oracle() -> OracleResult<Vec<Check>> {
         Check::at_least("peak speed / U ≥ 1.4 (developing duct flow)", c.max_velocity_m_s / DUCT_VELOCITY, 1.4),
         Check::at_most("peak speed / U ≤ 2.3 (fully developed 2.096)", c.max_velocity_m_s / DUCT_VELOCITY, 2.3),
         Check::new("Reynolds number ρ U D_h / μ = 131.9", c.reynolds_number, re, 1e-9),
+        convergence_check(&out, c, DUCT_STEPS),
         Check::at_most("compressibility warnings (Mach, density spread)", compressible as f64, 0.0),
         Check::at_least("streamlines traced", c.streamlines.len() as f64, 1.0),
         Check::new("FXSF v2 velocity_mag + pressure decode", f64::from(u8::from(fxsf)), 1.0, 0.0),
@@ -1891,7 +2027,7 @@ pub fn cfd_duct_oracle() -> OracleResult<Vec<Check>> {
 }
 
 /// Gate 15 (2): the heated cube's drag (and its drag coefficient's plausibility); its steady
-/// heat (the cube is the hottest point, well above the inlet, and the air nowhere numerically
+/// stop on running means ([`convergence_check`]); its steady heat (the cube is the hottest point, well above the inlet, and the air nowhere numerically
 /// colder than the inlet); a flow free of compressibility warnings with a local Mach number
 /// below 0.15; and the streamlines and the `FXSF` and `FXVF` round trips with temperature.
 pub fn cfd_heated_block_oracle() -> OracleResult<Vec<Check>> {
@@ -1910,6 +2046,7 @@ pub fn cfd_heated_block_oracle() -> OracleResult<Vec<Check>> {
     let local_mach = c.max_velocity_m_s / BLOCK_VELOCITY * LATTICE_SPEED * 3f64.sqrt();
     Ok(vec![
         Check::at_least("drag on the cube (N) > 0", c.drag_force_n, 1e-9),
+        convergence_check(&out, c, BLOCK_STEPS),
         Check::at_least("drag coefficient ≥ 0.3 (a cube's is about 1.05)", cd, 0.3),
         Check::at_most("drag coefficient ≤ 3", cd, 3.0),
         Check::at_least("peak solid temperature (°C) > 25", solid, 25.0),
@@ -2179,6 +2316,40 @@ mod tests {
         assert!(c.max_temperature_c.is_none());
     }
 
+    /// The steady rule: the bore's flow settles long before a generous limit and stops there with
+    /// a steady record (every residual under the tolerance, the walls' force among them) and no
+    /// warning; a tiny limit stops it first, and the run says so (the flag, a step-limit record
+    /// whose worst residual the warning names).
+    #[test]
+    fn a_steady_flow_stops_early_and_a_cut_short_one_says_it_did_not_converge() {
+        let long = with_flow(tube_job(), |a| set(a, |p| *p.steps = 50_000));
+        let out = solve(&long).unwrap();
+        let c = out.summary.cfd.as_ref().unwrap();
+        let r = c.convergence.as_ref().unwrap();
+        assert!(c.steady_converged && r.stop_reason == WireCfdStopReason::Steady, "{c:?}");
+        assert!(c.steps_run < 50_000 && c.steps_run >= 2 * r.window_steps, "{} steps, window {}", c.steps_run, r.window_steps);
+        assert!(!r.averaged, "a laminar flow is judged on its instantaneous fields");
+        let names: Vec<&str> = r.residuals.iter().map(|x| x.quantity.as_str()).collect();
+        assert_eq!(names, ["velocity", "wall force"]);
+        assert!(r.residuals.iter().all(|x| x.value < r.tolerance), "{r:?}");
+        assert!(!out.summary.warnings.iter().any(|w| w.contains("Not converged")), "{:?}", out.summary.warnings);
+
+        let cut_at = u32::try_from(3 * r.window_steps).unwrap();
+        let short = with_flow(tube_job(), |a| set(a, |p| *p.steps = cut_at));
+        let out = solve(&short).unwrap();
+        let c = out.summary.cfd.as_ref().unwrap();
+        let cut = c.convergence.as_ref().unwrap();
+        assert!(!c.steady_converged && cut.stop_reason == WireCfdStopReason::StepLimit, "{c:?}");
+        assert_eq!(c.steps_run, u64::from(cut_at));
+        let worst = cut.largest_residual().unwrap();
+        assert!(worst.value > cut.tolerance, "{cut:?}");
+        let warning = out.summary.warnings.iter().find(|w| w.starts_with("Not converged")).unwrap();
+        assert!(warning.contains(&format!("{}-step limit", c.steps_run)) && warning.contains(&worst.quantity), "{warning}");
+        assert!(warning.contains("Raise the step limit"), "{warning}");
+        // The compressibility filters of Gate 15 and the L-bend never match it.
+        assert!(!["Mach", "density varies", "envelope"].iter().any(|k| warning.contains(k)), "{warning}");
+    }
+
     #[test]
     fn a_flow_along_minus_z_writes_its_fields_and_slice() {
         let mut job = heated_block_job();
@@ -2326,6 +2497,11 @@ mod tests {
             "{:?}",
             out.summary.warnings
         );
+        // 3000 steps are under half of what the bend needs to settle (about 7000): the run says
+        // it did not converge rather than passing its snapshot off as steady.
+        assert!(!c.steady_converged, "{c:?}");
+        assert_eq!(c.convergence.as_ref().map(|r| r.stop_reason), Some(WireCfdStopReason::StepLimit));
+        assert!(out.summary.warnings.iter().any(|w| w.starts_with("Not converged")), "{:?}", out.summary.warnings);
         // The flow turns: the lines start in the leg and end up the riser.
         assert!(!c.streamlines.is_empty());
         for line in &c.streamlines {
@@ -2484,3 +2660,4 @@ mod tests {
         assert!((inlet_ramp(&plan, dt, 500) - 0.5 * 500.0 * dt).abs() < 1e-12);
     }
 }
+

@@ -69,8 +69,8 @@ use fieldcraft_solver::sparse::{Csr, NodeGraph};
 use fieldcraft_solver::system::{Kernel, Mesh};
 use fieldcraft_solver::{ElementStress, Limits, StaticResult, Stats};
 use fx_sim_wire::{
-    FIELD_DENSITY, FieldLocation, SurfaceFrame, WireConstraint, WireJob, WireLoad, WireStage, WireSymmetryAxis,
-    WireTopologySummary,
+    FIELD_DENSITY, FIELD_DENSITY_FILTERED, FieldLocation, SurfaceFrame, TOPOLOGY_PROJECTION_BETA_MAX, TOPOLOGY_PROJECTION_ETA,
+    TOPOLOGY_THICKNESS_TO_RADIUS, WireConstraint, WireJob, WireLoad, WireStage, WireSymmetryAxis, WireTopologySummary,
 };
 
 use crate::assembly::Assembly;
@@ -120,6 +120,13 @@ const AXIS_ALIGNED: f64 = 1.0 - 1e-9;
 const PASSIVE_MARGIN: f64 = 0.02;
 /// Most grid rings searched around a mirrored centroid for its nearest element.
 const MAX_MIRROR_RINGS: i64 = 64;
+/// Doublings of the projection sharpness from `β = 1` to [`TOPOLOGY_PROJECTION_BETA_MAX`].
+const BETA_DOUBLINGS: u32 = 6;
+/// Share of the iteration limit over which the continuation raises `β` to its cap, leaving the
+/// rest for the sharp design to settle.
+const CONTINUATION_SHARE: f64 = 0.6;
+/// Largest design-variable change of one crisp-edge update.
+const CRISP_MOVE_LIMIT: f64 = 0.1;
 
 /// The settings of a topology optimization study.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -132,6 +139,10 @@ pub struct TopologySettings {
     pub preserve_bc_regions: bool,
     /// Make the design mirror-symmetric across the bounding-box midplane normal to this axis.
     pub symmetry_plane: Option<WireSymmetryAxis>,
+    /// Density filter and Heaviside projection with β-continuation (crisp solid/void edges).
+    pub crisp_edges: bool,
+    /// Minimum member thickness in metres (`0` = none).
+    pub min_member_thickness_m: f64,
 }
 
 impl TopologySettings {
@@ -162,7 +173,47 @@ impl TopologySettings {
                 "Use 25 iterations, the default.",
             );
         }
+        if !(self.min_member_thickness_m.is_finite() && self.min_member_thickness_m >= 0.0) {
+            return bad(
+                format!("the minimum member thickness must be a finite length of 0 m or more, got {}", self.min_member_thickness_m),
+                "Give the thinnest wall or strut you can make in metres (0.003 is 3 mm), or 0 for no minimum.",
+            );
+        }
         Ok(())
+    }
+
+    /// Checks the minimum member thickness against the part: a member must fit inside its
+    /// cross-section, the middle one of its bounding box's three extents.
+    pub fn validate_against_part(&self, positions_m: &[[f64; 3]]) -> Result<(), WorkerError> {
+        let t = self.min_member_thickness_m;
+        if t <= 0.0 {
+            return Ok(());
+        }
+        let mut extents = [0, 1, 2].map(|a| {
+            let (lo, hi) = positions_m.iter().filter_map(|p| p.get(a).copied()).filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
+            if hi >= lo { hi - lo } else { 0.0 }
+        });
+        extents.sort_by(f64::total_cmp);
+        let across = extents[1];
+        if t >= across {
+            return Err(WorkerError::invalid_hint(
+                Some(OWNER),
+                format!(
+                    "the minimum member thickness {:.1} mm is as large as the part, which is only {:.1} mm across: no layout could leave material out",
+                    t * 1e3,
+                    across * 1e3
+                ),
+                "Use a minimum thickness well below the part's size (a third of it or less), or 0 for no minimum.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The filter radius for a mesh whose automatic radius is `auto_m`: the study's radius (or the
+    /// automatic one), raised to the minimum member thickness's.
+    fn filter_radius(&self, auto_m: f64) -> f64 {
+        let base = if self.filter_radius_m > 0.0 { self.filter_radius_m } else { auto_m };
+        base.max(TOPOLOGY_THICKNESS_TO_RADIUS * self.min_member_thickness_m)
     }
 }
 
@@ -171,6 +222,7 @@ impl TopologySettings {
 /// spin) and supports that hold fixed directions, then every static study's checks.
 pub fn validate_topology_job(job: &WireJob, asm: &Assembly<'_>, settings: &TopologySettings) -> Result<(), WorkerError> {
     settings.validate()?;
+    settings.validate_against_part(&asm.geometry.positions_m)?;
     if asm.is_multi() || !job.ties.is_empty() {
         return Err(WorkerError::invalid_hint(
             Some(OWNER),
@@ -255,6 +307,9 @@ struct Snapshot {
     iteration: u32,
     rho: Vec<f64>,
     u: Vec<f64>,
+    /// The crisp-edge design variables (empty without crisp edges) and their sharpness `β`.
+    design: Vec<f64>,
+    beta: f64,
 }
 
 /// At most [`MAX_FRAMES`] − 1 evenly spaced iterations (every `stride`-th, the stride doubling
@@ -265,11 +320,11 @@ struct Snapshots {
 }
 
 impl Snapshots {
-    fn offer(&mut self, iteration: u32, rho: &[f64], u: &[f64]) {
+    fn offer(&mut self, iteration: u32, rho: &[f64], u: &[f64], design: &[f64], beta: f64) {
         if !iteration.is_multiple_of(self.stride) {
             return;
         }
-        self.kept.push(Snapshot { iteration, rho: rho.to_vec(), u: u.to_vec() });
+        self.kept.push(Snapshot { iteration, rho: rho.to_vec(), u: u.to_vec(), design: design.to_vec(), beta });
         if self.kept.len() > MAX_FRAMES - 1 {
             self.stride = self.stride.saturating_mul(2);
             let stride = self.stride;
@@ -876,6 +931,323 @@ fn oc_update(elements: &[DesignElement], rho: &[f64], dc_hat: &[f64], target_vol
     (next, change)
 }
 
+/// The smoothed Heaviside projection `H_β(ρ̃) = (tanh βη + tanh β(ρ̃ − η)) / (tanh βη + tanh β(1 − η))`
+/// with threshold `η` = [`TOPOLOGY_PROJECTION_ETA`] (F. Wang, B. S. Lazarov and O. Sigmund, *On
+/// projection methods, convergence and robust formulations in topology optimization*, Struct.
+/// Multidisc. Optim. 43, 2011): `H(0) = 0`, `H(1) = 1`, a step at `η` as `β → ∞`.
+fn project(filtered: f64, beta: f64) -> f64 {
+    let eta = TOPOLOGY_PROJECTION_ETA;
+    let (a, b) = ((beta * eta).tanh(), (beta * (1.0 - eta)).tanh());
+    ((a + (beta * (filtered - eta)).tanh()) / (a + b)).clamp(0.0, 1.0)
+}
+
+/// `dH_β/dρ̃ = β (1 − tanh² β(ρ̃ − η)) / (tanh βη + tanh β(1 − η))`.
+fn project_slope(filtered: f64, beta: f64) -> f64 {
+    let eta = TOPOLOGY_PROJECTION_ETA;
+    let (a, b) = ((beta * eta).tanh(), (beta * (1.0 - eta)).tanh());
+    let t = (beta * (filtered - eta)).tanh();
+    beta * (1.0 - t * t) / (a + b)
+}
+
+/// The filtered density whose projection is `rho` (the inverse of [`project`]).
+fn unproject(rho: f64, beta: f64) -> f64 {
+    let eta = TOPOLOGY_PROJECTION_ETA;
+    let (a, b) = ((beta * eta).tanh(), (beta * (1.0 - eta)).tanh());
+    let arg = (rho.clamp(0.0, 1.0) * (a + b) - a).clamp(-1.0 + 1e-15, 1.0 - 1e-15);
+    eta + arg.atanh() / beta
+}
+
+/// The projection sharpness `β = 2^level`.
+fn beta_of(level: u32) -> f64 {
+    f64::from(1u32 << level.min(BETA_DOUBLINGS)).min(TOPOLOGY_PROJECTION_BETA_MAX)
+}
+
+/// The continuation's ramp: the first `⌊0.6 n_iter⌋` updates. Raising `β` makes the design
+/// jump (grey regions snap to solid or void), so the rest of the iteration limit is left for the
+/// sharp design to settle.
+fn continuation_ramp(n_iter: u32) -> u32 {
+    (CONTINUATION_SHARE * f64::from(n_iter)).floor() as u32
+}
+
+/// The continuation level the schedule asks for at update `k` of `n_iter`: `β` doubles from `1`
+/// every `max(1, ⌊n_ramp / 6⌋)` updates of the ramp ([`continuation_ramp`]) and stays at its cap
+/// after it. A run too short for six doublings in its ramp (under ten iterations) doubles every
+/// update and stops at `2^n_ramp` (the summary reports the `β` reached).
+fn scheduled_level(k: u32, n_iter: u32) -> u32 {
+    let ramp = continuation_ramp(n_iter);
+    let interval = (ramp / BETA_DOUBLINGS).max(1);
+    (k.saturating_sub(1) / interval).min(BETA_DOUBLINGS).min(ramp)
+}
+
+/// The crisp-edge design map (Wang, Lazarov and Sigmund 2011; the density filter of T. E. Bruns
+/// and D. A. Tortorelli, 2001, and B. Bourdin, 2001):
+///
+/// 1. the design variables `x` are filtered, `ρ̃_e = Σ_j H_ej V_j x_j / Σ_j H_ej V_j`, with the
+///    sensitivity filter's cone weights `H_ej = max(0, r − |c_e − c_j|)`;
+/// 2. a mirror group's free members share their volume-weighted mean `ρ̃` (see [`symmetrize`]);
+/// 3. the physical density is the projection `ρ̄_e = H_β(ρ̃_e)`, passive elements `1`.
+///
+/// The physical densities drive the stiffness (`s_e = E(ρ̄_e) / E_0`) and the volume; the
+/// sensitivities follow the chain `∂f/∂x_j = Σ_e (∂ρ̃_e/∂x_j) (∂ρ̄_e/∂ρ̃_e) ∂f/∂ρ̄_e` back through
+/// all three steps ([`DesignMap::backward`]).
+struct DesignMap<'a> {
+    elements: &'a [DesignElement],
+    filter: &'a Filter,
+    restrict: &'a Restrictions,
+    /// `Σ_j H_ej V_j` of each element's filter row.
+    norm: Vec<f64>,
+}
+
+impl<'a> DesignMap<'a> {
+    fn new(elements: &'a [DesignElement], filter: &'a Filter, restrict: &'a Restrictions) -> Self {
+        let norm = fieldcraft_parallel::map_grained(elements.len(), GRAIN, |e| {
+            let (a, b) = (filter.ptr.get(e).copied().unwrap_or(0), filter.ptr.get(e + 1).copied().unwrap_or(0));
+            let idx = filter.idx.get(a..b).unwrap_or_default();
+            let w = filter.weight.get(a..b).unwrap_or_default();
+            idx.iter().zip(w).map(|(&j, &w)| w * elements.get(j).map_or(0.0, |o| o.volume)).sum::<f64>()
+        });
+        DesignMap { elements, filter, restrict, norm }
+    }
+
+    fn passive(&self, e: usize) -> bool {
+        self.restrict.passive.get(e).copied().unwrap_or(false)
+    }
+
+    /// `ρ̃` of the design `x` (steps 1 and 2).
+    fn filtered(&self, x: &[f64]) -> Vec<f64> {
+        let f = self.filter;
+        let rt = fieldcraft_parallel::map_grained(self.elements.len(), GRAIN, |e| {
+            let (a, b) = (f.ptr.get(e).copied().unwrap_or(0), f.ptr.get(e + 1).copied().unwrap_or(0));
+            let n = self.norm.get(e).copied().unwrap_or(0.0);
+            if n <= 0.0 {
+                return x.get(e).copied().unwrap_or(0.0);
+            }
+            let idx = f.idx.get(a..b).unwrap_or_default();
+            let w = f.weight.get(a..b).unwrap_or_default();
+            let sum: f64 = idx
+                .iter()
+                .zip(w)
+                .map(|(&j, &w)| w * self.elements.get(j).map_or(0.0, |o| o.volume) * x.get(j).copied().unwrap_or(0.0))
+                .sum();
+            sum / n
+        });
+        match &self.restrict.mirror {
+            Some(groups) => symmetrize(&rt, groups, self.elements, |e| !self.passive(e), false),
+            None => rt,
+        }
+    }
+
+    /// `ρ̄` of the filtered densities `rt` (step 3).
+    fn physical(&self, rt: &[f64], beta: f64) -> Vec<f64> {
+        rt.iter().enumerate().map(|(e, &r)| if self.passive(e) { 1.0 } else { project(r, beta) }).collect()
+    }
+
+    /// `∂f/∂x` from `g = ∂f/∂ρ̄` at the filtered densities `rt`.
+    fn backward(&self, rt: &[f64], beta: f64, g: &[f64]) -> Vec<f64> {
+        let through_projection: Vec<f64> = g
+            .iter()
+            .zip(rt)
+            .enumerate()
+            .map(|(e, (&ge, &r))| if self.passive(e) { 0.0 } else { ge * project_slope(r, beta) })
+            .collect();
+        // The mirror averaging `y_e = Σ_g V_k x_k / Σ_g V_k` has the transpose
+        // `(Sᵀ y)_k = V_k Σ_g y / Σ_g V`: the extensive form of [`symmetrize`].
+        let through_mirror = match &self.restrict.mirror {
+            Some(groups) => symmetrize(&through_projection, groups, self.elements, |e| !self.passive(e), true),
+            None => through_projection,
+        };
+        // The filter's transpose: `∂f/∂x_j = V_j Σ_e H_je (∂f/∂ρ̃_e) / Σ_k H_ek V_k`, the cone
+        // weights being symmetric and every neighbour list mutual.
+        let f = self.filter;
+        fieldcraft_parallel::map_grained(self.elements.len(), GRAIN, |j| {
+            let (a, b) = (f.ptr.get(j).copied().unwrap_or(0), f.ptr.get(j + 1).copied().unwrap_or(0));
+            let idx = f.idx.get(a..b).unwrap_or_default();
+            let w = f.weight.get(a..b).unwrap_or_default();
+            let sum: f64 = idx
+                .iter()
+                .zip(w)
+                .map(|(&e, &w)| {
+                    let n = self.norm.get(e).copied().unwrap_or(0.0);
+                    if n > 0.0 { w * through_mirror.get(e).copied().unwrap_or(0.0) / n } else { 0.0 }
+                })
+                .sum();
+            self.elements.get(j).map_or(0.0, |o| o.volume) * sum
+        })
+    }
+
+    fn volume(&self, rho: &[f64]) -> f64 {
+        self.elements.iter().zip(rho).map(|(e, r)| e.volume * r).sum()
+    }
+}
+
+/// One crisp-edge update's new design: the design variables, their filtered and physical
+/// densities and the largest design-variable change.
+struct CrispStep {
+    x: Vec<f64>,
+    filtered: Vec<f64>,
+    rho: Vec<f64>,
+    change: f64,
+}
+
+/// The optimality-criteria update of the design variables `x` with the compliance and volume
+/// sensitivities `dc`, `dv` (both with respect to `x`):
+/// `x_j ← clamp(x_j √(−dc_j / (λ dv_j)), max(x_j − m, 10⁻³), min(x_j + m, 1))`, mirror groups then
+/// sharing their volume-weighted mean, the multiplier `λ` found by bisection so the *projected*
+/// design meets the volume target.
+fn oc_update_crisp(map: &DesignMap<'_>, x: &[f64], dc: &[f64], dv: &[f64], target_volume: f64, beta: f64) -> CrispStep {
+    let candidate = |lambda: f64| -> Vec<f64> {
+        let raw: Vec<f64> = x
+            .iter()
+            .zip(dc.iter().zip(dv))
+            .enumerate()
+            .map(|(i, (&r, (&c, &v)))| {
+                if map.passive(i) {
+                    return 1.0;
+                }
+                // A variable with no volume sensitivity left (a saturated projection) stays put.
+                let b = if v > 0.0 && c.is_finite() && lambda > 0.0 { (-c / (lambda * v)).max(0.0) } else { 1.0 };
+                let lo = (r - CRISP_MOVE_LIMIT).max(RHO_MIN);
+                let hi = (r + CRISP_MOVE_LIMIT).min(1.0);
+                let next = r * b.sqrt();
+                if next.is_finite() { next.clamp(lo, hi) } else { hi }
+            })
+            .collect();
+        match &map.restrict.mirror {
+            Some(groups) => symmetrize(&raw, groups, map.elements, |e| !map.passive(e), false),
+            None => raw,
+        }
+    };
+    let volume_of = |xs: &[f64]| map.volume(&map.physical(&map.filtered(xs), beta));
+    let (mut l1, mut l2) = (0.0_f64, 1e9_f64);
+    for _ in 0..MAX_BISECTIONS {
+        if volume_of(&candidate(l2)) <= target_volume || !l2.is_finite() {
+            break;
+        }
+        l1 = l2;
+        l2 *= 10.0;
+    }
+    for _ in 0..MAX_BISECTIONS {
+        if (l2 - l1) <= BISECTION_TOLERANCE * (l1 + l2) {
+            break;
+        }
+        let mid = 0.5 * (l1 + l2);
+        if volume_of(&candidate(mid)) > target_volume {
+            l1 = mid;
+        } else {
+            l2 = mid;
+        }
+    }
+    let next = candidate(l2);
+    let change = next.iter().zip(x).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    let filtered = map.filtered(&next);
+    let rho = map.physical(&filtered, beta);
+    CrispStep { x: next, filtered, rho, change }
+}
+
+/// The grey measure `M_n = 4 Σ V_e ρ_e (1 − ρ_e) / Σ V_e` over the free (not passive) elements
+/// (Sigmund's measure of non-discreteness, volume weighted for graded meshes).
+fn grey_measure(elements: &[DesignElement], rho: &[f64], passive: &[bool]) -> f64 {
+    let (mut num, mut den) = (0.0, 0.0);
+    for (e, (el, &r)) in elements.iter().zip(rho).enumerate() {
+        if passive.get(e).copied().unwrap_or(false) {
+            continue;
+        }
+        let r = r.clamp(0.0, 1.0);
+        num += el.volume * 4.0 * r * (1.0 - r);
+        den += el.volume;
+    }
+    if den > 0.0 { num / den } else { 0.0 }
+}
+
+/// The density filter evaluated at the mesh nodes: per 0-based mesh node, its neighbouring
+/// elements `j` (centroid within `r`) and cone weights `H_j V_j`.
+struct NodeFilter {
+    ptr: Vec<usize>,
+    idx: Vec<usize>,
+    weight: Vec<f64>,
+    /// Nodes of passive elements: always solid.
+    held: Vec<bool>,
+}
+
+impl NodeFilter {
+    fn new(points: &[[f64; 3]], elements: &[DesignElement], grid: &CentroidGrid, held: Vec<bool>) -> Result<Self, WorkerError> {
+        let r = grid.r;
+        let lists = fieldcraft_parallel::map_grained(points.len(), GRAIN, |i| {
+            let mut out: Vec<(usize, f64)> = Vec::new();
+            let Some(&p) = points.get(i) else { return out };
+            let [cx, cy, cz] = grid.cell(p);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let Some(list) = grid.cells.get(&[cx + dx, cy + dy, cz + dz]) else { continue };
+                        for &j in list {
+                            let Some(o) = elements.get(j) else { continue };
+                            let d = p.iter().zip(&o.centroid).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
+                            if r - d > 0.0 {
+                                out.push((j, (r - d) * o.volume));
+                            }
+                        }
+                    }
+                }
+            }
+            out.sort_by_key(|(j, _)| *j);
+            out
+        });
+        let pairs: usize = lists.iter().map(Vec::len).sum();
+        if pairs > MAX_FILTER_PAIRS {
+            return Err(limit(format!("the nodal density filter links {pairs} node–element pairs (limit {MAX_FILTER_PAIRS}); use a smaller filter radius")));
+        }
+        let mut f = NodeFilter { ptr: Vec::with_capacity(points.len() + 1), idx: Vec::with_capacity(pairs), weight: Vec::with_capacity(pairs), held };
+        f.ptr.push(0);
+        for list in lists {
+            for (j, w) in list {
+                f.idx.push(j);
+                f.weight.push(w);
+            }
+            f.ptr.push(f.idx.len());
+        }
+        Ok(f)
+    }
+
+    /// Per node: the filtered design `ρ̃` (`fallback` where no centroid lies within the radius)
+    /// and its projection `H_β(ρ̃)`; nodes of passive elements are `1` in both.
+    fn apply(&self, x: &[f64], beta: f64, fallback: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let n = self.ptr.len().saturating_sub(1);
+        let filtered: Vec<f64> = fieldcraft_parallel::map_grained(n, GRAIN, |i| {
+            if self.held.get(i).copied().unwrap_or(false) {
+                return 1.0;
+            }
+            let (a, b) = (self.ptr.get(i).copied().unwrap_or(0), self.ptr.get(i + 1).copied().unwrap_or(0));
+            let (mut num, mut den) = (0.0, 0.0);
+            for (&j, &w) in self.idx.get(a..b).unwrap_or_default().iter().zip(self.weight.get(a..b).unwrap_or_default()) {
+                num += w * x.get(j).copied().unwrap_or(0.0);
+                den += w;
+            }
+            if den > 0.0 { num / den } else { unproject(fallback.get(i).copied().unwrap_or(0.0), beta) }
+        });
+        let projected = filtered
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| if self.held.get(i).copied().unwrap_or(false) { 1.0 } else { project(r, beta) })
+            .collect();
+        (projected, filtered)
+    }
+}
+
+/// Per 0-based mesh node: `true` when a passive element touches it.
+fn held_nodes(qmesh: &QualityMesh, mesh: &Mesh, elements: &[DesignElement], passive: &[bool]) -> Vec<bool> {
+    let mut held = vec![false; qmesh.points.len()];
+    for (e, _) in elements.iter().zip(passive).filter(|(_, p)| **p) {
+        let Some(el) = mesh.elements.get(e.index) else { continue };
+        for &slot in &el.nodes {
+            if let Some(flag) = mesh.labels.get(slot).and_then(|&label| (label as usize).checked_sub(1)).and_then(|i| held.get_mut(i)) {
+                *flag = true;
+            }
+        }
+    }
+    held
+}
+
 /// The volume-weighted average density of the elements around each 0-based mesh node.
 fn nodal_density(qmesh: &QualityMesh, mesh: &Mesh, elements: &[DesignElement], rho: &[f64]) -> Vec<f64> {
     let n = qmesh.points.len();
@@ -1037,11 +1409,8 @@ pub fn solve_topology_job(
     if !(total_volume.is_finite() && total_volume > 0.0) {
         return Err(WorkerError::MeshQuality("the mesh has no volume".into()));
     }
-    let filter_radius_m = if settings.filter_radius_m > 0.0 {
-        settings.filter_radius_m
-    } else {
-        FILTER_SIZE_FACTOR * mean_element_size(&elements)
-    };
+    let h_mean = mean_element_size(&elements);
+    let filter_radius_m = settings.filter_radius(FILTER_SIZE_FACTOR * h_mean);
     if !(filter_radius_m.is_finite() && filter_radius_m > 0.0) {
         return Err(WorkerError::MeshQuality("the mesh has no edge length to size the sensitivity filter".into()));
     }
@@ -1071,41 +1440,77 @@ pub fn solve_topology_job(
         mirror_groups(&fieldcraft_parallel::with_threads(threads, || mirror_map(&elements, &grid, &qmesh.points, axis.axis())))
     });
     let restrict = Restrictions { passive, mirror };
+    let map = fieldcraft_parallel::with_threads(threads, || DesignMap::new(&elements, &filter, &restrict));
 
-    // Iteration 0: passive elements solid, the free ones uniform so the target volume is met.
+    // Iteration 0: passive elements solid, the free ones uniform so the target volume is met. With
+    // crisp edges the design variables start where their projection at `β = 1` is that density.
     let free_volume = total_volume - passive_volume;
     let rho_free = if free_volume > 0.0 { ((target_volume - passive_volume) / free_volume).clamp(RHO_MIN, 1.0) } else { vf };
     let mut rho: Vec<f64> = restrict.passive.iter().map(|&p| if p { 1.0 } else { rho_free }).collect();
+    let crisp = settings.crisp_edges;
+    let mut level = scheduled_level(1, n_iter);
+    let mut x: Vec<f64> = if crisp {
+        let start = unproject(rho_free, beta_of(level)).clamp(RHO_MIN, 1.0);
+        restrict.passive.iter().map(|&p| if p { 1.0 } else { start }).collect()
+    } else {
+        Vec::new()
+    };
+    let mut filtered = if crisp { fieldcraft_parallel::with_threads(threads, || map.filtered(&x)) } else { Vec::new() };
     let progress_at = |k: u32| 0.2 + 0.75 * k as f32 / n_iter.max(1) as f32;
     progress(WireStage::Solving, &format!("topology iteration 0/{n_iter}"), progress_at(0));
     let mut solved = solve_design(&elements, &reduced, &f, &rho, p, &limits, threads)?;
     let compliance_initial_j = solved.compliance;
     let mut history = vec![solved.compliance];
     let mut snapshots = Snapshots { stride: 1, kept: Vec::new() };
-    snapshots.offer(0, &rho, &solved.u);
+    snapshots.offer(0, &rho, &solved.u, &x, beta_of(level));
     let (mut iterations, mut converged) = (0u32, false);
+    let mut beta = beta_of(level);
     for k in 1..=n_iter {
+        // ∂C/∂ρ_e = −p ρ_e^(p−1) (1 − E_min/E_0) u_eᵀ K_e⁰ u_e at the solved (physical) design.
         let dc: Vec<f64> = rho
             .iter()
             .zip(&solved.energy)
             .map(|(&r, &w)| -p * r.powf(p - 1.0) * (1.0 - E_MIN_RATIO) * w)
             .collect();
-        let mut dc_hat = fieldcraft_parallel::with_threads(threads, || filter.apply(&elements, &rho, &dc));
-        if let Some(m) = &restrict.mirror {
-            dc_hat = symmetrize(&dc_hat, m, &elements, |_| true, true);
-        }
-        let (next, change) = oc_update(&elements, &rho, &dc_hat, target_volume, &restrict);
-        rho = next;
+        let change = if crisp {
+            level = level.max(scheduled_level(k, n_iter));
+            beta = beta_of(level);
+            let volumes: Vec<f64> = elements.iter().map(|e| e.volume).collect();
+            let (mut dc_x, mut dv_x) =
+                fieldcraft_parallel::with_threads(threads, || (map.backward(&filtered, beta, &dc), map.backward(&filtered, beta, &volumes)));
+            if let Some(m) = &restrict.mirror {
+                dc_x = symmetrize(&dc_x, m, &elements, |_| true, true);
+                dv_x = symmetrize(&dv_x, m, &elements, |_| true, true);
+            }
+            let step = fieldcraft_parallel::with_threads(threads, || oc_update_crisp(&map, &x, &dc_x, &dv_x, target_volume, beta));
+            x = step.x;
+            filtered = step.filtered;
+            rho = step.rho;
+            step.change
+        } else {
+            let mut dc_hat = fieldcraft_parallel::with_threads(threads, || filter.apply(&elements, &rho, &dc));
+            if let Some(m) = &restrict.mirror {
+                dc_hat = symmetrize(&dc_hat, m, &elements, |_| true, true);
+            }
+            let (next, change) = oc_update(&elements, &rho, &dc_hat, target_volume, &restrict);
+            rho = next;
+            change
+        };
         progress(WireStage::Solving, &format!("topology iteration {k}/{n_iter}"), progress_at(k));
         solved = solve_design(&elements, &reduced, &f, &rho, p, &limits, threads)?;
         history.push(solved.compliance);
         iterations = k;
-        if k >= MIN_ITERATIONS && change < CHANGE_TOLERANCE {
+        let sharp = !crisp || level >= BETA_DOUBLINGS;
+        if sharp && k >= MIN_ITERATIONS && change < CHANGE_TOLERANCE {
             converged = true;
             break;
         }
+        // A design that settles during the ramp moves on to the next `β` early.
+        if crisp && change < CHANGE_TOLERANCE && level < BETA_DOUBLINGS && k < continuation_ramp(n_iter) {
+            level += 1;
+        }
         if k < n_iter {
-            snapshots.offer(k, &rho, &solved.u);
+            snapshots.offer(k, &rho, &solved.u, &x, beta);
         }
     }
     if !compliance_initial_j.is_finite() || !solved.compliance.is_finite() {
@@ -1118,10 +1523,30 @@ pub fn solve_topology_job(
         ));
     }
 
+    // Nodal densities: with crisp edges the filter and projection evaluated at the nodes (so the
+    // solid/void boundary stays sharp between elements), otherwise the node-averaged density.
+    let node_filter = if crisp {
+        let held = held_nodes(&qmesh, &mesh, &elements, &restrict.passive);
+        Some(fieldcraft_parallel::with_threads(threads, || NodeFilter::new(&qmesh.points, &elements, &grid, held))?)
+    } else {
+        None
+    };
+    let nodal_of = |rho: &[f64], x: &[f64], beta: f64| -> (Vec<f64>, Option<Vec<f64>>) {
+        let averaged = nodal_density(&qmesh, &mesh, &elements, rho);
+        match &node_filter {
+            Some(nf) if x.len() == elements.len() => {
+                let (projected, filtered) = fieldcraft_parallel::with_threads(threads, || nf.apply(x, beta, &averaged));
+                (projected, Some(filtered))
+            }
+            _ => (averaged, None),
+        }
+    };
+
     // Results: the final design, then the kept iterations as surface frames.
     progress(WireStage::RecoveringStress, "Recovering stresses", 0.96);
     let stats = Stats { dofs: mesh.dofs(), equations: reduced.neq, factor_entries: solved.factor_entries, lanczos_vectors: 0 };
     let final_res = design_result(&mesh, &elements, &reduced, &f, &rho, &solved.u, p, &stats, threads)?;
+    let (nodal, nodal_filtered) = nodal_of(&rho, &x, beta);
     let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
     let (mut summary, mut surface_field) = static_results(job, &qmesh, &layout, &final_res, warnings, &tie_names, timing);
     let compliance_final_j = solved.compliance;
@@ -1137,12 +1562,13 @@ pub fn solve_topology_job(
         iterations,
         converged,
         compliance_history_j: history,
+        grey_measure: Some(grey_measure(&elements, &rho, &restrict.passive)),
+        projection_beta: crisp.then_some(beta),
     });
 
     let surface = SurfaceMesh::new(&qmesh);
     let mut frames: Vec<SurfaceFrame> = Vec::with_capacity(MAX_FRAMES);
-    let density_frame = |res: &StaticResult, rho: &[f64], label: &str| -> SurfaceFrame {
-        let nodal = nodal_density(&qmesh, &mesh, &elements, rho);
+    let density_frame = |res: &StaticResult, nodal: &[f64], label: &str| -> SurfaceFrame {
         let mut frame = static_frame(&surface, res, label);
         let values: Vec<f32> = surface.mesh_node.iter().map(|&n| nodal.get(n as usize).copied().unwrap_or(0.0) as f32).collect();
         frame.fields.insert(0, scalar_field(FIELD_DENSITY, "", FieldLocation::Node, values));
@@ -1150,13 +1576,17 @@ pub fn solve_topology_job(
     };
     for snap in snapshots.kept.iter().filter(|s| s.iteration != iterations) {
         let res = design_result(&mesh, &elements, &reduced, &f, &snap.rho, &snap.u, p, &stats, threads)?;
-        frames.push(density_frame(&res, &snap.rho, &format!("iter {}", snap.iteration)));
+        let (snap_nodal, _) = nodal_of(&snap.rho, &snap.design, snap.beta);
+        frames.push(density_frame(&res, &snap_nodal, &format!("iter {}", snap.iteration)));
     }
-    frames.push(density_frame(&final_res, &rho, "final"));
+    frames.push(density_frame(&final_res, &nodal, "final"));
     surface_field.frames = frames;
 
-    let nodal = nodal_density(&qmesh, &mesh, &elements, &rho);
-    let volume_field = volume_field::from_static(&qmesh, &final_res, &[(FIELD_DENSITY, &nodal)], &mut summary.warnings);
+    let mut extra: Vec<(&str, &[f64])> = vec![(FIELD_DENSITY, &nodal)];
+    if let Some(level_field) = &nodal_filtered {
+        extra.push((FIELD_DENSITY_FILTERED, level_field));
+    }
+    let volume_field = volume_field::from_static(&qmesh, &final_res, &extra, &mut summary.warnings);
     let volume_vtu = if job.export_volume_vtu {
         // Element `e` of the mesh is label `e + 1`, the order of `elements`.
         let mut element_density = vec![0.0; qmesh.elements.len()];
@@ -1189,9 +1619,25 @@ mod tests {
 
     fn settings(job: &WireJob) -> TopologySettings {
         match job.analysis {
-            WireAnalysisType::TopologyOpt { volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane } => {
-                TopologySettings { volume_fraction, penalty, filter_radius_m, max_iterations, preserve_bc_regions, symmetry_plane }
-            }
+            WireAnalysisType::TopologyOpt {
+                volume_fraction,
+                penalty,
+                filter_radius_m,
+                max_iterations,
+                preserve_bc_regions,
+                symmetry_plane,
+                crisp_edges,
+                min_member_thickness_m,
+            } => TopologySettings {
+                volume_fraction,
+                penalty,
+                filter_radius_m,
+                max_iterations,
+                preserve_bc_regions,
+                symmetry_plane,
+                crisp_edges,
+                min_member_thickness_m,
+            },
             _ => panic!("not a topology job"),
         }
     }
@@ -1218,6 +1664,10 @@ mod tests {
             TopologySettings { filter_radius_m: f64::INFINITY, ..ok },
             TopologySettings { max_iterations: 0, ..ok },
             TopologySettings { max_iterations: 101, ..ok },
+            TopologySettings { min_member_thickness_m: -1e-3, ..ok },
+            TopologySettings { min_member_thickness_m: f64::NAN, ..ok },
+            TopologySettings { min_member_thickness_m: f64::INFINITY, ..ok },
+            TopologySettings { min_member_thickness_m: f64::NEG_INFINITY, ..ok },
         ] {
             assert!(bad.validate().is_err(), "{bad:?} should be refused");
         }
@@ -1228,6 +1678,8 @@ mod tests {
             max_iterations: 100,
             preserve_bc_regions: true,
             symmetry_plane: None,
+            crisp_edges: true,
+            min_member_thickness_m: 0.0,
         }.validate().is_ok());
         let job = with_analysis(
             base,
@@ -1238,9 +1690,135 @@ mod tests {
                 max_iterations: 10,
                 preserve_bc_regions: true,
                 symmetry_plane: None,
+                crisp_edges: true,
+                min_member_thickness_m: 0.0,
             },
         );
         assert!(refused(&job).contains("volume fraction"));
+    }
+
+    /// The study with its minimum member thickness set to `t` metres.
+    fn with_min_thickness(mut job: WireJob, t: f64) -> WireJob {
+        if let WireAnalysisType::TopologyOpt { min_member_thickness_m, .. } = &mut job.analysis {
+            *min_member_thickness_m = t;
+        }
+        job
+    }
+
+    /// Hostile minimum member thicknesses are refused with a message, before meshing: not a
+    /// finite length of 0 or more, or as large as the part's cross-section (the 100 × 30 × 10 mm
+    /// cantilever's middle extent is 30 mm).
+    #[test]
+    fn hostile_min_member_thickness_is_refused_cleanly() {
+        let base = topology_cantilever_job(false);
+        for t in [f64::NAN, -0.002, f64::INFINITY, f64::NEG_INFINITY] {
+            let why = refused(&with_min_thickness(base.clone(), t));
+            assert!(why.contains("minimum member thickness") && why.contains("finite"), "{t}: {why}");
+        }
+        for t in [0.03, 0.05, 1e6] {
+            let why = refused(&with_min_thickness(base.clone(), t));
+            assert!(why.contains("minimum member thickness") && why.contains("as large as the part"), "{t}: {why}");
+        }
+        let ok = settings(&with_min_thickness(base.clone(), 0.008));
+        assert!(ok.validate().is_ok() && ok.validate_against_part(&base.geometry.positions_m).is_ok());
+        // An empty or degenerate geometry cannot hold any member.
+        assert!(ok.validate_against_part(&[]).is_err());
+        assert!(ok.validate_against_part(&[[f64::NAN, f64::NAN, f64::INFINITY], [f64::NAN, 0.0, 0.0]]).is_err());
+    }
+
+    /// The projection is `0` and `1` at the ends, `1/2` at the threshold, monotone, its slope
+    /// matches a central difference, and [`unproject`] inverts it.
+    #[test]
+    fn projection_slope_and_inverse_match() {
+        for beta in [1.0, 4.0, 16.0, 64.0] {
+            assert!(project(0.0, beta).abs() < 1e-12 && (project(1.0, beta) - 1.0).abs() < 1e-12);
+            assert!((project(TOPOLOGY_PROJECTION_ETA, beta) - 0.5).abs() < 1e-12);
+            // Inside (0, 1): the projection is clamped to [0, 1] outside it.
+            for k in 1..20 {
+                let r = f64::from(k) / 20.0;
+                let h = 1e-6;
+                let fd = (project(r + h, beta) - project(r - h, beta)) / (2.0 * h);
+                assert!((fd - project_slope(r, beta)).abs() <= 1e-5 * (1.0 + fd.abs()), "β {beta} ρ̃ {r}: {fd} vs {}", project_slope(r, beta));
+                let back = project(unproject(project(r, beta), beta), beta);
+                assert!((back - project(r, beta)).abs() < 1e-9, "β {beta} ρ̃ {r}");
+            }
+        }
+        assert_eq!(beta_of(BETA_DOUBLINGS), TOPOLOGY_PROJECTION_BETA_MAX);
+        // The schedule: 25 iterations reach the cap at update 13; 6 stop at β = 8.
+        assert_eq!((1..=25).map(|k| scheduled_level(k, 25)).collect::<Vec<_>>().iter().position(|&l| l == BETA_DOUBLINGS), Some(12));
+        assert_eq!(scheduled_level(6, 6), 3);
+        assert_eq!(scheduled_level(1, 1), 0);
+    }
+
+    /// The compliance and volume sensitivities through projection ∘ mirror averaging ∘ density
+    /// filter, with passive elements, match central finite differences of the real compliance
+    /// `C(x) = fᵀu` and volume `Σ V ρ̄(x)` on the cantilever.
+    #[test]
+    fn crisp_sensitivities_match_finite_differences() {
+        let job = restricted(Some(WireSymmetryAxis::Y), 0.45);
+        let st = settings(&job);
+        let prepared = crate::prepare_model(&job, &mut no_progress()).expect("meshes");
+        let (limits, threads) = solver_limits(&job);
+        let resolved = prepared.model.resolve().expect("resolves");
+        let mesh = Mesh::new(&prepared.model, &resolved, limits.max_dofs).expect("mesh");
+        let step = prepared.model.step(STATIC_STEP).expect("static step");
+        let f = fieldcraft_solver::system::loads(&prepared.model, &resolved, &mesh, step, &vec![true; mesh.dofs()]).expect("loads");
+        let reduced = reduced_pattern(&mesh, &prescribed_dofs(&job, &prepared.qmesh, &mesh).expect("supports")).expect("pattern");
+        let elements = design_elements(&mesh, &reduced).expect("elements");
+        let grid = CentroidGrid::new(&elements, FILTER_SIZE_FACTOR * mean_element_size(&elements));
+        let filter = Filter::new(&elements, &grid).expect("filter");
+        let passive = passive_elements(&mesh, &elements, &bc_region_slots(&job, &prepared.qmesh, &mesh).expect("regions"));
+        assert!(passive.iter().any(|p| *p) && passive.iter().any(|p| !*p));
+        let mirror = Some(mirror_groups(&mirror_map(&elements, &grid, &prepared.qmesh.points, 1)));
+        let restrict = Restrictions { passive, mirror };
+        let map = DesignMap::new(&elements, &filter, &restrict);
+        // A non-uniform design around the threshold, where the projection is steepest.
+        let x: Vec<f64> = (0..elements.len()).map(|e| if restrict.passive[e] { 1.0 } else { 0.35 + 0.3 * ((e as f64 * 0.7311).sin() * 0.5 + 0.5) }).collect();
+        let beta = 8.0;
+        let compliance = |x: &[f64]| {
+            let rho = map.physical(&map.filtered(x), beta);
+            solve_design(&elements, &reduced, &f, &rho, st.penalty, &limits, threads).expect("solves").compliance
+        };
+        let filtered = map.filtered(&x);
+        let rho = map.physical(&filtered, beta);
+        let solved = solve_design(&elements, &reduced, &f, &rho, st.penalty, &limits, threads).expect("solves");
+        let dc: Vec<f64> = rho.iter().zip(&solved.energy).map(|(&r, &w)| -st.penalty * r.powf(st.penalty - 1.0) * (1.0 - E_MIN_RATIO) * w).collect();
+        let dc_x = map.backward(&filtered, beta, &dc);
+        let volumes: Vec<f64> = elements.iter().map(|e| e.volume).collect();
+        let dv_x = map.backward(&filtered, beta, &volumes);
+        let free: Vec<usize> = (0..elements.len()).filter(|&e| !restrict.passive[e]).collect();
+        let mut checked = 0;
+        for &j in free.iter().step_by((free.len() / 12).max(1)) {
+            let h = 1e-6;
+            let (mut up, mut down) = (x.clone(), x.clone());
+            up[j] += h;
+            down[j] -= h;
+            let fd_c = (compliance(&up) - compliance(&down)) / (2.0 * h);
+            let fd_v = (map.volume(&map.physical(&map.filtered(&up), beta)) - map.volume(&map.physical(&map.filtered(&down), beta))) / (2.0 * h);
+            assert!((fd_c - dc_x[j]).abs() <= 1e-4 * fd_c.abs().max(1e-6 * solved.compliance), "element {j}: dC/dx {} vs finite difference {fd_c}", dc_x[j]);
+            assert!((fd_v - dv_x[j]).abs() <= 1e-6 * fd_v.abs().max(1e-12), "element {j}: dV/dx {} vs finite difference {fd_v}", dv_x[j]);
+            assert!(dc_x[j] <= 0.0 && dv_x[j] >= 0.0);
+            checked += 1;
+        }
+        assert!(checked >= 10, "{checked} elements checked");
+        // Passive elements' design variables do not move the physical design.
+        let j = restrict.passive.iter().position(|p| *p).expect("a passive element");
+        assert_eq!(map.physical(&map.filtered(&x), beta)[j], 1.0);
+    }
+
+    /// A minimum member thickness above the automatic filter radius sets the radius (8 mm on the
+    /// cantilever, whose automatic radius is about 5.6 mm), still meets the volume and stays crisp;
+    /// one below it leaves the automatic radius.
+    #[test]
+    fn min_member_thickness_sets_the_filter_radius() {
+        let thick = FieldCraftBackend.solve(&with_min_thickness(gate_job(true), 0.008), &mut no_progress()).expect("solves");
+        let t = thick.summary.topology.clone().expect("topology summary");
+        assert!((t.filter_radius_m - 0.008 * TOPOLOGY_THICKNESS_TO_RADIUS).abs() < 1e-12, "{t:?}");
+        assert!((t.volume_fraction_achieved - 0.45).abs() < 0.02 && t.grey_measure.is_some_and(|g| g < 0.1), "{t:?}");
+        assert!(t.compliance_final_j < 0.7 * t.compliance_initial_j, "{t:?}");
+        let thin = FieldCraftBackend.solve(&with_min_thickness(gate_job(true), 0.001), &mut no_progress()).expect("solves");
+        let auto = FieldCraftBackend.solve(&gate_job(true), &mut no_progress()).expect("solves");
+        assert_eq!(thin.summary.topology.map(|t| t.filter_radius_m), auto.summary.topology.map(|t| t.filter_radius_m));
     }
 
     #[test]
@@ -1292,7 +1870,7 @@ mod tests {
     fn snapshots_stay_evenly_spaced_and_bounded() {
         let mut s = Snapshots { stride: 1, kept: Vec::new() };
         for k in 0..100 {
-            s.offer(k, &[0.0], &[0.0]);
+            s.offer(k, &[0.0], &[0.0], &[], 1.0);
         }
         assert!(s.kept.len() < MAX_FRAMES);
         assert_eq!(s.kept.first().map(|x| x.iteration), Some(0));
@@ -1320,6 +1898,8 @@ mod tests {
                 max_iterations: 6,
                 preserve_bc_regions: true,
                 symmetry_plane: None,
+                crisp_edges: true,
+                min_member_thickness_m: 0.0,
             };
         let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("Tet10 topology solves");
         let t = out.summary.topology.clone().expect("topology summary");
@@ -1347,6 +1927,8 @@ mod tests {
                 max_iterations: 4,
                 preserve_bc_regions: true,
                 symmetry_plane: None,
+                crisp_edges: true,
+                min_member_thickness_m: 0.0,
             };
         let mut one = job.clone();
         one.limits.max_threads = Some(1);
@@ -1357,6 +1939,30 @@ mod tests {
         assert_eq!(a.summary.topology, b.summary.topology);
         assert_eq!(a.surface_field.to_bytes().expect("encode"), b.surface_field.to_bytes().expect("encode"));
     }
+    /// The Gate 13 cantilever with crisp edges on or off.
+    fn gate_job(crisp_edges: bool) -> WireJob {
+        let mut job = topology_cantilever_job(false);
+        if let WireAnalysisType::TopologyOpt { crisp_edges: c, .. } = &mut job.analysis {
+            *c = crisp_edges;
+        }
+        job
+    }
+
+    /// Crisp edges (density filter, Heaviside projection, β-continuation) leave the Gate 13
+    /// design far less grey than the sensitivity-filtered SIMP (`M_n < 0.1`, under half the
+    /// earlier measure) at no more than 10% more compliance, and end at the full sharpness.
+    #[test]
+    fn crisp_edges_cut_the_grey_measure_without_losing_stiffness() {
+        let solve = |crisp: bool| FieldCraftBackend.solve(&gate_job(crisp), &mut no_progress()).expect("solves").summary.topology.expect("topology summary");
+        let (old, crisp) = (solve(false), solve(true));
+        assert_eq!(old.projection_beta, None);
+        assert_eq!(crisp.projection_beta, Some(TOPOLOGY_PROJECTION_BETA_MAX));
+        let (grey_old, grey_crisp) = (old.grey_measure.expect("grey"), crisp.grey_measure.expect("grey"));
+        assert!(grey_crisp < 0.1 && grey_crisp < 0.5 * grey_old, "M_n {grey_crisp} against {grey_old}");
+        assert!(crisp.compliance_final_j <= 1.10 * old.compliance_final_j, "{crisp:?} against {old:?}");
+        assert!((crisp.volume_fraction_achieved - 0.45).abs() < 0.02, "{crisp:?}");
+    }
+
     /// The cantilever at 10 mm with `preserve_bc_regions` and the mirror plane given.
     fn restricted(symmetry_plane: Option<WireSymmetryAxis>, volume_fraction: f64) -> WireJob {
         let mut job = topology_cantilever_job(false);
@@ -1368,6 +1974,8 @@ mod tests {
             max_iterations: 12,
             preserve_bc_regions: true,
             symmetry_plane,
+            crisp_edges: true,
+            min_member_thickness_m: 0.0,
         };
         job
     }

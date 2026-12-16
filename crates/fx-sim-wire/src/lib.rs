@@ -184,6 +184,15 @@ pub enum WireAnalysisType {
         /// Optional mirror symmetry plane across the bounding-box midplane (`None` = unconstrained).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         symmetry_plane: Option<WireSymmetryAxis>,
+        /// Crisp solid/void edges: a density filter and a smoothed Heaviside projection with
+        /// β-continuation drive stiffness and volume (default `true`, also for requests that
+        /// predate the field; `false` runs the earlier sensitivity-filtered SIMP).
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        crisp_edges: bool,
+        /// Minimum member thickness in metres (`0.0` = none): the filter radius becomes at least
+        /// [`TOPOLOGY_THICKNESS_TO_RADIUS`] times this length (default `0.0`).
+        #[serde(default, skip_serializing_if = "is_zero_f64")]
+        min_member_thickness_m: f64,
     },
     /// Explicit dynamics drop test / impact onto a rigid floor plane (Phase 5B).
     DropTest {
@@ -556,6 +565,8 @@ impl WireAnalysisType {
             max_iterations: default_topo_max_iterations(),
             preserve_bc_regions: default_true(),
             symmetry_plane: None,
+            crisp_edges: default_true(),
+            min_member_thickness_m: 0.0,
         }
     }
 
@@ -601,6 +612,11 @@ impl WireAnalysisType {
 /// `skip_serializing_if` helper: leave a `false` flag out so older requests stay byte-identical.
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+/// `skip_serializing_if` helper: leave a `0.0` length out so older requests stay byte-identical.
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// Face-tagged closed boundary triangulation in SI metres, plus exact analytic surfaces.
@@ -1322,6 +1338,56 @@ pub struct WireCfdSummary {
     pub max_solid_temperature_c: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub streamlines: Vec<WireStreamline>,
+    /// How the run to a steady state went: why it stopped and each monitored quantity's final
+    /// residual. Absent from older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convergence: Option<WireCfdConvergence>,
+}
+
+/// Why a CFD run stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireCfdStopReason {
+    /// Every monitored quantity settled below the tolerance: the flow is steady.
+    Steady,
+    /// The step limit came first: the result is a snapshot of a flow still changing.
+    StepLimit,
+}
+
+/// One monitored quantity's final residual: its relative change over the last window (the
+/// spread of its values over the window over its largest magnitude so far).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireCfdResidual {
+    /// `velocity`, `temperature` (with heat), `drag` (external flow) or `wall force` (internal).
+    pub quantity: String,
+    pub value: f64,
+}
+
+/// The convergence record of a CFD run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireCfdConvergence {
+    pub stop_reason: WireCfdStopReason,
+    /// The relative change every residual must stay below, two windows running, for the flow
+    /// to count as steady.
+    pub tolerance: f64,
+    /// Lattice time steps per residual window.
+    pub window_steps: u64,
+    /// `true` when the residuals are those of running means (a turbulent flow that never stops
+    /// fluctuating is steady once its means settle).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub averaged: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub residuals: Vec<WireCfdResidual>,
+}
+
+impl WireCfdConvergence {
+    /// The residual furthest from settling (the largest; a non-finite one first).
+    pub fn largest_residual(&self) -> Option<&WireCfdResidual> {
+        self.residuals.iter().fold(None, |best: Option<&WireCfdResidual>, r| match best {
+            Some(b) if !(r.value > b.value || (r.value.is_nan() && !b.value.is_nan())) => Some(b),
+            _ => Some(r),
+        })
+    }
 }
 
 /// One sample of a drop test's time history (Phase 5B).
@@ -1389,6 +1455,15 @@ pub struct WireTopologySummary {
     /// Compliance of every iteration's design, in joules (iteration 0 first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compliance_history_j: Vec<f64>,
+    /// Grey measure `M_n = 4 Σ V_e ρ_e (1 − ρ_e) / Σ V_e` of the final design over the optimized
+    /// (not preserved) elements: `0` all solid or void, `1` all at `ρ = 0.5`. Absent from results
+    /// of workers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grey_measure: Option<f64>,
+    /// Final Heaviside projection sharpness `β` (threshold [`TOPOLOGY_PROJECTION_ETA`]) when the
+    /// study used crisp edges; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_beta: Option<f64>,
 }
 
 /// Mean-stress correction of an S–N fatigue evaluation (Phase 5C).
@@ -1712,6 +1787,19 @@ pub const FIELD_FATIGUE_DAMAGE: &str = "fatigue_damage";
 pub const FIELD_FATIGUE_SF: &str = "fatigue_sf";
 /// Node-averaged SIMP pseudo-density (`0.0` void .. `1.0` solid), Phase 5D topology optimization.
 pub const FIELD_DENSITY: &str = "density";
+/// Filtered design density `ρ̃` at the nodes of a crisp-edged topology result (`FXVF` only): the
+/// final design is `ρ̄ = H(ρ̃)`, the smoothed Heaviside projection with threshold
+/// [`TOPOLOGY_PROJECTION_ETA`] and sharpness [`TOPOLOGY_PROJECTION_BETA_MAX`], so `ρ̄ ≥ t` is
+/// `ρ̃ ≥ H⁻¹(t)` with `ρ̃` interpolated smoothly.
+pub const FIELD_DENSITY_FILTERED: &str = "density_filtered";
+/// Threshold `η` of a crisp-edged topology optimization's Heaviside projection.
+pub const TOPOLOGY_PROJECTION_ETA: f64 = 0.5;
+/// Final sharpness `β` of a crisp-edged topology optimization's Heaviside projection (its
+/// continuation doubles `β` from `1` up to this; runs under ten iterations end below it).
+pub const TOPOLOGY_PROJECTION_BETA_MAX: f64 = 64.0;
+/// A crisp-edged topology optimization's filter radius is at least this multiple of the minimum
+/// member thickness.
+pub const TOPOLOGY_THICKNESS_TO_RADIUS: f64 = 1.0;
 /// Fluid speed magnitude in m/s (Phase 5A CFD).
 pub const FIELD_VELOCITY_MAG: &str = "velocity_mag";
 /// Fluid gauge pressure in Pa (Phase 5A CFD).
