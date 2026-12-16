@@ -43,11 +43,7 @@ fn golden_bundle() -> GoldenBundle {
                     persistent_name: "Face_Side".into(),
                     inferred: true,
                     cad_area_m2: None,
-                    analytic: Some(WireAnalyticSurface::Cylinder {
-                        origin_m: [0.0, 0.0, 0.0],
-                        axis: [0.0, 0.0, 1.0],
-                        radius_m: 0.02,
-                    }),
+                    analytic: Some(WireAnalyticSurface::Cylinder { origin_m: [0.0, 0.0, 0.0], axis: [0.0, 0.0, 1.0], radius_m: 0.02 }),
                 },
                 WireFace { persistent_name: "Face_Slope".into(), inferred: false, cad_area_m2: None, analytic: None },
                 WireFace {
@@ -72,17 +68,29 @@ fn golden_bundle() -> GoldenBundle {
             hardening_modulus_pa: None,
             specific_heat_j_kg_k: None,
         },
-        mesh: WireMeshSettings { target_size_m: Some(0.002), quadratic: true, max_tets: 500_000, layers_through_thickness: None, local_sizes: Vec::new() },
+        mesh: WireMeshSettings {
+            target_size_m: Some(0.002),
+            quadratic: true,
+            max_tets: 500_000,
+            layers_through_thickness: None,
+            local_sizes: Vec::new(),
+        },
         constraints: vec![
             WireConstraint::Fixed { name: "Fixed 1".into(), face_refs: Vec::new(), face_names: vec!["Face_Base".into()] },
             WireConstraint::Displacement {
                 name: "Roller 1".into(),
-                face_refs: Vec::new(), face_names: vec!["Face_Back".into()],
+                face_refs: Vec::new(),
+                face_names: vec!["Face_Back".into()],
                 values_m: [Some(0.0), None, None],
             },
         ],
         loads: vec![
-            WireLoad::ForceOnFaces { name: "Force 1".into(), face_refs: Vec::new(), face_names: vec!["Face_Side".into()], force_n: [0.0, -100.0, 0.0] },
+            WireLoad::ForceOnFaces {
+                name: "Force 1".into(),
+                face_refs: Vec::new(),
+                face_names: vec!["Face_Side".into()],
+                force_n: [0.0, -100.0, 0.0],
+            },
             WireLoad::Pressure { name: "Pressure 1".into(), face_refs: Vec::new(), face_names: vec!["Face_Slope".into()], pressure_pa: 1e6 },
             WireLoad::Gravity { name: "Gravity".into(), acceleration_m_s2: [0.0, 0.0, -9.80665] },
         ],
@@ -182,8 +190,7 @@ fn golden_fixture_round_trips_byte_for_byte() {
 
 #[test]
 fn golden_fixture_uses_the_frozen_tags() {
-    let v: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(GOLDEN_PATH).expect("fixture")).expect("json");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(GOLDEN_PATH).expect("fixture")).expect("json");
     assert_eq!(v["worker_info"]["protocol_version"], 2);
     assert_eq!(v["progress"]["stage"], "solving");
     assert_eq!(v["error"]["code"], "under_constrained");
@@ -267,16 +274,23 @@ fn phase_2c_supports_loads_and_mesh_controls_round_trip() {
     job.mesh.layers_through_thickness = Some(2.0);
     job.mesh.local_sizes = vec![WireLocalMeshSize {
         name: "Fillet refinement".into(),
-        face_refs: Vec::new(), face_names: vec!["Face_Side".into(), "Face_Slope".into()],
+        face_refs: Vec::new(),
+        face_names: vec!["Face_Side".into(), "Face_Slope".into()],
         target_size_m: 0.0005,
     }];
     job.constraints = vec![
         WireConstraint::Frictionless { name: "Slide 1".into(), face_refs: Vec::new(), face_names: vec!["Face_Back".into()] },
         WireConstraint::Symmetry { name: "Mirror inferred".into(), face_refs: Vec::new(), face_names: vec!["Face_Base".into()], normal: None },
-        WireConstraint::Symmetry { name: "Mirror given".into(), face_refs: Vec::new(), face_names: vec!["Face_Back".into()], normal: Some([-1.0, 0.0, 0.0]) },
+        WireConstraint::Symmetry {
+            name: "Mirror given".into(),
+            face_refs: Vec::new(),
+            face_names: vec!["Face_Back".into()],
+            normal: Some([-1.0, 0.0, 0.0]),
+        },
         WireConstraint::Cylindrical {
             name: "Pin inferred".into(),
-            face_refs: Vec::new(), face_names: vec!["Face_Side".into()],
+            face_refs: Vec::new(),
+            face_names: vec!["Face_Side".into()],
             origin_m: None,
             axis: None,
             radial_m: Some(0.0),
@@ -285,7 +299,8 @@ fn phase_2c_supports_loads_and_mesh_controls_round_trip() {
         },
         WireConstraint::Cylindrical {
             name: "Pin given".into(),
-            face_refs: Vec::new(), face_names: vec!["Face_Side".into()],
+            face_refs: Vec::new(),
+            face_names: vec!["Face_Side".into()],
             origin_m: Some([0.0, 0.0, 0.0]),
             axis: Some([0.0, 0.0, 1.0]),
             radial_m: Some(0.0),
@@ -296,38 +311,37 @@ fn phase_2c_supports_loads_and_mesh_controls_round_trip() {
     job.loads = vec![
         WireLoad::RemoteLoad {
             name: "Torque".into(),
-            face_refs: Vec::new(), face_names: vec!["Face_Base".into()],
+            face_refs: Vec::new(),
+            face_names: vec!["Face_Base".into()],
             point_m: None,
             force_n: [0.0; 3],
             moment_n_m: [0.0, 0.0, 10.0],
         },
         WireLoad::RemoteLoad {
             name: "Lever".into(),
-            face_refs: Vec::new(), face_names: vec!["Face_Back".into()],
+            face_refs: Vec::new(),
+            face_names: vec!["Face_Back".into()],
             point_m: Some([0.1, 0.0, 0.0]),
             force_n: [0.0, -50.0, 0.0],
             moment_n_m: [0.0; 3],
         },
         WireLoad::BearingLoad {
             name: "Shaft".into(),
-            face_refs: Vec::new(), face_names: vec!["Face_Side".into()],
+            face_refs: Vec::new(),
+            face_names: vec!["Face_Side".into()],
             origin_m: None,
             axis: None,
             force_n: [1000.0, 0.0, 0.0],
         },
         WireLoad::BearingLoad {
             name: "Shaft given".into(),
-            face_refs: Vec::new(), face_names: vec!["Face_Side".into()],
+            face_refs: Vec::new(),
+            face_names: vec!["Face_Side".into()],
             origin_m: Some([0.0; 3]),
             axis: Some([0.0, 0.0, 1.0]),
             force_n: [0.0, 1000.0, 0.0],
         },
-        WireLoad::Centrifugal {
-            name: "Spin".into(),
-            angular_velocity_rad_s: 314.159,
-            point_m: [0.0; 3],
-            axis: [0.0, 0.0, 1.0],
-        },
+        WireLoad::Centrifugal { name: "Spin".into(), angular_velocity_rad_s: 314.159, point_m: [0.0; 3], axis: [0.0, 0.0, 1.0] },
     ];
 
     let text = serde_json::to_string_pretty(&job).expect("serializes");
@@ -336,9 +350,8 @@ fn phase_2c_supports_loads_and_mesh_controls_round_trip() {
     assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
 
     let v: serde_json::Value = serde_json::from_str(&text).expect("json");
-    let kinds = |key: &str| -> Vec<String> {
-        v[key].as_array().expect("array").iter().map(|x| x["kind"].as_str().unwrap_or_default().to_string()).collect()
-    };
+    let kinds =
+        |key: &str| -> Vec<String> { v[key].as_array().expect("array").iter().map(|x| x["kind"].as_str().unwrap_or_default().to_string()).collect() };
     assert_eq!(kinds("constraints"), ["frictionless", "symmetry", "symmetry", "cylindrical", "cylindrical"]);
     assert_eq!(kinds("loads"), ["remote_load", "remote_load", "bearing_load", "bearing_load", "centrifugal"]);
     assert_eq!(v["mesh"]["layers_through_thickness"], 2.0);
@@ -353,14 +366,19 @@ fn phase_2c_supports_loads_and_mesh_controls_round_trip() {
     assert!(!v["loads"][2].as_object().expect("bearing").contains_key("axis"));
 
     // Minimal hand-written forms default their optional fields.
-    let remote: WireLoad =
-        serde_json::from_str(r#"{"kind":"remote_load","name":"T","face_names":["F"],"moment_n_m":[0,0,1]}"#).expect("remote");
+    let remote: WireLoad = serde_json::from_str(r#"{"kind":"remote_load","name":"T","face_names":["F"],"moment_n_m":[0,0,1]}"#).expect("remote");
     assert_eq!(
         remote,
-        WireLoad::RemoteLoad { name: "T".into(), face_refs: Vec::new(), face_names: vec!["F".into()], point_m: None, force_n: [0.0; 3], moment_n_m: [0.0, 0.0, 1.0] }
+        WireLoad::RemoteLoad {
+            name: "T".into(),
+            face_refs: Vec::new(),
+            face_names: vec!["F".into()],
+            point_m: None,
+            force_n: [0.0; 3],
+            moment_n_m: [0.0, 0.0, 1.0]
+        }
     );
-    let pin: WireConstraint =
-        serde_json::from_str(r#"{"kind":"cylindrical","name":"P","face_names":["F"],"radial_m":0.0}"#).expect("pin");
+    let pin: WireConstraint = serde_json::from_str(r#"{"kind":"cylindrical","name":"P","face_names":["F"],"radial_m":0.0}"#).expect("pin");
     assert_eq!(pin.name(), "P");
     assert_eq!(pin.face_names(), ["F".to_string()]);
     let mesh: WireMeshSettings = serde_json::from_str(r#"{"target_size_m":null}"#).expect("mesh");
@@ -368,7 +386,8 @@ fn phase_2c_supports_loads_and_mesh_controls_round_trip() {
     assert!(mesh.local_sizes.is_empty());
 
     // A Phase 2B mesh block (no new fields) serializes exactly as before.
-    let old = WireMeshSettings { target_size_m: Some(0.002), quadratic: true, max_tets: 500_000, layers_through_thickness: None, local_sizes: Vec::new() };
+    let old =
+        WireMeshSettings { target_size_m: Some(0.002), quadratic: true, max_tets: 500_000, layers_through_thickness: None, local_sizes: Vec::new() };
     assert_eq!(serde_json::to_string(&old).expect("mesh"), r#"{"target_size_m":0.002,"quadratic":true,"max_tets":500000}"#);
 }
 
@@ -534,12 +553,8 @@ fn phase_3a_modal_job_and_summary_round_trip() {
 /// The multi-frame accessor returns every mode frame and `None` past the end.
 #[test]
 fn surface_field_frame_accessor_indexes_modal_frames() {
-    let frame = |label: &str| SurfaceFrame {
-        label: label.into(),
-        displacements_m: vec![[0.0, 0.0, 1.0]],
-        max_displacement_m: 1.0,
-        fields: Vec::new(),
-    };
+    let frame =
+        |label: &str| SurfaceFrame { label: label.into(), displacements_m: vec![[0.0, 0.0, 1.0]], max_displacement_m: 1.0, fields: Vec::new() };
     let field = WireSurfaceField {
         positions_m: vec![[0.0; 3]],
         tri_indices: Vec::new(),
@@ -584,10 +599,7 @@ fn phase_3b_buckle_job_and_summary_round_trip() {
 
     // A buckling summary round-trips byte for byte, every optional field set.
     let full = WireBucklingSummary {
-        modes: vec![
-            WireBuckleModeInfo { mode_number: 1, load_factor: 10.2915 },
-            WireBuckleModeInfo { mode_number: 2, load_factor: 10.2917 },
-        ],
+        modes: vec![WireBuckleModeInfo { mode_number: 1, load_factor: 10.2915 }, WireBuckleModeInfo { mode_number: 2, load_factor: 10.2917 }],
         negative_load_factors: vec![-10.2915, -10.2917],
         shift: Some(5.0),
         below_shift: Some(0),
@@ -628,13 +640,8 @@ fn phase_3c_bodies_ties_face_refs_and_suggestions_round_trip() {
     let mut job = base.job.clone();
     let mut second = WireBody { id: "Lid".into(), geometry: job.geometry.clone(), material: job.material.clone(), mesh: None, shell: None };
     second.material.name = "Aluminium".into();
-    let first = WireBody {
-        id: "Base".into(),
-        geometry: job.geometry.clone(),
-        material: job.material.clone(),
-        mesh: Some(job.mesh.clone()),
-        shell: None,
-    };
+    let first =
+        WireBody { id: "Base".into(), geometry: job.geometry.clone(), material: job.material.clone(), mesh: Some(job.mesh.clone()), shell: None };
     job.bodies = vec![first, second];
     job.ties = vec![
         WireTie { name: "Glue".into(), main: vec![fr(1, "Face_Base")], secondary: vec![fr(0, "Face_Back")], position_tolerance_m: Some(1e-4) },
@@ -643,7 +650,12 @@ fn phase_3c_bodies_ties_face_refs_and_suggestions_round_trip() {
     job.constraints = vec![WireConstraint::Fixed { name: "Clamp".into(), face_refs: vec![fr(0, "Face_Base")], face_names: Vec::new() }];
     job.loads = vec![
         WireLoad::ForceOnFaces { name: "Push".into(), face_refs: vec![fr(1, "Face_Slope")], face_names: Vec::new(), force_n: [0.0, 0.0, -5.0] },
-        WireLoad::Pressure { name: "Squeeze".into(), face_refs: vec![fr(1, "Face_Back"), fr(0, "Face_Slope")], face_names: Vec::new(), pressure_pa: 1e5 },
+        WireLoad::Pressure {
+            name: "Squeeze".into(),
+            face_refs: vec![fr(1, "Face_Back"), fr(0, "Face_Slope")],
+            face_names: Vec::new(),
+            pressure_pa: 1e5,
+        },
     ];
     job.mesh.local_sizes =
         vec![WireLocalMeshSize { name: "Fine".into(), face_names: Vec::new(), face_refs: vec![fr(1, "Face_Side")], target_size_m: 0.001 }];
@@ -682,8 +694,26 @@ fn phase_3c_bodies_ties_face_refs_and_suggestions_round_trip() {
     // Per-body summaries round-trip and are left out when empty.
     let mut summary = base.summary.clone();
     summary.body_summaries = vec![
-        WireBodySummary { id: "Base".into(), node_count: 120, element_count: 40, max_displacement_m: 2.5e-6, max_von_mises_pa: 1e7, min_safety_factor: Some(25.0), min_temperature_c: None, max_temperature_c: None },
-        WireBodySummary { id: "Lid".into(), node_count: 80, element_count: 25, max_displacement_m: 9.6e-6, max_von_mises_pa: 1e7, min_safety_factor: None, min_temperature_c: None, max_temperature_c: None },
+        WireBodySummary {
+            id: "Base".into(),
+            node_count: 120,
+            element_count: 40,
+            max_displacement_m: 2.5e-6,
+            max_von_mises_pa: 1e7,
+            min_safety_factor: Some(25.0),
+            min_temperature_c: None,
+            max_temperature_c: None,
+        },
+        WireBodySummary {
+            id: "Lid".into(),
+            node_count: 80,
+            element_count: 25,
+            max_displacement_m: 9.6e-6,
+            max_von_mises_pa: 1e7,
+            min_safety_factor: None,
+            min_temperature_c: None,
+            max_temperature_c: None,
+        },
     ];
     let text = serde_json::to_string_pretty(&summary).expect("summary");
     let parsed: WireResultSummary = serde_json::from_str(&text).expect("summary parses");
@@ -856,8 +886,7 @@ fn phase_5c_fatigue_and_shell_round_trip() {
     assert_eq!(v["shell"]["face_names"][0], "F1:+z");
 
     // Defaults: R = -1, N_e = N_design = 1e6, Goodman; a shell on every face at the mid-surface.
-    let bare: WireFatigueConfig =
-        serde_json::from_value(serde_json::json!({ "ultimate_pa": 500e6, "endurance_pa": 200e6 })).expect("bare fatigue");
+    let bare: WireFatigueConfig = serde_json::from_value(serde_json::json!({ "ultimate_pa": 500e6, "endurance_pa": 200e6 })).expect("bare fatigue");
     assert_eq!(
         bare,
         WireFatigueConfig {
@@ -1089,13 +1118,7 @@ fn phase_5b_drop_psd_preload_and_arc_length_round_trip() {
     let psd: WireAnalysisType = serde_json::from_value(serde_json::json!({ "kind": "random_vibration" })).expect("bare psd");
     assert_eq!(
         psd,
-        WireAnalysisType::RandomVibration {
-            direction: [0.0, 0.0, 1.0],
-            damping_ratio: 0.02,
-            psd_table: Vec::new(),
-            log_log: true,
-            max_modes: 15,
-        }
+        WireAnalysisType::RandomVibration { direction: [0.0, 0.0, 1.0], damping_ratio: 0.02, psd_table: Vec::new(), log_log: true, max_modes: 15 }
     );
     assert!(psd.is_random_vibration() && !psd.is_drop_test());
 

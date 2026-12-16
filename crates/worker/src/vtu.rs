@@ -82,11 +82,7 @@ fn check_body_ids(qmesh: &QualityMesh, body_ids: &[i32]) -> Result<(), WorkerErr
     if body_ids.is_empty() || body_ids.len() == qmesh.elements.len() {
         Ok(())
     } else {
-        Err(WorkerError::Internal(format!(
-            "{} body ids for {} cells in mesh.vtu",
-            body_ids.len(),
-            qmesh.elements.len()
-        )))
+        Err(WorkerError::Internal(format!("{} body ids for {} cells in mesh.vtu", body_ids.len(), qmesh.elements.len())))
     }
 }
 
@@ -131,9 +127,7 @@ fn volume_fields(qmesh: &QualityMesh, res: &StaticResult) -> VolumeFields {
             .ok()
             .and_then(|label| res.elements.binary_search_by_key(&label, |e| e.label).ok())
             .and_then(|at| res.elements.get(at));
-        let peak = es.map_or(0.0, |es| {
-            es.nodal.iter().map(fieldcraft_fem::von_mises).filter(|v| v.is_finite()).fold(0.0, f64::max)
-        });
+        let peak = es.map_or(0.0, |es| es.nodal.iter().map(fieldcraft_fem::von_mises).filter(|v| v.is_finite()).fold(0.0, f64::max));
         f.elem_max_von_mises.push([peak]);
     }
     f
@@ -340,20 +334,11 @@ pub fn thermal_volume_vtu(
 /// `Displacement` (vector, the default), `Amplitude_m` (`|U|`, the default scalar) and
 /// `ComponentAmplitude_m` (vector). A multi-body assembly (`body_ids` not empty) also has the
 /// cell data `body_id`.
-pub fn harmonic_volume_vtu(
-    qmesh: &QualityMesh,
-    shape: &[[f64; 3]],
-    amplitude: &[[f64; 3]],
-    body_ids: &[i32],
-) -> Result<String, WorkerError> {
+pub fn harmonic_volume_vtu(qmesh: &QualityMesh, shape: &[[f64; 3]], amplitude: &[[f64; 3]], body_ids: &[i32]) -> Result<String, WorkerError> {
     check_body_ids(qmesh, body_ids)?;
     let n = qmesh.points.len();
     if shape.len() != n || amplitude.len() != n {
-        return Err(WorkerError::Internal(format!(
-            "{} response vectors and {} amplitudes for {n} nodes in mesh.vtu",
-            shape.len(),
-            amplitude.len()
-        )));
+        return Err(WorkerError::Internal(format!("{} response vectors and {} amplitudes for {n} nodes in mesh.vtu", shape.len(), amplitude.len())));
     }
     let magnitude: Vec<[f64; 1]> = amplitude.iter().map(|a| [(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()]).collect();
     document(qmesh, |out| {
@@ -417,9 +402,11 @@ fn document(qmesh: &QualityMesh, data: impl FnOnce(&mut String) -> std::fmt::Res
     let mut connectivity = Vec::with_capacity(qmesh.elements.len() * map.len());
     for (e, conn) in qmesh.elements.iter().enumerate() {
         for &slot in map {
-            let node = conn.get(slot).copied().filter(|&n| (n as usize) < qmesh.points.len()).ok_or_else(|| {
-                WorkerError::Internal(format!("element {} has no valid node in slot {slot}", e + 1))
-            })?;
+            let node = conn
+                .get(slot)
+                .copied()
+                .filter(|&n| (n as usize) < qmesh.points.len())
+                .ok_or_else(|| WorkerError::Internal(format!("element {} has no valid node in slot {slot}", e + 1)))?;
             connectivity.push(node);
         }
     }

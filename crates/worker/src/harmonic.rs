@@ -35,8 +35,8 @@ use std::time::Instant;
 use fieldcraft_model::{Damping, Harmonic, Procedure, Spacing};
 use fieldcraft_solver::{HarmonicFrame, HarmonicOptions, solve_harmonic};
 use fx_sim_wire::{
-    FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireConstraint, WireHarmonicPoint, WireHarmonicSummary, WireJob, WireLoad,
-    WireResultSummary, WireStage,
+    FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireConstraint, WireHarmonicPoint, WireHarmonicSummary, WireJob, WireLoad, WireResultSummary,
+    WireStage,
 };
 
 use crate::assembly::Assembly;
@@ -44,8 +44,8 @@ use crate::errors::WorkerError;
 use crate::nonlinear::thin_indices;
 use crate::oracles::{self, Check, OracleResult};
 use crate::{
-    HARMONIC_STEP, Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_loads, count_body_summaries, diagnostics, label_index,
-    scalar_field, solver_limits, surface_tie_warnings, validate_common, vec3_norm, vtu, worker_info,
+    HARMONIC_STEP, Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_loads, count_body_summaries, diagnostics, label_index, scalar_field,
+    solver_limits, surface_tie_warnings, validate_common, vec3_norm, vtu, worker_info,
 };
 
 /// Most frequencies one harmonic sweep may take.
@@ -55,8 +55,7 @@ pub const MAX_HARMONIC_POINTS: u32 = 200;
 pub const MAX_HARMONIC_FRAMES: usize = 32;
 
 /// Advice when a harmonic study has nothing to excite it.
-pub const NO_LOAD_HINT: &str =
-    "Add a force, pressure, remote load, bearing load or gravity: a harmonic study sweeps how the part responds to them.";
+pub const NO_LOAD_HINT: &str = "Add a force, pressure, remote load, bearing load or gravity: a harmonic study sweeps how the part responds to them.";
 
 /// The frequency sweep of a harmonic study.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -302,9 +301,7 @@ pub fn solve_harmonic_job(
     progress(WireStage::Solving, "Sweeping the frequency response", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
-    let res = fieldcraft_parallel::with_threads(threads, || {
-        solve_harmonic(&model, Some(HARMONIC_STEP), &HarmonicOptions::default(), &limits)
-    })?;
+    let res = fieldcraft_parallel::with_threads(threads, || solve_harmonic(&model, Some(HARMONIC_STEP), &HarmonicOptions::default(), &limits))?;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
     warnings.extend(res.warnings.iter().cloned());
     surface_tie_warnings(&mut warnings, &tie_names);
@@ -327,8 +324,7 @@ pub fn solve_harmonic_job(
         .iter()
         .enumerate()
         .fold(0, |best, (k, p)| if sweep.get(best).is_some_and(|b| p.max_amplitude_m > b.max_amplitude_m) { k } else { best });
-    let (peak_frequency_hz, peak_amplitude_m) =
-        sweep.get(peak).map_or((settings.start_hz, 0.0), |p| (p.frequency_hz, p.max_amplitude_m));
+    let (peak_frequency_hz, peak_amplitude_m) = sweep.get(peak).map_or((settings.start_hz, 0.0), |p| (p.frequency_hz, p.max_amplitude_m));
 
     let surface = SurfaceMesh::new(&qmesh);
     let mut frames = Vec::new();
@@ -445,13 +441,7 @@ fn cantilever_bar_job(id: &str, analysis: fx_sim_wire::WireAnalysisType) -> Wire
 pub fn harmonic_cantilever_job() -> WireJob {
     cantilever_bar_job(
         "oracle-harmonic-cantilever",
-        fx_sim_wire::WireAnalysisType::Harmonic {
-            start_hz: 170.0,
-            stop_hz: 250.0,
-            points: 41,
-            damping_ratio: HARMONIC_ZETA,
-            log_spacing: false,
-        },
+        fx_sim_wire::WireAnalysisType::Harmonic { start_hz: 170.0, stop_hz: 250.0, points: 41, damping_ratio: HARMONIC_ZETA, log_spacing: false },
     )
 }
 
@@ -477,8 +467,8 @@ pub fn harmonic_cantilever_oracle() -> OracleResult<Vec<Check>> {
     let frames = &out.surface_field.frames;
     let peak_label = frequency_label(h.peak_frequency_hz);
     let has_peak = frames.iter().any(|f| f.label == peak_label);
-    let first_last = frames.first().is_some_and(|f| f.label == frequency_label(170.0))
-        && frames.last().is_some_and(|f| f.label == frequency_label(250.0));
+    let first_last =
+        frames.first().is_some_and(|f| f.label == frequency_label(170.0)) && frames.last().is_some_and(|f| f.label == frequency_label(250.0));
     let peak_frame_max = frames.iter().find(|f| f.label == peak_label).map_or(f64::NAN, |f| f64::from(f.max_displacement_m));
     Ok(vec![
         Check::new("harmonic peak frequency (Hz) vs modal mode 1", h.peak_frequency_hz, f1, 0.02),

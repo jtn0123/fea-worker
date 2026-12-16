@@ -21,19 +21,19 @@
 use std::f64::consts::PI;
 use std::time::Instant;
 
-use fieldcraft_solver::{FrequencyOptions, FrequencyResult, Mode, solve_frequency};
 use fieldcraft_mesh::tet::QualityMesh;
+use fieldcraft_solver::{FrequencyOptions, FrequencyResult, Mode, solve_frequency};
 use fx_sim_wire::{
-    FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireConstraint, WireJob, WireModalSummary, WireModeInfo,
-    WireResultSummary, WireStage, WireSurfaceField,
+    FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireConstraint, WireJob, WireModalSummary, WireModeInfo, WireResultSummary,
+    WireStage, WireSurfaceField,
 };
 
 use crate::assembly::{Assembly, BodyLayout};
 use crate::errors::WorkerError;
 use crate::oracles::{Check, OracleResult};
 use crate::{
-    MODAL_STEP, Prepared, ProgressSink, SolveOutput, SurfaceMesh, build_box_geometry_mm, count_body_summaries, diagnostics,
-    label_index, oracles, scalar_field, solver_limits, surface_tie_warnings, validate_common, vec3_norm, vtu, worker_info,
+    MODAL_STEP, Prepared, ProgressSink, SolveOutput, SurfaceMesh, build_box_geometry_mm, count_body_summaries, diagnostics, label_index, oracles,
+    scalar_field, solver_limits, surface_tie_warnings, validate_common, vec3_norm, vtu, worker_info,
 };
 
 /// Warning added when a modal job carries static loads.
@@ -50,13 +50,7 @@ const MIN_AXIS_MASS_KG: f64 = 1e-18;
 
 /// Checks of a modal job on top of [`validate_common`]: the mode count, the frequency range and
 /// the density. The static six-motion support check is deliberately skipped.
-pub fn validate_modal_job(
-    job: &WireJob,
-    asm: &Assembly<'_>,
-    modes: u32,
-    min_hz: Option<f64>,
-    max_hz: Option<f64>,
-) -> Result<(), WorkerError> {
+pub fn validate_modal_job(job: &WireJob, asm: &Assembly<'_>, modes: u32, min_hz: Option<f64>, max_hz: Option<f64>) -> Result<(), WorkerError> {
     validate_common(job, asm)?;
     if !(1..=MAX_MODES).contains(&modes) {
         return Err(WorkerError::invalid_hint(
@@ -119,9 +113,7 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
     progress(WireStage::Solving, "Extracting natural frequencies", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
-    let freq = fieldcraft_parallel::with_threads(threads, || {
-        solve_frequency(&model, Some(MODAL_STEP), &FrequencyOptions::default(), &limits)
-    })?;
+    let freq = fieldcraft_parallel::with_threads(threads, || solve_frequency(&model, Some(MODAL_STEP), &FrequencyOptions::default(), &limits))?;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
     warnings.extend(freq.warnings.iter().cloned());
     surface_tie_warnings(&mut warnings, &tie_names);
@@ -130,8 +122,7 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
     }
 
     progress(WireStage::RecoveringStress, "Normalizing mode shapes", 0.85);
-    let ModeShapes { surface_field, volume_vtu, max_displacement_m } =
-        mode_shapes(job, &qmesh, &layout, &freq.nodes, &freq.modes, mode_label)?;
+    let ModeShapes { surface_field, volume_vtu, max_displacement_m } = mode_shapes(job, &qmesh, &layout, &freq.nodes, &freq.modes, mode_label)?;
 
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
@@ -206,12 +197,7 @@ pub fn mode_shapes(
     let solver_idx = label_index(solver_nodes);
     // Mesh node `i` is solver node label `i + 1`.
     let shape_at = |mode: &Mode, mesh_node: usize| -> [f64; 3] {
-        u32::try_from(mesh_node + 1)
-            .ok()
-            .and_then(|label| solver_idx.get(&label))
-            .and_then(|&k| mode.shape.get(k))
-            .copied()
-            .unwrap_or_default()
+        u32::try_from(mesh_node + 1).ok().and_then(|label| solver_idx.get(&label)).and_then(|&k| mode.shape.get(k)).copied().unwrap_or_default()
     };
     let surface = SurfaceMesh::new(qmesh);
     let mut frames = Vec::with_capacity(modes.len());
@@ -311,13 +297,8 @@ pub fn euler_bernoulli_hz(beta_l: f64, e: f64, rho: f64) -> f64 {
 
 /// The `200 × 10 × 10 mm` steel bar as a modal study asking for `modes` modes.
 pub fn modal_bar_job(id: &str, constraints: Vec<WireConstraint>, modes: u32) -> WireJob {
-    let mut job = oracles::job(
-        id,
-        build_box_geometry_mm(BAR_L_M * 1e3, BAR_B_M * 1e3, BAR_H_M * 1e3),
-        oracles::mesh(MODAL_MESH_M),
-        constraints,
-        Vec::new(),
-    );
+    let mut job =
+        oracles::job(id, build_box_geometry_mm(BAR_L_M * 1e3, BAR_B_M * 1e3, BAR_H_M * 1e3), oracles::mesh(MODAL_MESH_M), constraints, Vec::new());
     job.analysis = WireAnalysisType::Modal { modes, min_hz: None, max_hz: None };
     job
 }
@@ -341,11 +322,7 @@ fn modal_of(out: &SolveOutput) -> OracleResult<&WireModalSummary> {
 }
 
 fn mode_hz(modal: &WireModalSummary, number: usize) -> OracleResult<f64> {
-    modal
-        .modes
-        .get(number - 1)
-        .map(|m| m.frequency_hz)
-        .ok_or_else(|| format!("mode {number} was not extracted ({} modes)", modal.modes.len()).into())
+    modal.modes.get(number - 1).map(|m| m.frequency_hz).ok_or_else(|| format!("mode {number} was not extracted ({} modes)", modal.modes.len()).into())
 }
 
 /// Mass and surface-field checks every modal oracle shares.
@@ -360,7 +337,12 @@ fn common_checks(job: &WireJob, out: &SolveOutput, modal: &WireModalSummary) -> 
     vec![
         Check::new("total mass (kg) vs ρ L b h", modal.total_mass_kg, rho * BAR_L_M * BAR_B_M * BAR_H_M, 1e-3),
         Check::new("FXSF frames (one per extracted mode)", frames.len() as f64, modal.modes.len() as f64, 0.0),
-        Check::new("frames with disp_mag/x/y/z (dimensionless) fields", usize::from(fields_ok) as f64 * frames.len() as f64, frames.len() as f64, 0.0),
+        Check::new(
+            "frames with disp_mag/x/y/z (dimensionless) fields",
+            usize::from(fields_ok) as f64 * frames.len() as f64,
+            frames.len() as f64,
+            0.0,
+        ),
         Check::new("peak normalized shape amplitude", peak, 1.0, 1e-6),
     ]
 }
@@ -390,9 +372,7 @@ pub fn free_free_modal_checks(job: &WireJob, out: &SolveOutput) -> OracleResult<
     let f1 = euler_bernoulli_hz(BETA1_FREE_FREE, job.material.young_pa, job.material.density_kg_m3.unwrap_or(0.0));
     let rigid_peak = modal.modes.iter().take(6).map(|m| m.frequency_hz).fold(f64::NAN, f64::max);
     let rigid_flags = modal.modes.iter().take(6).filter(|m| m.is_rigid_body).count();
-    let rigid_mass: Vec<f64> = (0..3)
-        .map(|a| modal.modes.iter().filter(|m| m.is_rigid_body).map(|m| m.effective_mass_ratio[a]).sum())
-        .collect();
+    let rigid_mass: Vec<f64> = (0..3).map(|a| modal.modes.iter().filter(|m| m.is_rigid_body).map(|m| m.effective_mass_ratio[a]).sum()).collect();
     let mut checks = vec![
         Check::new("free-free rigid-body modes", modal.rigid_body_mode_count as f64, 6.0, 0.0),
         Check::new("free-free modes 1-6 flagged rigid", rigid_flags as f64, 6.0, 0.0),
@@ -441,10 +421,7 @@ mod tests {
 
     fn print_modes(modal: &WireModalSummary) {
         for m in &modal.modes {
-            println!(
-                "  mode {:>2}: {:>12.4} Hz  rigid={} eff_ratio={:?}",
-                m.mode_number, m.frequency_hz, m.is_rigid_body, m.effective_mass_ratio
-            );
+            println!("  mode {:>2}: {:>12.4} Hz  rigid={} eff_ratio={:?}", m.mode_number, m.frequency_hz, m.is_rigid_body, m.effective_mass_ratio);
         }
     }
 
@@ -538,13 +515,8 @@ mod tests {
     }
 
     fn small_modal_job(id: &str) -> WireJob {
-        let mut job = oracles::job(
-            id,
-            build_box_geometry_mm(100.0, 10.0, 10.0),
-            oracles::mesh(0.01),
-            vec![oracles::fixed("Clamp", &["X_MIN"])],
-            Vec::new(),
-        );
+        let mut job =
+            oracles::job(id, build_box_geometry_mm(100.0, 10.0, 10.0), oracles::mesh(0.01), vec![oracles::fixed("Clamp", &["X_MIN"])], Vec::new());
         job.analysis = WireAnalysisType::Modal { modes: 3, min_hz: None, max_hz: None };
         job
     }

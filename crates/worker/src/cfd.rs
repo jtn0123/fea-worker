@@ -74,14 +74,7 @@
 //!   the cubes that reach into the fluid (or, with heat, a conducting wall), so a cut through a
 //!   bend shows the duct and not the empty corner of its box.
 
-#![deny(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::unimplemented,
-    clippy::todo,
-    clippy::unreachable
-)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
@@ -97,9 +90,9 @@ use fieldcraft_model::{
     FluidThermal, GeometryRef, Material, Model, Outflow, Procedure, Profile, Steady, Step, Thermal, ThermalCondition, Turbulence,
 };
 use fx_sim_wire::{
-    FIELD_PRESSURE, FIELD_TEMPERATURE, FIELD_VELOCITY_MAG, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType,
-    WireCfdConvergence, WireCfdResidual, WireCfdStopReason, WireCfdSummary, WireFlowAxis, WireFlowMode, WireGeometry, WireJob, WireMaterial, WireResultSummary, WireStage, WireStreamline,
-    WireSurfaceField, WireVolumeField, WireVolumeScalar,
+    FIELD_PRESSURE, FIELD_TEMPERATURE, FIELD_VELOCITY_MAG, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireCfdConvergence,
+    WireCfdResidual, WireCfdStopReason, WireCfdSummary, WireFlowAxis, WireFlowMode, WireGeometry, WireJob, WireMaterial, WireResultSummary,
+    WireStage, WireStreamline, WireSurfaceField, WireVolumeField, WireVolumeScalar,
 };
 
 use crate::assembly::Assembly;
@@ -310,7 +303,10 @@ impl CfdParams {
                 return bad(format!("the fluid specific heat must be positive, got {}", self.specific_heat), "Air at 20 °C is 1007 J/(kg·K).");
             }
             if !(self.inlet_temp_c >= -CELSIUS_ZERO && self.inlet_temp_c <= 5000.0) {
-                return bad(format!("the inlet temperature must be −273.15 to 5000 °C, got {}", self.inlet_temp_c), "Give the inlet temperature in °C.");
+                return bad(
+                    format!("the inlet temperature must be −273.15 to 5000 °C, got {}", self.inlet_temp_c),
+                    "Give the inlet temperature in °C.",
+                );
             }
             if !(self.power >= 0.0 && self.power <= 1e7) {
                 return bad(format!("the solid heat power must be 0 to 1e7 W, got {}", self.power), "Give the heat the parts generate in W.");
@@ -1055,7 +1051,11 @@ fn build_model(
                             &material,
                             Material {
                                 density: Some(density),
-                                thermal: Some(Thermal { conductivity: Some(Directional::Isotropic(k)), specific_heat: Some(c), ..Thermal::default() }),
+                                thermal: Some(Thermal {
+                                    conductivity: Some(Directional::Isotropic(k)),
+                                    specific_heat: Some(c),
+                                    ..Thermal::default()
+                                }),
                                 ..Material::default()
                             },
                         )?;
@@ -1164,9 +1164,8 @@ fn build_model(
     let averaged = steady.averaging.is_some();
     let window_steps = steady.window.map_or(0, |w| (w / lattice.time_step).round().max(1.0) as u64);
     let collision = lattice.regularized.then_some(Collision::Regularized);
-    let turbulence = lattice
-        .les
-        .then_some(Turbulence::Smagorinsky { constant: SMAGORINSKY, prandtl: TURBULENT_PRANDTL, van_driest: None, wall_model: None });
+    let turbulence =
+        lattice.les.then_some(Turbulence::Smagorinsky { constant: SMAGORINSKY, prandtl: TURBULENT_PRANDTL, van_driest: None, wall_model: None });
     let procedure = Procedure::Fluid {
         domain: DOMAIN.into(),
         end_time: None,
@@ -1196,7 +1195,10 @@ fn build_model(
         Layout::External | Layout::FluidVolume => length,
     };
     if lattice.speed > LATTICE_SPEED + 1e-9 {
-        warnings.push(format!("The lattice Mach number is {:.3}: compressibility errors of a few percent are possible", lattice.speed / 3f64.sqrt().recip()));
+        warnings.push(format!(
+            "The lattice Mach number is {:.3}: compressibility errors of a few percent are possible",
+            lattice.speed / 3f64.sqrt().recip()
+        ));
     }
     Ok(Built { model, obstacles, layout, conducting, length, monitors, window_steps, averaged })
 }
@@ -1315,10 +1317,8 @@ fn post_process(p: &CfdParams, plan: &Plan, built: &Built, result: &FluidResult)
     let late: Vec<&fieldcraft_lbm::Frame> = result.frames.iter().filter(|f| f.time >= 0.5 * frame.time).collect();
     let mean_pressure = |face: BoxFace| {
         let cells: Vec<usize> = (0..n).filter(|c| fluid[*c] && on_face(grid, *c, face)).collect();
-        let (sum, count) = late
-            .iter()
-            .flat_map(|f| cells.iter().filter_map(|c| f.pressure.get(*c)))
-            .fold((0.0, 0usize), |(s, k), v| (s + f64::from(*v), k + 1));
+        let (sum, count) =
+            late.iter().flat_map(|f| cells.iter().filter_map(|c| f.pressure.get(*c))).fold((0.0, 0usize), |(s, k), v| (s + f64::from(*v), k + 1));
         if count > 0 { sum / count as f64 } else { 0.0 }
     };
     let inlet_p = mean_pressure(p.inlet);
@@ -1356,7 +1356,10 @@ fn post_process(p: &CfdParams, plan: &Plan, built: &Built, result: &FluidResult)
     let (min_t, max_t, max_solid) = if p.thermal {
         let kelvin = result.temperatures(frame);
         let t = |c: usize| kelvin.get(c).map(|k| k - CELSIUS_ZERO);
-        let range = (0..n).filter(|c| fluid[*c] || conducting[*c]).filter_map(t).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        let range = (0..n)
+            .filter(|c| fluid[*c] || conducting[*c])
+            .filter_map(t)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
         let solid = (0..n).filter(|c| conducting[*c]).filter_map(t).fold(f64::NEG_INFINITY, f64::max);
         (
             range.0.is_finite().then_some(range.0),
@@ -1469,7 +1472,10 @@ fn stencil(grid: &Grid, p: [f64; 3]) -> Option<[(usize, f64); 8]> {
 fn masked(st: &[(usize, f64); 8], keep: &[bool], value: impl Fn(usize) -> Option<f64>) -> Option<f64> {
     let (mut sum, mut weight) = (0.0, 0.0);
     for (c, w) in st {
-        if *w > 0.0 && keep.get(*c).copied().unwrap_or(false) && let Some(v) = value(*c) {
+        if *w > 0.0
+            && keep.get(*c).copied().unwrap_or(false)
+            && let Some(v) = value(*c)
+        {
             sum += w * v;
             weight += w;
         }
@@ -1504,8 +1510,7 @@ fn streamlines(p: &CfdParams, plan: &Plan, result: &FluidResult, frame: usize, f
     let [t1, t2] = transverse(axis);
     let inlet = if sign > 0.0 { plan.min[axis] } else { plan.max[axis] };
     // The path a line may need: along the inlet axis, and on to the outlet across a bend.
-    let length = plan.max[axis] - plan.min[axis]
-        + if p.outlet.axis() == axis { 0.0 } else { plan.max[p.outlet.axis()] - plan.min[p.outlet.axis()] };
+    let length = plan.max[axis] - plan.min[axis] + if p.outlet.axis() == axis { 0.0 } else { plan.max[p.outlet.axis()] - plan.min[p.outlet.axis()] };
     let ds = STREAMLINE_STEP * h;
     let stride = ((length / (ds * (STREAMLINE_POINTS - 1) as f64)).ceil() as usize).max(1);
     let stall = STREAMLINE_STALL * p.velocity;
@@ -1808,9 +1813,7 @@ fn volume_field(p: &CfdParams, plan: &Plan, result: &FluidResult, post: &Post) -
                 first.min(grid.cells[a])..end.min(grid.cells[a])
             };
             let (ri, rj, rk) = (range(0), range(1), range(2));
-            rk.clone().any(|ck| {
-                rj.clone().any(|cj| ri.clone().any(|ci| described.get(grid.index([ci, cj, ck])).copied().unwrap_or(false)))
-            })
+            rk.clone().any(|ck| rj.clone().any(|cj| ri.clone().any(|ci| described.get(grid.index([ci, cj, ck])).copied().unwrap_or(false))))
         }
     };
     let mut tets = Vec::with_capacity(5 * (nx - 1) * (ny - 1) * (nz - 1));
@@ -1833,10 +1836,8 @@ fn volume_field(p: &CfdParams, plan: &Plan, result: &FluidResult, post: &Post) -
             }
         }
     }
-    let mut fields = vec![
-        WireVolumeScalar { name: FIELD_VELOCITY_MAG.into(), values: speed },
-        WireVolumeScalar { name: FIELD_PRESSURE.into(), values: pressure },
-    ];
+    let mut fields =
+        vec![WireVolumeScalar { name: FIELD_VELOCITY_MAG.into(), values: speed }, WireVolumeScalar { name: FIELD_PRESSURE.into(), values: pressure }];
     if p.thermal {
         fields.push(WireVolumeScalar { name: FIELD_TEMPERATURE.into(), values: temperature });
     }
@@ -1917,7 +1918,8 @@ fn air_flow(mode: WireFlowMode, velocity: f64, cell_size_m: f64, max_steps: u32,
 /// Gate 15 (1)'s job: internal flow through the duct's own volume.
 pub fn duct_job() -> WireJob {
     let [lx, ly, lz] = DUCT_MM;
-    let mut job = crate::oracles::job("oracle-cfd-duct", crate::build_box_geometry_mm(lx, ly, lz), crate::oracles::mesh(0.004), Vec::new(), Vec::new());
+    let mut job =
+        crate::oracles::job("oracle-cfd-duct", crate::build_box_geometry_mm(lx, ly, lz), crate::oracles::mesh(0.004), Vec::new(), Vec::new());
     job.analysis = air_flow(WireFlowMode::Internal, DUCT_VELOCITY, DUCT_CELL_M, DUCT_STEPS, false, 0.0);
     job
 }
@@ -1979,7 +1981,9 @@ fn fxsf_has(out: &SolveOutput, names: &[&str]) -> OracleResult<bool> {
         && surface.face_names.last().is_some_and(|n| n == SLICE_FACE)
         && surface.frames.iter().all(|f| {
             f.displacements_m.len() == nodes
-                && names.iter().all(|name| f.fields.iter().any(|x| x.name == *name && x.values.len() == nodes && x.values.iter().all(|v| v.is_finite())))
+                && names
+                    .iter()
+                    .all(|name| f.fields.iter().any(|x| x.name == *name && x.values.len() == nodes && x.values.iter().all(|v| v.is_finite())))
         }))
 }
 
@@ -2146,18 +2150,27 @@ mod tests {
             ("step count", Box::new(|p| *p.steps = 60_000)),
             ("cell size", Box::new(|p| *p.cell = -0.001)),
             ("cell size", Box::new(|p| *p.cell = f64::INFINITY)),
-            ("conductivity", Box::new(|p| {
-                *p.thermal = true;
-                *p.conductivity = 0.0;
-            })),
-            ("inlet temperature", Box::new(|p| {
-                *p.thermal = true;
-                *p.inlet_c = -300.0;
-            })),
-            ("heat power", Box::new(|p| {
-                *p.thermal = true;
-                *p.power = -1.0;
-            })),
+            (
+                "conductivity",
+                Box::new(|p| {
+                    *p.thermal = true;
+                    *p.conductivity = 0.0;
+                }),
+            ),
+            (
+                "inlet temperature",
+                Box::new(|p| {
+                    *p.thermal = true;
+                    *p.inlet_c = -300.0;
+                }),
+            ),
+            (
+                "heat power",
+                Box::new(|p| {
+                    *p.thermal = true;
+                    *p.power = -1.0;
+                }),
+            ),
         ];
         for (needle, edit) in cases {
             let job = with_flow(duct_job(), |a| set(a, |p| edit(p)));
@@ -2492,11 +2505,7 @@ mod tests {
         // The bend's centreline and inner corner run at about 2× the inlet speed, still below
         // FieldCraft's Mach 0.1 and 1 % density warnings at internal flow's lattice speed.
         let compressible = ["Mach", "density varies", "envelope"];
-        assert!(
-            !out.summary.warnings.iter().any(|w| compressible.iter().any(|k| w.contains(k))),
-            "{:?}",
-            out.summary.warnings
-        );
+        assert!(!out.summary.warnings.iter().any(|w| compressible.iter().any(|k| w.contains(k))), "{:?}", out.summary.warnings);
         // 3000 steps are under half of what the bend needs to settle (about 7000): the run says
         // it did not converge rather than passing its snapshot off as steady.
         assert!(!c.steady_converged, "{c:?}");
@@ -2660,4 +2669,3 @@ mod tests {
         assert!((inlet_ramp(&plan, dt, 500) - 0.5 * 500.0 * dt).abs() < 1e-12);
     }
 }
-

@@ -93,13 +93,7 @@ impl Check {
 }
 
 pub fn mesh(size_m: f64) -> WireMeshSettings {
-    WireMeshSettings {
-        target_size_m: Some(size_m),
-        quadratic: true,
-        max_tets: 400_000,
-        layers_through_thickness: None,
-        local_sizes: Vec::new(),
-    }
+    WireMeshSettings { target_size_m: Some(size_m), quadratic: true, max_tets: 400_000, layers_through_thickness: None, local_sizes: Vec::new() }
 }
 
 pub fn job(id: &str, geometry: WireGeometry, mesh: WireMeshSettings, constraints: Vec<WireConstraint>, loads: Vec<WireLoad>) -> WireJob {
@@ -146,7 +140,8 @@ pub fn frictionless(name: &str, faces: &[&str]) -> WireConstraint {
 pub fn pin(name: &str, faces: &[&str], radial: Option<f64>, axial: Option<f64>, tangential: Option<f64>) -> WireConstraint {
     WireConstraint::Cylindrical {
         name: name.into(),
-        face_refs: Vec::new(), face_names: faces_of(faces),
+        face_refs: Vec::new(),
+        face_names: faces_of(faces),
         origin_m: None,
         axis: None,
         radial_m: radial,
@@ -346,13 +341,7 @@ pub(crate) fn displacements(field: &WireSurfaceField) -> OracleResult<Vec<[f64; 
 /// Surface vertex indices on the CAD face `name`.
 pub(crate) fn face_vertices(field: &WireSurfaceField, name: &str) -> OracleResult<BTreeSet<usize>> {
     let fid = field.face_names.iter().position(|n| n == name).ok_or_else(|| format!("no face '{name}'"))?;
-    Ok(field
-        .tri_indices
-        .iter()
-        .zip(&field.tri_face)
-        .filter(|(_, f)| **f as usize == fid)
-        .flat_map(|(t, _)| t.iter().map(|&v| v as usize))
-        .collect())
+    Ok(field.tri_indices.iter().zip(&field.tri_face).filter(|(_, f)| **f as usize == fid).flat_map(|(t, _)| t.iter().map(|&v| v as usize)).collect())
 }
 
 pub(crate) fn mean(values: impl Iterator<Item = f64>) -> f64 {
@@ -395,7 +384,8 @@ pub fn cantilever_job() -> WireJob {
         vec![fixed("Clamp", &["X_MIN"])],
         vec![WireLoad::ForceOnFaces {
             name: "Tip".into(),
-            face_refs: Vec::new(), face_names: faces_of(&["X_MAX"]),
+            face_refs: Vec::new(),
+            face_names: faces_of(&["X_MAX"]),
             force_n: [0.0, 0.0, CANTILEVER_FORCE_N],
         }],
     )
@@ -424,11 +414,7 @@ pub fn cantilever_oracle() -> OracleResult<Vec<Check>> {
     let s1 = node_field(&field, "principal_max")?;
     let s3 = node_field(&field, "principal_min")?;
     let fibre = |z: f64, values: &[f64]| -> Vec<(f64, f64)> {
-        p.iter()
-            .zip(values)
-            .filter(|(q, _)| (q[2] - z).abs() < 1e-6 && q[0] > 0.3 * l && q[0] < 0.7 * l)
-            .map(|(q, v)| (q[0], *v))
-            .collect()
+        p.iter().zip(values).filter(|(q, _)| (q[2] - z).abs() < 1e-6 && q[0] > 0.3 * l && q[0] < 0.7 * l).map(|(q, v)| (q[0], *v)).collect()
     };
     let top = line_fit_at(&fibre(h, &s1), l / 2.0);
     let bottom = line_fit_at(&fibre(0.0, &s3), l / 2.0);
@@ -452,7 +438,8 @@ pub fn torsion_job() -> WireJob {
         vec![fixed("Base", &["BOTTOM"])],
         vec![WireLoad::RemoteLoad {
             name: "Torque".into(),
-            face_refs: Vec::new(), face_names: faces_of(&["TOP"]),
+            face_refs: Vec::new(),
+            face_names: faces_of(&["TOP"]),
             point_m: None,
             force_n: [0.0; 3],
             moment_n_m: [0.0, 0.0, SHAFT_TORQUE_N_M],
@@ -594,12 +581,7 @@ pub fn spinning_disk_job() -> WireJob {
         solid_cylinder_mm(50.0, 4.0, 64),
         m,
         vec![symmetry("MidPlane", &["BOTTOM"]), pin("NoSpin", &["SIDE"], None, None, Some(0.0))],
-        vec![WireLoad::Centrifugal {
-            name: "Spin".into(),
-            angular_velocity_rad_s: DISK_OMEGA_RAD_S,
-            point_m: [0.0; 3],
-            axis: [0.0, 0.0, 1.0],
-        }],
+        vec![WireLoad::Centrifugal { name: "Spin".into(), angular_velocity_rad_s: DISK_OMEGA_RAD_S, point_m: [0.0; 3], axis: [0.0, 0.0, 1.0] }],
     )
 }
 
@@ -630,7 +612,8 @@ pub fn bearing_job() -> WireJob {
         vec![fixed("Housing", &["OUTER_CYL"])],
         vec![WireLoad::BearingLoad {
             name: "Shaft".into(),
-            face_refs: Vec::new(), face_names: faces_of(&["INNER_CYL"]),
+            face_refs: Vec::new(),
+            face_names: faces_of(&["INNER_CYL"]),
             origin_m: None,
             axis: None,
             force_n: BEARING_FORCE_N,
@@ -655,7 +638,12 @@ pub fn bearing_oracle() -> OracleResult<Vec<Check>> {
 pub fn local_size_job(local: Option<f64>) -> WireJob {
     let mut m = mesh(0.005);
     if let Some(size) = local {
-        m.local_sizes.push(WireLocalMeshSize { name: "Fine end".into(), face_refs: Vec::new(), face_names: faces_of(&["X_MAX"]), target_size_m: size });
+        m.local_sizes.push(WireLocalMeshSize {
+            name: "Fine end".into(),
+            face_refs: Vec::new(),
+            face_names: faces_of(&["X_MAX"]),
+            target_size_m: size,
+        });
     }
     job(
         "oracle-local-size",
@@ -692,11 +680,7 @@ pub fn mesh_controls_oracle() -> OracleResult<Vec<Check>> {
     let wall_one = mean_edge_on_face(&one_field, "Z_MAX")?;
     let wall_two = mean_edge_on_face(&two_field, "Z_MAX")?;
     Ok(vec![
-        Check::at_most(
-            "local size: elements without / with (< 1)",
-            coarse.element_count as f64 / fine.element_count as f64,
-            0.99,
-        ),
+        Check::at_most("local size: elements without / with (< 1)", coarse.element_count as f64 / fine.element_count as f64, 0.99),
         Check::at_most("local size: X_MAX edge with / without", near_fine / near_coarse, 0.6),
         Check::at_most("local size: X_MAX edge / far X_MIN edge", near_fine / far_fine, 0.6),
         Check::at_most("thin wall: elements 1 layer / 2 layers", one.element_count as f64 / two.element_count as f64, 0.67),
@@ -714,12 +698,7 @@ pub fn topology_cantilever_job(quadratic: bool) -> WireJob {
         build_box_geometry_mm(100.0, 30.0, 10.0),
         WireMeshSettings { quadratic, ..mesh(0.006) },
         vec![fixed("Clamp", &["X_MIN"])],
-        vec![WireLoad::ForceOnFaces {
-            name: "Tip".into(),
-            face_refs: Vec::new(),
-            face_names: faces_of(&["X_MAX"]),
-            force_n: [0.0, -1000.0, 0.0],
-        }],
+        vec![WireLoad::ForceOnFaces { name: "Tip".into(), face_refs: Vec::new(), face_names: faces_of(&["X_MAX"]), force_n: [0.0, -1000.0, 0.0] }],
     );
     job.analysis = WireAnalysisType::TopologyOpt {
         volume_fraction: 0.45,
@@ -771,13 +750,8 @@ pub fn topology_cantilever_simp_gate() -> OracleResult<Vec<Check>> {
     let n = density.values.len().max(1) as f64;
     let solid = density.values.iter().filter(|&&v| v > 0.75).count() as f64 / n;
     let void = density.values.iter().filter(|&&v| v < 0.25).count() as f64 / n;
-    let bc_nodes: Vec<f32> = volume
-        .positions_m
-        .iter()
-        .zip(&density.values)
-        .filter(|(x, _)| x[0].abs() < 1e-6 || (x[0] - 0.1).abs() < 1e-6)
-        .map(|(_, v)| *v)
-        .collect();
+    let bc_nodes: Vec<f32> =
+        volume.positions_m.iter().zip(&density.values).filter(|(x, _)| x[0].abs() < 1e-6 || (x[0] - 0.1).abs() < 1e-6).map(|(_, v)| *v).collect();
     let lowest_bc = bc_nodes.iter().copied().fold(if bc_nodes.is_empty() { 0.0 } else { 1.0 }, f32::min);
     let filtered_ok = volume.field(FIELD_DENSITY_FILTERED).is_some_and(|d| d.values.iter().all(in_unit));
     let mut thick_job = topology_cantilever_job(false);

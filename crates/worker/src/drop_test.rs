@@ -25,8 +25,8 @@ use std::time::Instant;
 use fieldcraft_explicit::{ExplicitResult, Frame, Limits as ExplicitLimits, solve_explicit};
 use fieldcraft_model::{ExplicitDynamic, Friction, InitialVelocity, Load, Procedure, RigidWall, Set};
 use fx_sim_wire::{
-    FIELD_PLASTIC_STRAIN, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireDropHistoryPoint, WireDropSummary,
-    WireJob, WireLoad, WireResultSummary, WireStage, WireSurfaceField, WireVolumeField,
+    FIELD_PLASTIC_STRAIN, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireDropHistoryPoint, WireDropSummary, WireJob, WireLoad,
+    WireResultSummary, WireStage, WireSurfaceField, WireVolumeField,
 };
 
 use crate::assembly::Assembly;
@@ -34,8 +34,8 @@ use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult};
 use crate::psd::{G0, min_safety_factor, nodal_frame};
 use crate::{
-    Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_loads, build_box_geometry_mm, count_body_summaries, diagnostics,
-    label_index, nonlinear, scalar_field, solver_limits, validate_common, vec3_norm, volume_field, vtu, worker_info,
+    Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_loads, build_box_geometry_mm, count_body_summaries, diagnostics, label_index, nonlinear,
+    scalar_field, solver_limits, validate_common, vec3_norm, volume_field, vtu, worker_info,
 };
 
 /// Name of the FieldCraft explicit dynamic step of a drop test.
@@ -170,7 +170,10 @@ pub fn validate_drop_test_job(job: &WireJob, asm: &Assembly<'_>, s: &DropSetting
         ));
     }
     if !(s.floor_offset_m.is_finite() && (0.0..=MAX_DROP_HEIGHT_M).contains(&s.floor_offset_m)) {
-        return Err(WorkerError::invalid(owner, format!("the floor clearance must lie between 0 and {MAX_DROP_HEIGHT_M} m, got {}", s.floor_offset_m)));
+        return Err(WorkerError::invalid(
+            owner,
+            format!("the floor clearance must lie between 0 and {MAX_DROP_HEIGHT_M} m, got {}", s.floor_offset_m),
+        ));
     }
     if !(s.floor_friction.is_finite() && (0.0..=MAX_FLOOR_FRICTION).contains(&s.floor_friction)) {
         return Err(WorkerError::invalid(owner, format!("the floor friction must lie between 0 and {MAX_FLOOR_FRICTION}, got {}", s.floor_friction)));
@@ -262,14 +265,11 @@ struct NodalFrame {
 impl NodalFrame {
     fn new(frame: &Frame, qmesh_elements: &[Vec<u32>], n: usize, nodes: &BTreeMap<u32, usize>, elements: &BTreeMap<u32, usize>) -> Self {
         let displacement = (0..n)
-            .map(|i| {
-                u32::try_from(i + 1).ok().and_then(|l| nodes.get(&l)).and_then(|&k| frame.displacement.get(k)).copied().unwrap_or_default()
-            })
+            .map(|i| u32::try_from(i + 1).ok().and_then(|l| nodes.get(&l)).and_then(|&k| frame.displacement.get(k)).copied().unwrap_or_default())
             .collect();
         let vm_elem: Vec<f64> = frame.stress.iter().map(fieldcraft_fem::von_mises).collect();
         let von_mises = element_to_nodes(qmesh_elements, n, elements, &vm_elem);
-        let plastic_strain =
-            (!frame.plastic_strain.is_empty()).then(|| element_to_nodes(qmesh_elements, n, elements, &frame.plastic_strain));
+        let plastic_strain = (!frame.plastic_strain.is_empty()).then(|| element_to_nodes(qmesh_elements, n, elements, &frame.plastic_strain));
         NodalFrame { time: frame.time, displacement, von_mises, plastic_strain }
     }
 
@@ -355,8 +355,7 @@ pub fn solve_drop_test_job(
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
     let explicit_limits = ExplicitLimits { max_increments: MAX_DROP_INCREMENTS, max_dofs: limits.max_dofs, ..ExplicitLimits::default() };
-    let res = fieldcraft_parallel::with_threads(threads, || solve_explicit(&model, Some(DROP_STEP), &explicit_limits))
-        .map_err(explicit_error)?;
+    let res = fieldcraft_parallel::with_threads(threads, || solve_explicit(&model, Some(DROP_STEP), &explicit_limits)).map_err(explicit_error)?;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
     warnings.extend(res.warnings.iter().cloned());
     if !res.completed {
@@ -647,12 +646,14 @@ mod tests {
 
     #[test]
     fn drop_height_gives_the_free_fall_speed() {
-        let s = DropSettings::of(&edit(|s| {
-            s.initial_velocity_m_s = [0.0; 3];
-            s.drop_height_m = 0.203_943;
-            s.floor_normal = [0.0, 0.0, 2.0];
-        })
-        .analysis)
+        let s = DropSettings::of(
+            &edit(|s| {
+                s.initial_velocity_m_s = [0.0; 3];
+                s.drop_height_m = 0.203_943;
+                s.floor_normal = [0.0, 0.0, 2.0];
+            })
+            .analysis,
+        )
         .unwrap();
         let v = s.initial_velocity();
         assert!(v[0] == 0.0 && v[1] == 0.0 && (v[2] + 2.0).abs() < 1e-5, "{v:?}");

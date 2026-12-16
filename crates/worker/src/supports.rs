@@ -102,16 +102,9 @@ pub fn flat_mesh_normal(g: &WireGeometry, fid: u32) -> Option<[f64; 3]> {
 }
 
 /// The unit normal of a symmetry plane: `explicit`, or the plane shared by the faces `fids`.
-pub fn symmetry_normal(
-    g: &WireGeometry,
-    owner: &str,
-    fids: &[u32],
-    explicit: Option<[f64; 3]>,
-) -> Result<[f64; 3], WorkerError> {
+pub fn symmetry_normal(g: &WireGeometry, owner: &str, fids: &[u32], explicit: Option<[f64; 3]>) -> Result<[f64; 3], WorkerError> {
     if let Some(n) = explicit {
-        return unit(n).ok_or_else(|| {
-            WorkerError::invalid(Some(owner), format!("the symmetry plane normal {n:?} must be finite and not zero"))
-        });
+        return unit(n).ok_or_else(|| WorkerError::invalid(Some(owner), format!("the symmetry plane normal {n:?} must be finite and not zero")));
     }
     let mut found: Option<([f64; 3], String)> = None;
     for &fid in fids {
@@ -160,9 +153,7 @@ pub fn cylinder_axis(
         return Err(WorkerError::invalid(Some(owner), format!("the {what} axis origin must be finite")));
     }
     if let (Some(o), Some(a)) = (origin, axis) {
-        let a = unit(a).ok_or_else(|| {
-            WorkerError::invalid(Some(owner), format!("the {what} axis {a:?} must be finite and not zero"))
-        })?;
+        let a = unit(a).ok_or_else(|| WorkerError::invalid(Some(owner), format!("the {what} axis {a:?} must be finite and not zero")))?;
         return Ok((o, a));
     }
     if let Some(a) = axis
@@ -173,9 +164,7 @@ pub fn cylinder_axis(
     let mut found: Option<([f64; 3], [f64; 3], f64, String)> = None;
     for &fid in fids {
         let label = face_label(g, fid);
-        let Some(WireAnalyticSurface::Cylinder { origin_m, axis: a, radius_m }) =
-            g.faces.get(fid as usize).and_then(|f| f.analytic)
-        else {
+        let Some(WireAnalyticSurface::Cylinder { origin_m, axis: a, radius_m }) = g.faces.get(fid as usize).and_then(|f| f.analytic) else {
             return Err(WorkerError::invalid_hint(
                 Some(owner),
                 format!("face '{label}' is not a cylinder, so the {what} has no axis"),
@@ -226,9 +215,7 @@ pub fn frictionless_directions(g: &WireGeometry, fid: u32) -> Vec<([f64; 3], [f6
     let analytic = g.faces.get(fid as usize).and_then(|f| f.analytic);
     let verts = face_vertices(g, fid);
     match analytic {
-        Some(WireAnalyticSurface::Plane { normal, .. }) => {
-            verts.iter().filter_map(|&v| Some((pos(v)?, normal))).collect()
-        }
+        Some(WireAnalyticSurface::Plane { normal, .. }) => verts.iter().filter_map(|&v| Some((pos(v)?, normal))).collect(),
         Some(WireAnalyticSurface::Cylinder { origin_m, axis, .. }) => {
             let Some(a) = unit(axis) else { return Vec::new() };
             verts
@@ -239,9 +226,7 @@ pub fn frictionless_directions(g: &WireGeometry, fid: u32) -> Vec<([f64; 3], [f6
                 })
                 .collect()
         }
-        Some(WireAnalyticSurface::Sphere { center_m, .. }) => {
-            verts.iter().filter_map(|&v| pos(v).map(|p| (p, sub(p, center_m)))).collect()
-        }
+        Some(WireAnalyticSurface::Sphere { center_m, .. }) => verts.iter().filter_map(|&v| pos(v).map(|p| (p, sub(p, center_m)))).collect(),
         _ => {
             let mut normals: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
             for (t, _) in g.triangles.iter().zip(&g.tri_face).filter(|(_, f)| **f == fid) {
@@ -296,10 +281,7 @@ mod tests {
         let cyl = WireAnalyticSurface::Cylinder { origin_m: [1.0, 2.0, 0.0], axis: [0.0, 0.0, 5.0], radius_m: 0.5 };
         let g = square(0.0, 0.0, Some(cyl));
         assert_eq!(cylinder_axis(&g, "P", "pin", &[0], None, None).expect("cyl"), ([1.0, 2.0, 0.0], [0.0, 0.0, 1.0]));
-        assert_eq!(
-            cylinder_axis(&g, "P", "pin", &[0], Some([0.0; 3]), None).expect("origin given"),
-            ([0.0; 3], [0.0, 0.0, 1.0])
-        );
+        assert_eq!(cylinder_axis(&g, "P", "pin", &[0], Some([0.0; 3]), None).expect("origin given"), ([0.0; 3], [0.0, 0.0, 1.0]));
         let flat = square(0.0, 0.0, None);
         let e = cylinder_axis(&flat, "P", "pin", &[0], None, None).expect_err("not a cylinder");
         assert_eq!(e.to_wire().owner.as_deref(), Some("P"));

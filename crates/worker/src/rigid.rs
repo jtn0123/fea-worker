@@ -131,14 +131,7 @@ pub fn free_rigid_motions(constrained: &[([f64; 3], [f64; 3])], centroid: [f64; 
         if rel.iter().any(|x| !x.is_finite()) {
             continue;
         }
-        let r = [
-            d[0],
-            d[1],
-            d[2],
-            rel[1] * d[2] - rel[2] * d[1],
-            rel[2] * d[0] - rel[0] * d[2],
-            rel[0] * d[1] - rel[1] * d[0],
-        ];
+        let r = [d[0], d[1], d[2], rel[1] * d[2] - rel[2] * d[1], rel[2] * d[0] - rel[0] * d[2], rel[0] * d[1] - rel[1] * d[0]];
         for i in 0..6 {
             for j in 0..6 {
                 g[i][j] += r[i] * r[j];
@@ -151,10 +144,7 @@ pub fn free_rigid_motions(constrained: &[([f64; 3], [f64; 3])], centroid: [f64; 
     let null: Vec<[f64; 6]> = if max_ev <= NULL_ABSOLUTE {
         (0..6).map(|k| std::array::from_fn(|i| if i == k { 1.0 } else { 0.0 })).collect()
     } else {
-        (0..6)
-            .filter(|&k| values[k] <= NULL_RELATIVE * max_ev)
-            .map(|k| std::array::from_fn(|i| vectors[i][k]))
-            .collect()
+        (0..6).filter(|&k| values[k] <= NULL_RELATIVE * max_ev).map(|k| std::array::from_fn(|i| vectors[i][k])).collect()
     };
     if null.is_empty() {
         return Vec::new();
@@ -225,13 +215,7 @@ fn describe_motion(v: [f64; 6], c: [f64; 3], l: f64) -> String {
         let v = x * 1e3;
         if v.abs() < 5e-4 { 0.0 } else { v }
     };
-    let mut text = format!(
-        "free to rotate about an axis along {} through ({:.3}, {:.3}, {:.3}) mm",
-        axis_name(theta),
-        mm(q[0]),
-        mm(q[1]),
-        mm(q[2])
-    );
+    let mut text = format!("free to rotate about an axis along {} through ({:.3}, {:.3}, {:.3}) mm", axis_name(theta), mm(q[0]), mm(q[1]), mm(q[2]));
     if along.abs() > 1e-6 * tn.max(rn) {
         text.push_str(" while sliding along it");
     }
@@ -299,8 +283,7 @@ mod tests {
     #[test]
     fn a_hinge_line_off_centre_leaves_one_rotation() {
         // All three translations held along a line parallel to Z through (10, 0) mm.
-        let dofs: Vec<_> =
-            (0..4).flat_map(|k| (0..3).map(move |a| ([0.01, 0.0, k as f64 * 0.01], cardinal(a)))).collect();
+        let dofs: Vec<_> = (0..4).flat_map(|k| (0..3).map(move |a| ([0.01, 0.0, k as f64 * 0.01], cardinal(a)))).collect();
         let free = free_rigid_motions(&dofs, [0.0, 0.0, 0.015], 0.05);
         assert_eq!(free, vec!["free to rotate about an axis along Z through (10.000, 0.000, 15.000) mm".to_string()]);
     }
@@ -385,9 +368,7 @@ mod tests {
         // A single inclined plane (normal (1, 1, 0) / √2) through a 3 × 3 grid: the slide along
         // the normal is held, so X and Y each slide only together with the other.
         let n = [std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2, 0.0];
-        let held: Vec<_> = (0..3)
-            .flat_map(|i| (0..3).map(move |k| ([0.005 * i as f64, -0.005 * i as f64, 0.005 * k as f64], n)))
-            .collect();
+        let held: Vec<_> = (0..3).flat_map(|i| (0..3).map(move |k| ([0.005 * i as f64, -0.005 * i as f64, 0.005 * k as f64], n))).collect();
         let free = free_rigid_motions(&held, [0.005, -0.005, 0.005], 0.05);
         assert_eq!(free.len(), 3, "{free:?}");
         assert!(free.contains(&"free to slide along Z".to_string()), "{free:?}");

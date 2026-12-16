@@ -34,8 +34,7 @@ use std::time::Instant;
 use fieldcraft_model::{BoundaryCondition, Load, Model, Procedure};
 use fieldcraft_solver::{Buckling, BucklingResult, Limits, Mode, solve_buckle};
 use fx_sim_wire::{
-    FieldLocation, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireJob, WireLoad,
-    WireResultSummary, WireStage,
+    FieldLocation, PROTOCOL_VERSION, WireAnalysisType, WireBuckleModeInfo, WireBucklingSummary, WireJob, WireLoad, WireResultSummary, WireStage,
 };
 
 use crate::assembly::Assembly;
@@ -69,12 +68,7 @@ pub fn probe_vectors(modes: u32) -> usize {
 /// Checks of a buckling job: everything a static job is checked for (protocol, values, face
 /// names, density of body loads, and supports that hold all six rigid-body motions), plus the
 /// mode count, the shift and at least one load.
-pub fn validate_buckle_job(
-    job: &WireJob,
-    asm: &Assembly<'_>,
-    modes: u32,
-    shift: Option<f64>,
-) -> Result<(), WorkerError> {
+pub fn validate_buckle_job(job: &WireJob, asm: &Assembly<'_>, modes: u32, shift: Option<f64>) -> Result<(), WorkerError> {
     validate_common(job, asm)?;
     if !(1..=MAX_MODES).contains(&modes) {
         return Err(WorkerError::invalid_hint(
@@ -90,11 +84,7 @@ pub fn validate_buckle_job(
     }
     // Heat loads do not preload a buckling study.
     if active_loads(job).is_empty() {
-        return Err(WorkerError::invalid_hint(
-            Some("analysis"),
-            "a linear buckling analysis has no loads to buckle under",
-            NO_LOADS_HINT,
-        ));
+        return Err(WorkerError::invalid_hint(Some("analysis"), "a linear buckling analysis has no loads to buckle under", NO_LOADS_HINT));
     }
     check_rigid_body_restraint(job, asm)
 }
@@ -134,8 +124,7 @@ pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSin
     }
 
     progress(WireStage::RecoveringStress, "Normalizing buckling mode shapes", 0.85);
-    let ModeShapes { surface_field, volume_vtu, max_displacement_m } =
-        mode_shapes(job, &qmesh, &layout, &res.nodes, &res.modes, buckle_label)?;
+    let ModeShapes { surface_field, volume_vtu, max_displacement_m } = mode_shapes(job, &qmesh, &layout, &res.nodes, &res.modes, buckle_label)?;
 
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
@@ -245,14 +234,9 @@ fn reversed_model(model: &Model) -> Result<Option<Model>, WorkerError> {
     for (name, bc) in model.boundary_conditions() {
         let flipped = match bc.clone() {
             BoundaryCondition::Displacement { target, values } => BoundaryCondition::Displacement { target, values: values.map(flip) },
-            BoundaryCondition::Cylindrical { target, origin, axis, radial, axial, tangential } => BoundaryCondition::Cylindrical {
-                target,
-                origin,
-                axis,
-                radial: flip(radial),
-                axial: flip(axial),
-                tangential: flip(tangential),
-            },
+            BoundaryCondition::Cylindrical { target, origin, axis, radial, axial, tangential } => {
+                BoundaryCondition::Cylindrical { target, origin, axis, radial: flip(radial), axial: flip(axial), tangential: flip(tangential) }
+            }
             BoundaryCondition::Fixed { .. } | BoundaryCondition::Frictionless { .. } | BoundaryCondition::Symmetry { .. } => continue,
             _ => return Ok(None),
         };
@@ -269,12 +253,7 @@ fn reversed_model(model: &Model) -> Result<Option<Model>, WorkerError> {
 /// The load factors of a buckling solve (modes already sorted ascending).
 pub fn buckling_summary(res: &BucklingResult) -> WireBucklingSummary {
     WireBucklingSummary {
-        modes: res
-            .modes
-            .iter()
-            .enumerate()
-            .map(|(k, m)| WireBuckleModeInfo { mode_number: k + 1, load_factor: m.eigenvalue })
-            .collect(),
+        modes: res.modes.iter().enumerate().map(|(k, m)| WireBuckleModeInfo { mode_number: k + 1, load_factor: m.eigenvalue }).collect(),
         negative_load_factors: res.found.negative.clone(),
         shift: res.found.shift,
         below_shift: res.found.below_shift,
@@ -332,10 +311,7 @@ fn buckling_of(out: &SolveOutput) -> OracleResult<&WireBucklingSummary> {
 }
 
 fn blf(b: &WireBucklingSummary, number: usize) -> OracleResult<f64> {
-    b.modes
-        .get(number - 1)
-        .map(|m| m.load_factor)
-        .ok_or_else(|| format!("buckling mode {number} was not extracted ({} modes)", b.modes.len()).into())
+    b.modes.get(number - 1).map(|m| m.load_factor).ok_or_else(|| format!("buckling mode {number} was not extracted ({} modes)", b.modes.len()).into())
 }
 
 /// The theoretical buckling load factor of the oracle column under [`COLUMN_LOAD_N`].
@@ -361,7 +337,12 @@ pub fn compressed_column_checks(job: &WireJob, out: &SolveOutput) -> OracleResul
         Check::new("column buckling modes extracted", b.modes.len() as f64, 4.0, 0.0),
         Check::new("conservative warning given", usize::from(warned) as f64, 1.0, 0.0),
         Check::new("FXSF frames (one per buckling mode)", frames.len() as f64, b.modes.len() as f64, 0.0),
-        Check::new("frames with disp_mag/x/y/z (dimensionless) fields", usize::from(fields_ok) as f64 * frames.len() as f64, frames.len() as f64, 0.0),
+        Check::new(
+            "frames with disp_mag/x/y/z (dimensionless) fields",
+            usize::from(fields_ok) as f64 * frames.len() as f64,
+            frames.len() as f64,
+            0.0,
+        ),
         Check::new("peak normalized shape amplitude", peak, 1.0, 1e-6),
     ])
 }
@@ -517,7 +498,12 @@ mod tests {
             build_box_geometry_mm(100.0, 10.0, 10.0),
             oracles::mesh(0.01),
             vec![oracles::fixed("Clamp", &["X_MIN"])],
-            vec![WireLoad::ForceOnFaces { name: "Push".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], force_n: [-1000.0, 0.0, 0.0] }],
+            vec![WireLoad::ForceOnFaces {
+                name: "Push".into(),
+                face_refs: Vec::new(),
+                face_names: vec!["X_MAX".into()],
+                force_n: [-1000.0, 0.0, 0.0],
+            }],
         );
         job.analysis = WireAnalysisType::Buckle { modes: 3, shift: None };
         job
@@ -617,7 +603,12 @@ mod tests {
         let plain = solve(&small_buckle_job("compressed")).expect("solves");
         let first = plain.summary.buckling.expect("buckling").modes[0].load_factor;
         let mut job = small_buckle_job("shifted-tension");
-        job.loads = vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], force_n: [1000.0, 0.0, 0.0] }];
+        job.loads = vec![WireLoad::ForceOnFaces {
+            name: "Pull".into(),
+            face_refs: Vec::new(),
+            face_names: vec!["X_MAX".into()],
+            force_n: [1000.0, 0.0, 0.0],
+        }];
         job.analysis = WireAnalysisType::Buckle { modes: 2, shift: Some(5.0) };
         let out = solve(&job).expect("a shifted study of a part in tension still solves");
         let b = out.summary.buckling.as_ref().expect("buckling");

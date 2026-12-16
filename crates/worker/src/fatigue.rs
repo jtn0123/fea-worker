@@ -23,19 +23,12 @@
 //! thermal-stress study, the final load increment of a nonlinear one) and `volume_field.bin`:
 //! [`FIELD_FATIGUE_LOG_LIFE`], [`FIELD_FATIGUE_DAMAGE`], [`FIELD_FATIGUE_SF`].
 
-#![deny(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::unimplemented,
-    clippy::todo,
-    clippy::unreachable
-)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
 use fx_sim_wire::{
-    FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_SF, FieldLocation, WireAnalysisType, WireFatigueConfig,
-    WireFatigueSummary, WireJob, WireMeanStressCorrection, WireVolumeScalar,
+    FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_SF, FieldLocation, WireAnalysisType, WireFatigueConfig, WireFatigueSummary, WireJob,
+    WireMeanStressCorrection, WireVolumeScalar,
 };
 
 use crate::errors::WorkerError;
@@ -72,7 +65,10 @@ pub fn validate(cfg: &WireFatigueConfig) -> Result<(), WorkerError> {
         );
     }
     if !(cfg.ultimate_pa.is_finite() && cfg.ultimate_pa > 0.0) {
-        return bad(format!("the ultimate strength must be a positive number of pascals, got {}", cfg.ultimate_pa), "Give the material's ultimate tensile strength.");
+        return bad(
+            format!("the ultimate strength must be a positive number of pascals, got {}", cfg.ultimate_pa),
+            "Give the material's ultimate tensile strength.",
+        );
     }
     if !(cfg.endurance_pa.is_finite() && cfg.endurance_pa > 0.0 && cfg.endurance_pa <= cfg.ultimate_pa) {
         return bad(
@@ -90,7 +86,10 @@ pub fn validate(cfg: &WireFatigueConfig) -> Result<(), WorkerError> {
         );
     }
     if !(cfg.design_cycles.is_finite() && cfg.design_cycles > 0.0) {
-        return bad(format!("the design life must be a positive number of cycles, got {}", cfg.design_cycles), "Give the number of load cycles the part must survive.");
+        return bad(
+            format!("the design life must be a positive number of cycles, got {}", cfg.design_cycles),
+            "Give the number of load cycles the part must survive.",
+        );
     }
     Ok(())
 }

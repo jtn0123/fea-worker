@@ -32,15 +32,13 @@ use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
 use fieldcraft_mesh::tet::geometry::AnalyticSurface;
 use fieldcraft_mesh::tet::{self, Order, QualityMesh, QualityOptions};
 use fieldcraft_model::{
-    BoundaryCondition, Elastic, ElementFace, ElementKind, Formulation, Load, Material, Model,
-    Procedure, Section, SectionKind, Set, Step, Target,
+    BoundaryCondition, Elastic, ElementFace, ElementKind, Formulation, Load, Material, Model, Procedure, Section, SectionKind, Set, Step, Target,
 };
 use fieldcraft_solver::{Limits, solve_static};
 use fx_sim_wire::{
-    FIELDCRAFT_REV, FieldLocation, NamedScalarField, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireAnalyticSurface,
-    WireBodySummary, WireConstraint, WireErrorCode, WireFace, WireFaceRef, WireGeometry, WireJob, WireLimits, WireLoad,
-    WireMaterial, WireMeshSettings, WireProgress, WireResultSummary, WireStage, WireSurfaceField, WireWorkerInfo, mm_to_m,
-    mm2_to_m2, mm3_to_m3,
+    FIELDCRAFT_REV, FieldLocation, NamedScalarField, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireAnalyticSurface, WireBodySummary,
+    WireConstraint, WireErrorCode, WireFace, WireFaceRef, WireGeometry, WireJob, WireLimits, WireLoad, WireMaterial, WireMeshSettings, WireProgress,
+    WireResultSummary, WireStage, WireSurfaceField, WireWorkerInfo, mm_to_m, mm2_to_m2, mm3_to_m3,
 };
 
 use assembly::{Assembly, BodyLayout, BodyRef};
@@ -77,11 +75,7 @@ trait SimBackend {
     fn solve(&self, job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError>;
 
     /// [`Self::solve`] without the optional volume export.
-    fn run_static(
-        &self,
-        job: &WireJob,
-        progress: ProgressSink<'_>,
-    ) -> Result<(WireResultSummary, WireSurfaceField), WorkerError> {
+    fn run_static(&self, job: &WireJob, progress: ProgressSink<'_>) -> Result<(WireResultSummary, WireSurfaceField), WorkerError> {
         self.solve(job, progress).map(|out| (out.summary, out.surface_field))
     }
 }
@@ -90,18 +84,10 @@ struct FieldCraftBackend;
 
 fn to_analytic(s: WireAnalyticSurface) -> AnalyticSurface {
     match s {
-        WireAnalyticSurface::Plane { point_m, normal } => {
-            AnalyticSurface::Plane { point: point_m, normal }
-        }
-        WireAnalyticSurface::Cylinder { origin_m, axis, radius_m } => {
-            AnalyticSurface::Cylinder { origin: origin_m, axis, radius: radius_m }
-        }
-        WireAnalyticSurface::Cone { apex_m, axis, half_angle_rad } => {
-            AnalyticSurface::Cone { apex: apex_m, axis, half_angle: half_angle_rad }
-        }
-        WireAnalyticSurface::Sphere { center_m, radius_m } => {
-            AnalyticSurface::Sphere { center: center_m, radius: radius_m }
-        }
+        WireAnalyticSurface::Plane { point_m, normal } => AnalyticSurface::Plane { point: point_m, normal },
+        WireAnalyticSurface::Cylinder { origin_m, axis, radius_m } => AnalyticSurface::Cylinder { origin: origin_m, axis, radius: radius_m },
+        WireAnalyticSurface::Cone { apex_m, axis, half_angle_rad } => AnalyticSurface::Cone { apex: apex_m, axis, half_angle: half_angle_rad },
+        WireAnalyticSurface::Sphere { center_m, radius_m } => AnalyticSurface::Sphere { center: center_m, radius: radius_m },
         WireAnalyticSurface::Torus { center_m, axis, major_m, minor_m } => {
             AnalyticSurface::Torus { center: center_m, axis, major: major_m, minor: minor_m }
         }
@@ -530,11 +516,7 @@ fn held_motions(job: &WireJob, asm: &Assembly<'_>) -> Result<Vec<HeldPairs>, Wor
 /// The groups of bodies joined by `links` (directly or through other bodies,
 /// [`rigid::clusters`]) that the supports `held` on their bodies leave free, with the motions
 /// left free.
-fn unheld_groups(
-    asm: &Assembly<'_>,
-    held: &[HeldPairs],
-    links: &[(usize, usize)],
-) -> Vec<(Vec<usize>, Vec<String>)> {
+fn unheld_groups(asm: &Assembly<'_>, held: &[HeldPairs], links: &[(usize, usize)]) -> Vec<(Vec<usize>, Vec<String>)> {
     let g: &WireGeometry = &asm.geometry;
     let groups = rigid::clusters(asm.bodies.len(), links);
     let mut failures: Vec<(Vec<usize>, Vec<String>)> = Vec::new();
@@ -580,8 +562,7 @@ fn check_rigid_body_restraint(job: &WireJob, asm: &Assembly<'_>) -> Result<(), W
     if !asm.is_multi() {
         let free_motions = failures.into_iter().flat_map(|(_, f)| f).collect::<Vec<_>>();
         let hint = if job.constraints.is_empty() {
-            "Add at least one support: a fixed face, or roller/symmetry supports on enough faces to hold the part still."
-                .to_string()
+            "Add at least one support: a fixed face, or roller/symmetry supports on enough faces to hold the part still.".to_string()
         } else {
             format!(
                 "Add supports that also hold these motions ({}). A fixed face, or roller or symmetry supports on several non-parallel faces, holds all six.",
@@ -689,10 +670,7 @@ impl SimBackend for FieldCraftBackend {
             if fatigue::applies(&job.analysis) {
                 fatigue::apply(job, cfg, &mut out)?;
             } else {
-                out.summary.warnings.push(format!(
-                    "Fatigue settings do not act in a {} study and are ignored",
-                    analysis_name(&job.analysis)
-                ));
+                out.summary.warnings.push(format!("Fatigue settings do not act in a {} study and are ignored", analysis_name(&job.analysis)));
             }
         }
         Ok(out)
@@ -714,9 +692,7 @@ impl FieldCraftBackend {
             WireAnalysisType::Modal { .. } => modal::solve_modal_job(job, prepared, progress),
             WireAnalysisType::Buckle { .. } => buckle::solve_buckle_job(job, prepared, progress),
             WireAnalysisType::Thermal => thermal::solve_thermal_job(job, prepared, progress),
-            WireAnalysisType::ThermalStress { reference_temp_c } => {
-                thermal::solve_thermal_stress_job(job, prepared, reference_temp_c, progress)
-            }
+            WireAnalysisType::ThermalStress { reference_temp_c } => thermal::solve_thermal_stress_job(job, prepared, reference_temp_c, progress),
             WireAnalysisType::NonlinearStatic { .. } => nonlinear::solve_nonlinear_job(job, prepared, progress),
             WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } => {
                 let settings = thermal::TransientSettings { end_time_s, dt_s, initial_temp_c, theta };
@@ -835,10 +811,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         WireAnalysisType::ThermalStress { reference_temp_c } => {
             // Both the temperature level and all six rigid-body motions must be held.
             thermal::validate_thermal_stress_job(job, &asm, reference_temp_c)?;
-            vec![
-                (THERMAL_STEP, Procedure::HeatTransfer { transient: None }),
-                (THERMAL_STRESS_STEP, Procedure::CoupledTemperatureDisplacement {}),
-            ]
+            vec![(THERMAL_STEP, Procedure::HeatTransfer { transient: None }), (THERMAL_STRESS_STEP, Procedure::CoupledTemperatureDisplacement {})]
         }
         WireAnalysisType::NonlinearStatic {
             nonlinear_geometry,
@@ -941,21 +914,14 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         let fids = asm.resolve(owner, refs)?;
         for &fid in &fids {
             if asm.geometry.faces.get(fid as usize).is_some_and(|f| f.inferred) {
-                warnings.push(format!(
-                    "{owner}: bound to inferred face '{}' (topology may shift after CAD edits)",
-                    asm.face_label(fid)
-                ));
+                warnings.push(format!("{owner}: bound to inferred face '{}' (topology may shift after CAD edits)", asm.face_label(fid)));
             }
         }
         Ok(fids)
     };
 
     // 1. Volume mesh: each body on its own (no node is shared between bodies).
-    progress(
-        WireStage::Meshing,
-        if asm.is_multi() { "Meshing the bodies" } else { "Meshing the part" },
-        0.15,
-    );
+    progress(WireStage::Meshing, if asm.is_multi() { "Meshing the bodies" } else { "Meshing the part" }, 0.15);
     let mesh_start = Instant::now();
     let mut locals_by_body: Vec<Vec<LocalSize>> = vec![Vec::new(); asm.bodies.len()];
     for (local, refs) in asm.local_sizes(job) {
@@ -981,10 +947,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         let qmesh = mesh_body(body, locals)?;
         if qmesh.report.output.inadmissible > 0 {
             let which = if asm.is_multi() { format!(" of body '{}'", body.id) } else { String::new() };
-            return Err(WorkerError::MeshQuality(format!(
-                "{} inadmissible elements in output mesh{which}",
-                qmesh.report.output.inadmissible
-            )));
+            return Err(WorkerError::MeshQuality(format!("{} inadmissible elements in output mesh{which}", qmesh.report.output.inadmissible)));
         }
         meshes.push(qmesh);
     }
@@ -993,9 +956,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
     let mesh_elapsed_ms = mesh_start.elapsed().as_millis() as u64;
 
     // Check volume parity if CAD volume was supplied (for every body).
-    let cad_volume_error_rel = asm.geometry.cad_volume_m3.map(|cad_v| {
-        ((qmesh.report.volume - cad_v) / cad_v.max(1e-30)).abs()
-    });
+    let cad_volume_error_rel = asm.geometry.cad_volume_m3.map(|cad_v| ((qmesh.report.volume - cad_v) / cad_v.max(1e-30)).abs());
     if let Some(err) = cad_volume_error_rel
         && err > 0.05
     {
@@ -1017,18 +978,14 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
     // One material, element set and solid section per body.
     for (b, (body, elems)) in asm.bodies.iter().zip(&elem_ranges).enumerate() {
         let (mat_name, set_name, sec_name) = if asm.is_multi() {
-            (
-                sanitize_fc_name("MAT", &format!("MAT_{b}_{}", body.material.name)),
-                format!("BODY_ELEMS_{b}"),
-                format!("SOLID_SEC_{b}"),
-            )
+            (sanitize_fc_name("MAT", &format!("MAT_{b}_{}", body.material.name)), format!("BODY_ELEMS_{b}"), format!("SOLID_SEC_{b}"))
         } else {
             (sanitize_fc_name("MAT", &body.material.name), "ALL_SOLIDS".to_string(), "SOLID_SEC".to_string())
         };
         let m = body.material;
         // A steady thermal study needs no elastic constants: they are passed on only when usable.
-        let elastic = (job.analysis.uses_structural() || has_valid_elasticity(m))
-            .then_some(Elastic::Isotropic { young: m.young_pa, poisson: m.poisson });
+        let elastic =
+            (job.analysis.uses_structural() || has_valid_elasticity(m)).then_some(Elastic::Isotropic { young: m.young_pa, poisson: m.poisson });
         model.add_material(
             &mat_name,
             Material {
@@ -1043,13 +1000,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         model.add_set(&set_name, Set { elements: labels, ..Set::default() })?;
         model.add_section(
             &sec_name,
-            Section {
-                set: set_name,
-                material: mat_name,
-                kind: SectionKind::Solid {},
-                formulation: Formulation::default(),
-                reference_point: None,
-            },
+            Section { set: set_name, material: mat_name, kind: SectionKind::Solid {}, formulation: Formulation::default(), reference_point: None },
         )?;
     }
     for (name, procedure) in &steps {
@@ -1070,28 +1021,21 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         let Some(ef_num) = b.element_face() else {
             continue;
         };
-        let (Some(conn), Some(face_slots)) =
-            (qmesh.elements.get(elem_idx), kind_faces.get((ef_num as usize).wrapping_sub(1)))
-        else {
-            return Err(WorkerError::Internal(format!(
-                "boundary face {ef_num} of element {elem_label} is outside the mesh"
-            )));
+        let (Some(conn), Some(face_slots)) = (qmesh.elements.get(elem_idx), kind_faces.get((ef_num as usize).wrapping_sub(1))) else {
+            return Err(WorkerError::Internal(format!("boundary face {ef_num} of element {elem_label} is outside the mesh")));
         };
-        face_elem_faces
-            .entry(b.face)
-            .or_default()
-            .push(ElementFace { element: elem_label, face: ef_num });
+        face_elem_faces.entry(b.face).or_default().push(ElementFace { element: elem_label, face: ef_num });
 
         let set = face_nodes.entry(b.face).or_default();
         let mut xyz = Vec::with_capacity(face_slots.len());
         for &slot in *face_slots {
-            let node = conn.get(slot).copied().ok_or_else(|| {
-                WorkerError::Internal(format!("element {elem_label} has no node slot {slot}"))
-            })?;
+            let node = conn.get(slot).copied().ok_or_else(|| WorkerError::Internal(format!("element {elem_label} has no node slot {slot}")))?;
             set.insert(node + 1);
-            let p = qmesh.points.get(node as usize).copied().ok_or_else(|| {
-                WorkerError::Internal(format!("element {elem_label} references missing node {node}"))
-            })?;
+            let p = qmesh
+                .points
+                .get(node as usize)
+                .copied()
+                .ok_or_else(|| WorkerError::Internal(format!("element {elem_label} references missing node {node}")))?;
             xyz.push(p);
         }
         *face_areas.entry(b.face).or_insert(0.0) += face_area::element_face_area(&xyz);
@@ -1138,17 +1082,12 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         let target = Target::Set(set_name.clone());
         let node_set = || Set { nodes: group.nodes.iter().copied().collect(), ..Set::default() };
         let (set, bc) = match c {
-            WireConstraint::Fixed { .. } => (
-                node_set(),
-                BoundaryCondition::Displacement { target, values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
-            ),
-            WireConstraint::Displacement { values_m, .. } => (
-                node_set(),
-                BoundaryCondition::Displacement {
-                    target,
-                    values: [values_m[0], values_m[1], values_m[2], None, None, None],
-                },
-            ),
+            WireConstraint::Fixed { .. } => {
+                (node_set(), BoundaryCondition::Displacement { target, values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] })
+            }
+            WireConstraint::Displacement { values_m, .. } => {
+                (node_set(), BoundaryCondition::Displacement { target, values: [values_m[0], values_m[1], values_m[2], None, None, None] })
+            }
             // FieldCraft holds each node along the averaged normal of the set's element faces
             // around it; the face-node list only satisfies the "set has nodes" check.
             WireConstraint::Frictionless { .. } => (
@@ -1157,25 +1096,13 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
             ),
             WireConstraint::Symmetry { normal, .. } => {
                 let n = supports::symmetry_normal(g, name, &group.fids, *normal)?;
-                let plane = fieldcraft_model::Symmetry::from_normal(n).ok_or_else(|| {
-                    WorkerError::invalid(Some(name), "the symmetry plane normal must be finite and not zero")
-                })?;
+                let plane = fieldcraft_model::Symmetry::from_normal(n)
+                    .ok_or_else(|| WorkerError::invalid(Some(name), "the symmetry plane normal must be finite and not zero"))?;
                 (node_set(), BoundaryCondition::Symmetry { target, plane })
             }
             WireConstraint::Cylindrical { origin_m, axis, radial_m, axial_m, tangential_m, .. } => {
-                let (origin, axis) =
-                    supports::cylinder_axis(g, name, "cylindrical support", &group.fids, *origin_m, *axis)?;
-                (
-                    node_set(),
-                    BoundaryCondition::Cylindrical {
-                        target,
-                        origin,
-                        axis,
-                        radial: *radial_m,
-                        axial: *axial_m,
-                        tangential: *tangential_m,
-                    },
-                )
+                let (origin, axis) = supports::cylinder_axis(g, name, "cylindrical support", &group.fids, *origin_m, *axis)?;
+                (node_set(), BoundaryCondition::Cylindrical { target, origin, axis, radial: *radial_m, axial: *axial_m, tangential: *tangential_m })
             }
             // FieldCraft temperatures are in kelvin.
             WireConstraint::Temperature { temperature_c, .. } => {
@@ -1212,16 +1139,12 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                 add_set(face_set(&collect(name, &refs, &mut warnings)?))?;
                 Load::Pressure { set: set_name.clone(), magnitude: *pressure_pa }
             }
-            WireLoad::Gravity { acceleration_m_s2, .. } => {
-                Load::Gravity { acceleration: *acceleration_m_s2, set: None }
-            }
+            WireLoad::Gravity { acceleration_m_s2, .. } => Load::Gravity { acceleration: *acceleration_m_s2, set: None },
             WireLoad::RemoteLoad { point_m, force_n, moment_n_m, .. } => {
                 let group = collect(name, &refs, &mut warnings)?;
                 let point = match point_m {
                     Some(p) => *p,
-                    None => group.centroid().ok_or_else(|| {
-                        WorkerError::MeshQuality(format!("load '{name}' has zero face area"))
-                    })?,
+                    None => group.centroid().ok_or_else(|| WorkerError::MeshQuality(format!("load '{name}' has zero face area")))?,
                 };
                 add_set(face_set(&group))?;
                 Load::RemoteLoad { set: set_name.clone(), point, force: *force_n, moment: *moment_n_m }
@@ -1240,12 +1163,9 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                 add_set(face_set(&group))?;
                 Load::BearingLoad { set: set_name.clone(), origin, axis, force: *force_n }
             }
-            WireLoad::Centrifugal { angular_velocity_rad_s, point_m, axis, .. } => Load::Centrifugal {
-                angular_velocity: *angular_velocity_rad_s,
-                point: *point_m,
-                axis: *axis,
-                set: None,
-            },
+            WireLoad::Centrifugal { angular_velocity_rad_s, point_m, axis, .. } => {
+                Load::Centrifugal { angular_velocity: *angular_velocity_rad_s, point: *point_m, axis: *axis, set: None }
+            }
             // Heat loads act on element faces (flux, convection) or on the bodies' elements.
             WireLoad::HeatFlux { flux_w_m2, .. } => {
                 add_set(face_set(&collect(name, &refs, &mut warnings)?))?;
@@ -1288,10 +1208,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         model.add_set(&secondary_set, Set { faces: secondary.faces, ..Set::default() })?;
         let tie_name = format!("TIE_{idx}_{}", sanitize_fc_name("T", name));
         let tie_name = tie_name[..tie_name.len().min(64)].to_string();
-        model.add_tie(
-            &tie_name,
-            fieldcraft_model::Tie { main: main_set, secondary: secondary_set, position_tolerance: tie.position_tolerance_m },
-        )?;
+        model.add_tie(&tie_name, fieldcraft_model::Tie { main: main_set, secondary: secondary_set, position_tolerance: tie.position_tolerance_m })?;
         tie_names.push((tie_name, tie.name.clone()));
     }
 
@@ -1345,16 +1262,13 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
     progress(WireStage::Solving, "Solving", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
-    let res = fieldcraft_parallel::with_threads(threads, || {
-        solve_static(&model, Some(STATIC_STEP), &limits)
-    })?;
+    let res = fieldcraft_parallel::with_threads(threads, || solve_static(&model, Some(STATIC_STEP), &limits))?;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
 
     progress(WireStage::RecoveringStress, "Recovering stresses", 0.85);
     let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
     let (mut summary, surface_field) = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
-    let volume_vtu =
-        if job.export_volume_vtu { Some(vtu::volume_vtu(&qmesh, &res, &layout.cell_body_ids())?) } else { None };
+    let volume_vtu = if job.export_volume_vtu { Some(vtu::volume_vtu(&qmesh, &res, &layout.cell_body_ids())?) } else { None };
     let volume_field = volume_field::from_static(&qmesh, &res, &[], &mut summary.warnings);
     Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
 }
@@ -1382,11 +1296,7 @@ fn static_results(
     warnings.extend(res.warnings.iter().cloned());
     surface_tie_warnings(&mut warnings, tie_names);
 
-    let max_displacement_m = res
-        .displacement
-        .iter()
-        .map(|u| vec3_norm(*u))
-        .fold(0.0_f64, f64::max);
+    let max_displacement_m = res.displacement.iter().map(|u| vec3_norm(*u)).fold(0.0_f64, f64::max);
     let max_von_mises_pa = res.von_mises.iter().copied().fold(0.0_f64, f64::max);
     // Per body, from that body's own nodes only (a multi-body assembly).
     let body_summaries = static_body_summaries(layout, res);
@@ -1398,17 +1308,9 @@ fn static_results(
 
     let applied = res.applied_total;
     let reaction = res.reaction_total;
-    let imbalance = [
-        applied[0] + reaction[0],
-        applied[1] + reaction[1],
-        applied[2] + reaction[2],
-    ];
+    let imbalance = [applied[0] + reaction[0], applied[1] + reaction[1], applied[2] + reaction[2]];
     let applied_norm = vec3_norm(applied);
-    let equilibrium_error_rel = if applied_norm > 1e-12 {
-        vec3_norm(imbalance) / applied_norm
-    } else {
-        vec3_norm(imbalance)
-    };
+    let equilibrium_error_rel = if applied_norm > 1e-12 { vec3_norm(imbalance) / applied_norm } else { vec3_norm(imbalance) };
 
     // Approximate external work U = 0.5 * sum(F_ext . u) using reaction + applied work check:
     // For uniform end load / pressure, compute strain energy from nodal stress/displacement or
@@ -1549,16 +1451,8 @@ fn count_body_summaries(layout: &BodyLayout) -> Vec<WireBodySummary> {
 }
 
 /// The frame 0 (`"Static"`) scalar fields of `FXSF` v2, in wire order.
-const STATIC_FIELD_NAMES: [&str; 8] = [
-    "von_mises_avg",
-    "von_mises_unavg",
-    "principal_max",
-    "principal_min",
-    "disp_mag",
-    "disp_x",
-    "disp_y",
-    "disp_z",
-];
+const STATIC_FIELD_NAMES: [&str; 8] =
+    ["von_mises_avg", "von_mises_unavg", "principal_max", "principal_min", "disp_mag", "disp_x", "disp_y", "disp_z"];
 
 /// Principal stresses `[σ1, σ2, σ3]` (largest first) of a FieldCraft stress 6-vector, whose
 /// component order is `[σxx, σyy, σzz, τxy, τxz, τyz]` (see `fieldcraft_solver::StaticResult::stress`).
@@ -1590,11 +1484,7 @@ fn scalar_field(name: &str, unit: &str, location: FieldLocation, values: Vec<f32
 /// stress of the element it belongs to and element-to-element jumps stay visible. `von_mises_avg`,
 /// `principal_max` and `principal_min` come from `res.stress`, the nodal average over the elements
 /// sharing a node.
-fn extract_surface_field(
-    qmesh: &QualityMesh,
-    res: &fieldcraft_solver::StaticResult,
-    faces: &[WireFace],
-) -> WireSurfaceField {
+fn extract_surface_field(qmesh: &QualityMesh, res: &fieldcraft_solver::StaticResult, faces: &[WireFace]) -> WireSurfaceField {
     let surface = SurfaceMesh::new(qmesh);
     let frame = static_frame(&surface, res, "Static");
     surface.into_field(faces, vec![frame])
@@ -1708,9 +1598,7 @@ impl SurfaceMesh {
                 continue;
             };
             let elem = b.tet as usize;
-            let (Some(conn), Some(slots)) =
-                (qmesh.elements.get(elem), kind_faces.get((ef_num as usize).wrapping_sub(1)))
-            else {
+            let (Some(conn), Some(slots)) = (qmesh.elements.get(elem), kind_faces.get((ef_num as usize).wrapping_sub(1))) else {
                 continue;
             };
             let node_at = |k: usize| slots.get(k).and_then(|&s| conn.get(s).map(|&n| (s, n)));
@@ -1756,14 +1644,7 @@ impl SurfaceMesh {
                 [p[0] as f32, p[1] as f32, p[2] as f32]
             })
             .collect();
-        SurfaceMesh {
-            mesh_node: surf_mesh_node,
-            positions_m,
-            tri_indices,
-            tri_face,
-            corner_src,
-            element_edges: edges.into_iter().collect(),
-        }
+        SurfaceMesh { mesh_node: surf_mesh_node, positions_m, tri_indices, tri_face, corner_src, element_edges: edges.into_iter().collect() }
     }
 
     /// The surface with its result frames and CAD face names.
@@ -1798,9 +1679,7 @@ fn compute_strain_energy(
         let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
         let b = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
         let c = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
-        let det = a[0] * (b[1] * c[2] - b[2] * c[1])
-            - a[1] * (b[0] * c[2] - b[2] * c[0])
-            + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
         let vol = det.abs() / 6.0;
         if es.points.is_empty() {
             continue;
@@ -1810,8 +1689,7 @@ fn compute_strain_energy(
             let s = pt.stress;
             // Isotropic complementary strain energy density:
             // u = (1/(2E)) * (sxx^2 + syy^2 + szz^2 - 2*nu*(sxx*syy + syy*szz + szz*sxx) + 2*(1+nu)*(sxy^2 + sxz^2 + syz^2))
-            let density = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]
-                - 2.0 * poisson * (s[0] * s[1] + s[1] * s[2] + s[2] * s[0])
+            let density = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2] - 2.0 * poisson * (s[0] * s[1] + s[1] * s[2] + s[2] * s[0])
                 + 2.0 * (1.0 + poisson) * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5]))
                 / (2.0 * young);
             avg_density += density;
@@ -1824,26 +1702,23 @@ fn compute_strain_energy(
 
 /// Builds a closed outward-oriented box `[0, lx] x [0, ly] x [0, lz]` in mm, converted to SI metres.
 fn build_box_geometry_mm(lx: f64, ly: f64, lz: f64) -> WireGeometry {
-    let verts_mm = [
-        [0.0, 0.0, 0.0],
-        [lx, 0.0, 0.0],
-        [lx, ly, 0.0],
-        [0.0, ly, 0.0],
-        [0.0, 0.0, lz],
-        [lx, 0.0, lz],
-        [lx, ly, lz],
-        [0.0, ly, lz],
-    ];
+    let verts_mm = [[0.0, 0.0, 0.0], [lx, 0.0, 0.0], [lx, ly, 0.0], [0.0, ly, 0.0], [0.0, 0.0, lz], [lx, 0.0, lz], [lx, ly, lz], [0.0, ly, lz]];
     let positions_m: Vec<[f64; 3]> = verts_mm.into_iter().map(mm_to_m).collect();
     // Outward-facing triangles for the 6 faces:
     // 0: X- (x=0), 1: X+ (x=lx), 2: Y- (y=0), 3: Y+ (y=ly), 4: Z- (z=0), 5: Z+ (z=lz)
     let triangles = vec![
-        [0, 4, 7], [0, 7, 3], // X-
-        [1, 2, 6], [1, 6, 5], // X+
-        [0, 1, 5], [0, 5, 4], // Y-
-        [3, 7, 6], [3, 6, 2], // Y+
-        [0, 3, 2], [0, 2, 1], // Z-
-        [4, 5, 6], [4, 6, 7], // Z+
+        [0, 4, 7],
+        [0, 7, 3], // X-
+        [1, 2, 6],
+        [1, 6, 5], // X+
+        [0, 1, 5],
+        [0, 5, 4], // Y-
+        [3, 7, 6],
+        [3, 6, 2], // Y+
+        [0, 3, 2],
+        [0, 2, 1], // Z-
+        [4, 5, 6],
+        [4, 6, 7], // Z+
     ];
     let tri_face = vec![0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5];
     let faces = vec![
@@ -1884,14 +1759,7 @@ fn build_box_geometry_mm(lx: f64, ly: f64, lz: f64) -> WireGeometry {
             analytic: Some(WireAnalyticSurface::Plane { point_m: mm_to_m([0.0, 0.0, lz]), normal: [0.0, 0.0, 1.0] }),
         },
     ];
-    WireGeometry {
-        positions_m,
-        triangles,
-        tri_face,
-        faces,
-        cad_volume_m3: Some(mm3_to_m3(lx * ly * lz)),
-        weld_distance_m: 1e-9,
-    }
+    WireGeometry { positions_m, triangles, tri_face, faces, cad_volume_m3: Some(mm3_to_m3(lx * ly * lz)), weld_distance_m: 1e-9 }
 }
 
 /// `g` moved rigidly by `offset_m` (metres): its vertices and every analytic surface's anchor.
@@ -1907,9 +1775,7 @@ fn translate_geometry(mut g: WireGeometry, offset_m: [f64; 3]) -> WireGeometry {
             Some(WireAnalyticSurface::Plane { point_m, .. }) => shift(point_m),
             Some(WireAnalyticSurface::Cylinder { origin_m, .. }) => shift(origin_m),
             Some(WireAnalyticSurface::Cone { apex_m, .. }) => shift(apex_m),
-            Some(WireAnalyticSurface::Sphere { center_m, .. }) | Some(WireAnalyticSurface::Torus { center_m, .. }) => {
-                shift(center_m)
-            }
+            Some(WireAnalyticSurface::Sphere { center_m, .. }) | Some(WireAnalyticSurface::Torus { center_m, .. }) => shift(center_m),
             None => {}
         }
     }
@@ -1970,21 +1836,13 @@ fn build_quarter_cylinder_mm(ri_mm: f64, ro_mm: f64, h_mm: f64, n_theta: usize) 
             persistent_name: "INNER_CYL".into(),
             inferred: false,
             cad_area_m2: Some(0.5 * std::f64::consts::PI * ri_m * h_m),
-            analytic: Some(WireAnalyticSurface::Cylinder {
-                origin_m: [0.0, 0.0, 0.0],
-                axis: [0.0, 0.0, 1.0],
-                radius_m: ri_m,
-            }),
+            analytic: Some(WireAnalyticSurface::Cylinder { origin_m: [0.0, 0.0, 0.0], axis: [0.0, 0.0, 1.0], radius_m: ri_m }),
         },
         WireFace {
             persistent_name: "OUTER_CYL".into(),
             inferred: false,
             cad_area_m2: Some(0.5 * std::f64::consts::PI * ro_m * h_m),
-            analytic: Some(WireAnalyticSurface::Cylinder {
-                origin_m: [0.0, 0.0, 0.0],
-                axis: [0.0, 0.0, 1.0],
-                radius_m: ro_m,
-            }),
+            analytic: Some(WireAnalyticSurface::Cylinder { origin_m: [0.0, 0.0, 0.0], axis: [0.0, 0.0, 1.0], radius_m: ro_m }),
         },
         WireFace {
             persistent_name: "Z_MIN".into(),
@@ -2012,14 +1870,7 @@ fn build_quarter_cylinder_mm(ri_mm: f64, ro_mm: f64, h_mm: f64, n_theta: usize) 
         },
     ];
 
-    WireGeometry {
-        positions_m,
-        triangles,
-        tri_face,
-        faces,
-        cad_volume_m3: Some(cad_vol),
-        weld_distance_m: 1e-9,
-    }
+    WireGeometry { positions_m, triangles, tri_face, faces, cad_volume_m3: Some(cad_vol), weld_distance_m: 1e-9 }
 }
 
 fn steel_no_poisson() -> WireMaterial {
@@ -2049,11 +1900,18 @@ fn axial_bar_job() -> WireJob {
         study_id: "axial-bar".into(),
         geometry: build_box_geometry_mm(100.0, 10.0, 10.0),
         material: steel_no_poisson(),
-        mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000, layers_through_thickness: None, local_sizes: Vec::new() },
+        mesh: WireMeshSettings {
+            target_size_m: Some(0.006),
+            quadratic: true,
+            max_tets: 100_000,
+            layers_through_thickness: None,
+            local_sizes: Vec::new(),
+        },
         constraints: vec![WireConstraint::Fixed { name: "Clamp".into(), face_refs: Vec::new(), face_names: vec!["X_MIN".into()] }],
         loads: vec![WireLoad::ForceOnFaces {
             name: "Pull".into(),
-            face_refs: Vec::new(), face_names: vec!["X_MAX".into()],
+            face_refs: Vec::new(),
+            face_names: vec!["X_MAX".into()],
             force_n: [1000.0, 0.0, 0.0],
         }],
         limits: WireLimits::default(),
@@ -2071,7 +1929,8 @@ fn axial_bar_job() -> WireJob {
 fn quarter_cylinder_job(job_id: &str, loads: Vec<WireLoad>) -> WireJob {
     let roller = |name: &str, face: &str, values_m: [Option<f64>; 3]| WireConstraint::Displacement {
         name: name.into(),
-        face_refs: Vec::new(), face_names: vec![face.into()],
+        face_refs: Vec::new(),
+        face_names: vec![face.into()],
         values_m,
     };
     WireJob {
@@ -2080,7 +1939,13 @@ fn quarter_cylinder_job(job_id: &str, loads: Vec<WireLoad>) -> WireJob {
         study_id: "quarter-cylinder".into(),
         geometry: build_quarter_cylinder_mm(20.0, 40.0, 20.0, 12),
         material: steel(),
-        mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000, layers_through_thickness: None, local_sizes: Vec::new() },
+        mesh: WireMeshSettings {
+            target_size_m: Some(0.006),
+            quadratic: true,
+            max_tets: 100_000,
+            layers_through_thickness: None,
+            local_sizes: Vec::new(),
+        },
         constraints: vec![
             roller("SymX", "X_MIN", [Some(0.0), None, None]),
             roller("SymY", "Y_MIN", [None, Some(0.0), None]),
@@ -2105,7 +1970,8 @@ fn curved_force_job() -> WireJob {
         "curved-force-normalization",
         vec![WireLoad::ForceOnFaces {
             name: "OuterPush".into(),
-            face_refs: Vec::new(), face_names: vec!["OUTER_CYL".into()],
+            face_refs: Vec::new(),
+            face_names: vec!["OUTER_CYL".into()],
             force_n: [-600.0, -800.0, 0.0],
         }],
     )
@@ -2120,7 +1986,8 @@ fn bar_with_supports(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob 
 fn under_constrained_cases() -> Vec<(WireJob, Vec<String>)> {
     let roller = |name: &str, face: &str, values_m: [Option<f64>; 3]| WireConstraint::Displacement {
         name: name.into(),
-        face_refs: Vec::new(), face_names: vec![face.into()],
+        face_refs: Vec::new(),
+        face_names: vec![face.into()],
         values_m,
     };
     let names = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
@@ -2238,27 +2105,17 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     // --- Gate 1C: Gravity Self-Weight Unit Consistency ---
     let mut bar_grav = bar_100;
     bar_grav.job_id = "gravity-unit-check".into();
-    bar_grav.loads = vec![WireLoad::Gravity {
-        name: "Gravity".into(),
-        acceleration_m_s2: [0.0, 0.0, -9.80665],
-    }];
+    bar_grav.loads = vec![WireLoad::Gravity { name: "Gravity".into(), acceleration_m_s2: [0.0, 0.0, -9.80665] }];
     let (rg, _) = backend.run_static(&bar_grav, &mut no_progress())?;
     let expected_weight = 7850.0 * (0.1 * 0.01 * 0.01) * 9.80665;
     println!("=== Gate 1C: Gravity Unit Consistency ===");
-    println!(
-        "  R_z={:.6} N (expected {:.6} N) eq_err={:.2e}",
-        rg.reaction_force_n[2], expected_weight, rg.equilibrium_error_rel
-    );
+    println!("  R_z={:.6} N (expected {:.6} N) eq_err={:.2e}", rg.reaction_force_n[2], expected_weight, rg.equilibrium_error_rel);
     check((rg.reaction_force_n[2] - expected_weight).abs() / expected_weight < 1e-5, "gravity reaction mismatch")?;
 
     // --- Gate 2: Curved Thick-Walled Quarter Cylinder (Lamé Pressure + AnalyticSurface::Cylinder) ---
     let cyl = quarter_cylinder_job(
         "lame-quarter-cylinder",
-        vec![WireLoad::Pressure {
-            name: "InternalPressure".into(),
-            face_refs: Vec::new(), face_names: vec!["INNER_CYL".into()],
-            pressure_pa: 10e6,
-        }],
+        vec![WireLoad::Pressure { name: "InternalPressure".into(), face_refs: Vec::new(), face_names: vec!["INNER_CYL".into()], pressure_pa: 10e6 }],
     );
     let (rc, sfc) = backend.run_static(&cyl, &mut no_progress())?;
     check(!sfc.tri_indices.is_empty(), "curved cylinder surface field empty")?;
@@ -2299,13 +2156,7 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Gate 3: Force on Curved Face (OUTER_CYL, Tet10) ===");
     println!(
         "  applied=({:.9}, {:.9}, {:.9}) N requested=({:.1}, {:.1}, {:.1}) N rel_err={force_err:.3e} eq_err={:.2e}",
-        rf.applied_force_n[0],
-        rf.applied_force_n[1],
-        rf.applied_force_n[2],
-        requested[0],
-        requested[1],
-        requested[2],
-        rf.equilibrium_error_rel
+        rf.applied_force_n[0], rf.applied_force_n[1], rf.applied_force_n[2], requested[0], requested[1], requested[2], rf.equilibrium_error_rel
     );
     check(force_err < 1e-6, "curved-face applied force differs from requested by >= 1e-6")?;
 
@@ -2388,7 +2239,6 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(bad) = tie_checks.iter().find(|c| !c.passes()) {
         return Err(format!("self-test failed: suggest-ties: {}", bad.line().trim()).into());
     }
-
 
     // --- Gate 9: Phase 3D Steady Thermal & Thermal Stress ---
     println!("=== Gate 9: Phase 3D Steady Thermal & Thermal Stress vs Analytical Oracles ===");
@@ -2513,8 +2363,7 @@ fn default_worker_threads() -> usize {
         let mut p_cores = 0usize;
         for level in 0..=2 {
             let name = sysctl(&format!("hw.perflevel{level}.name"));
-            let count = sysctl(&format!("hw.perflevel{level}.physicalcpu"))
-                .and_then(|s| s.parse::<usize>().ok());
+            let count = sysctl(&format!("hw.perflevel{level}.physicalcpu")).and_then(|s| s.parse::<usize>().ok());
             match (name.as_deref(), count) {
                 (Some(n), Some(c)) if !n.eq_ignore_ascii_case("Efficiency") => p_cores += c,
                 (None, Some(c)) if level == 0 => p_cores += c,
@@ -2596,11 +2445,7 @@ fn build_tet10_cube_model(n: usize) -> Result<Model, WorkerError> {
                     for &(a, b) in &EDGES {
                         let ca = tet[a];
                         let cb = tet[b];
-                        conn.push(node_id(
-                            bx + (ca[0] + cb[0]) / 2,
-                            by + (ca[1] + cb[1]) / 2,
-                            bz + (ca[2] + cb[2]) / 2,
-                        ));
+                        conn.push(node_id(bx + (ca[0] + cb[0]) / 2, by + (ca[1] + cb[1]) / 2, bz + (ca[2] + cb[2]) / 2));
                     }
                     model.set_element(elem_label, ElementKind::Tet10, conn)?;
                     elements.push(elem_label);
@@ -2621,11 +2466,7 @@ fn build_tet10_cube_model(n: usize) -> Result<Model, WorkerError> {
 
     model.add_material(
         "Steel",
-        Material {
-            elastic: Some(Elastic::Isotropic { young: 210e9, poisson: 0.3 }),
-            density: Some(7850.0),
-            ..Material::default()
-        },
+        Material { elastic: Some(Elastic::Isotropic { young: 210e9, poisson: 0.3 }), density: Some(7850.0), ..Material::default() },
     )?;
     model.add_set("ALL", Set { elements, ..Set::default() })?;
     model.add_set("BASE", Set { nodes: base_nodes, ..Set::default() })?;
@@ -2643,19 +2484,12 @@ fn build_tet10_cube_model(n: usize) -> Result<Model, WorkerError> {
     model.add_step(Step::new("Static", Procedure::Static {}), None)?;
     model.add_boundary_condition(
         "FixBase",
-        BoundaryCondition::Displacement {
-            target: Target::Set("BASE".into()),
-            values: [Some(0.0), Some(0.0), Some(0.0), None, None, None],
-        },
+        BoundaryCondition::Displacement { target: Target::Set("BASE".into()), values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
     )?;
     model.set_boundary_condition_active("Static", "FixBase", true)?;
     model.add_load(
         "PushTop",
-        Load::Force {
-            target: Target::Set("TOP".into()),
-            vector: [1000.0, 0.0, 0.0],
-            distribution: fieldcraft_model::Distribution::Total,
-        },
+        Load::Force { target: Target::Set("TOP".into()), vector: [1000.0, 0.0, 0.0], distribution: fieldcraft_model::Distribution::Total },
     )?;
     model.set_load_active("Static", "PushTop", true)?;
     Ok(model)
@@ -2676,9 +2510,7 @@ fn run_benchmark(n_cells: usize, max_threads: Option<usize>) -> Result<(), Box<d
     let limits = Limits { max_dofs: usize::MAX, max_factor_entries: usize::MAX, ..Limits::default() };
 
     let solve_start = Instant::now();
-    let res = fieldcraft_parallel::with_threads(threads, || {
-        solve_static(&model, Some("Static"), &limits)
-    })?;
+    let res = fieldcraft_parallel::with_threads(threads, || solve_static(&model, Some("Static"), &limits))?;
     let solve_s = solve_start.elapsed().as_secs_f64();
 
     let eq_err = vec3_norm([
@@ -2689,10 +2521,7 @@ fn run_benchmark(n_cells: usize, max_threads: Option<usize>) -> Result<(), Box<d
     let factor_mb = (res.stats.factor_entries as f64 * 8.0) / (1024.0 * 1024.0);
     println!(
         "  dofs={} equations={} factor_entries={} ({factor_mb:.1} MiB L) solve_total={solve_s:.3}s eq_err={eq_err:.2e} R_x={:.4} N",
-        res.stats.dofs,
-        res.stats.equations,
-        res.stats.factor_entries,
-        res.reaction_total[0]
+        res.stats.dofs, res.stats.equations, res.stats.factor_entries, res.reaction_total[0]
     );
     assert!(eq_err < 1e-8, "benchmark equilibrium failed: {eq_err:e}");
     Ok(())
@@ -2897,7 +2726,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_benchmark(n_cells, max_threads)
         }
         _ => {
-            eprintln!("usage:\n  fea-worker self-test\n  fea-worker version [--json]\n  fea-worker run <job_dir> [--max-threads N] [--watch-stdin]\n  fea-worker suggest-ties <dir>\n  fea-worker bench [--cells N] [--max-threads N]");
+            eprintln!(
+                "usage:\n  fea-worker self-test\n  fea-worker version [--json]\n  fea-worker run <job_dir> [--max-threads N] [--watch-stdin]\n  fea-worker suggest-ties <dir>\n  fea-worker bench [--cells N] [--max-threads N]"
+            );
             std::process::exit(2);
         }
     }
@@ -2950,16 +2781,7 @@ mod tests {
     fn solve_reports_every_stage_in_order_and_honest_stress_fields() {
         let (out, stages) = run(&axial_bar_job());
         let (summary, field) = out.expect("axial bar solves");
-        assert_eq!(
-            stages,
-            vec![
-                WireStage::Validating,
-                WireStage::Meshing,
-                WireStage::Assembling,
-                WireStage::Solving,
-                WireStage::RecoveringStress
-            ]
-        );
+        assert_eq!(stages, vec![WireStage::Validating, WireStage::Meshing, WireStage::Assembling, WireStage::Solving, WireStage::RecoveringStress]);
         assert_eq!(summary.surface_max_von_mises_pa, f64::from(field.max_von_mises_pa()));
         assert!(summary.stress_is_nodal_averaged);
         assert_eq!(summary.worker_fingerprint, worker_info().cache_fingerprint());
@@ -3073,12 +2895,8 @@ mod tests {
         assert!(edges.iter().all(|e| !internal.contains(e)), "internal subdivision edge exported");
         // Closed surface: each perimeter segment is shared by two element faces (6 per face / 2).
         assert_eq!(edges.len(), 3 * nt / 4);
-        let tri_edges: BTreeSet<[u32; 2]> = field
-            .tri_indices
-            .iter()
-            .flat_map(|t| [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]])
-            .map(|[a, b]| [a.min(b), a.max(b)])
-            .collect();
+        let tri_edges: BTreeSet<[u32; 2]> =
+            field.tri_indices.iter().flat_map(|t| [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]]).map(|[a, b]| [a.min(b), a.max(b)]).collect();
         assert!(edges.iter().all(|e| tri_edges.contains(e)));
         assert_eq!(tri_edges.len(), edges.len() + internal.len());
     }
@@ -3089,7 +2907,8 @@ mod tests {
             "lame-jumps",
             vec![WireLoad::Pressure {
                 name: "InternalPressure".into(),
-                face_refs: Vec::new(), face_names: vec!["INNER_CYL".into()],
+                face_refs: Vec::new(),
+                face_names: vec!["INNER_CYL".into()],
                 pressure_pa: 10e6,
             }],
         );
@@ -3133,7 +2952,8 @@ mod tests {
         let mut job = axial_bar_job();
         job.loads = vec![WireLoad::ForceOnFaces {
             name: "Pull".into(),
-            face_refs: Vec::new(), face_names: vec!["NO_SUCH_FACE".into()],
+            face_refs: Vec::new(),
+            face_names: vec!["NO_SUCH_FACE".into()],
             force_n: [1.0, 0.0, 0.0],
         }];
         let wire = run(&job).0.err().map(|e| e.to_wire());
@@ -3173,7 +2993,12 @@ mod tests {
             oracles::ring_mm(10.0, 20.0, 5.0, 24, 0.0, 2.0 * std::f64::consts::PI),
             oracles::mesh(0.005),
             vec![oracles::pin("Pin", &["INNER_CYL"], Some(0.0), Some(0.0), Some(0.0))],
-            vec![WireLoad::ForceOnFaces { name: "Side".into(), face_refs: Vec::new(), face_names: vec!["OUTER_CYL".into()], force_n: [0.0, 200.0, 50.0] }],
+            vec![WireLoad::ForceOnFaces {
+                name: "Side".into(),
+                face_refs: Vec::new(),
+                face_names: vec!["OUTER_CYL".into()],
+                force_n: [0.0, 200.0, 50.0],
+            }],
         );
         let (summary, _) = run(&job).0.expect("a fully held pin solves");
         assert!(summary.equilibrium_error_rel < 1e-6, "{}", summary.equilibrium_error_rel);
@@ -3186,25 +3011,22 @@ mod tests {
         for (id, constraints, len_mm) in [
             (
                 "eighth-cube",
-                vec![
-                    oracles::symmetry("SymX", &["X_MIN"]),
-                    oracles::symmetry("SymY", &["Y_MIN"]),
-                    oracles::symmetry("SymZ", &["Z_MIN"]),
-                ],
+                vec![oracles::symmetry("SymX", &["X_MIN"]), oracles::symmetry("SymY", &["Y_MIN"]), oracles::symmetry("SymZ", &["Z_MIN"])],
                 10.0,
             ),
-            (
-                "frictionless-bar",
-                vec![oracles::frictionless("Slide", &["X_MIN", "Y_MIN", "Z_MIN"])],
-                100.0,
-            ),
+            ("frictionless-bar", vec![oracles::frictionless("Slide", &["X_MIN", "Y_MIN", "Z_MIN"])], 100.0),
         ] {
             let mut job = oracles::job(
                 id,
                 build_box_geometry_mm(len_mm, 10.0, 10.0),
                 oracles::mesh(0.006),
                 constraints,
-                vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], force_n: [1000.0, 0.0, 0.0] }],
+                vec![WireLoad::ForceOnFaces {
+                    name: "Pull".into(),
+                    face_refs: Vec::new(),
+                    face_names: vec!["X_MAX".into()],
+                    force_n: [1000.0, 0.0, 0.0],
+                }],
             );
             job.material = steel_no_poisson();
             let (r, _) = run(&job).0.expect("solves");
@@ -3217,9 +3039,8 @@ mod tests {
 
     #[test]
     fn axis_aligned_symmetry_is_the_same_as_a_roller() {
-        let pressure = || {
-            vec![WireLoad::Pressure { name: "P".into(), face_refs: Vec::new(), face_names: vec!["INNER_CYL".into()], pressure_pa: 10e6 }]
-        };
+        let pressure =
+            || vec![WireLoad::Pressure { name: "P".into(), face_refs: Vec::new(), face_names: vec!["INNER_CYL".into()], pressure_pa: 10e6 }];
         let rollers = quarter_cylinder_job("rollers", pressure());
         let mut sym = rollers.clone();
         sym.constraints[0] = oracles::symmetry("SymX", &["X_MIN"]);
@@ -3240,7 +3061,8 @@ mod tests {
             vec![oracles::fixed("Clamp", &["X_MIN"])],
             vec![WireLoad::RemoteLoad {
                 name: "Arm".into(),
-                face_refs: Vec::new(), face_names: vec!["X_MAX".into()],
+                face_refs: Vec::new(),
+                face_names: vec!["X_MAX".into()],
                 point_m: Some([0.08, 0.005, 0.005]),
                 force_n: [0.0, 0.0, -50.0],
                 moment_n_m: [0.0; 3],
@@ -3302,7 +3124,8 @@ mod tests {
         let mut job = bar();
         job.loads = vec![WireLoad::RemoteLoad {
             name: "Zero".into(),
-            face_refs: Vec::new(), face_names: vec!["X_MAX".into()],
+            face_refs: Vec::new(),
+            face_names: vec!["X_MAX".into()],
             point_m: None,
             force_n: [0.0; 3],
             moment_n_m: [0.0; 3],
@@ -3315,7 +3138,8 @@ mod tests {
         assert_eq!(code_and_hint(&job).0, WireErrorCode::InvalidInput);
         let local = |faces: &[&str], size: f64| fx_sim_wire::WireLocalMeshSize {
             name: "Local".into(),
-            face_refs: Vec::new(), face_names: faces.iter().map(|f| (*f).to_string()).collect(),
+            face_refs: Vec::new(),
+            face_names: faces.iter().map(|f| (*f).to_string()).collect(),
             target_size_m: size,
         };
         for (control, code) in [
@@ -3335,9 +3159,7 @@ mod tests {
     /// Mesh a job's geometry exactly as the backend does (no solve).
     pub(crate) fn mesh_only(job: &WireJob) -> fieldcraft_mesh::tet::QualityMesh {
         let surf_opts = SurfaceOptions { weld_distance: job.geometry.weld_distance_m, ..SurfaceOptions::default() };
-        let surface =
-            BoundarySurface::new(&job.geometry.positions_m, &job.geometry.triangles, &job.geometry.tri_face, &surf_opts)
-                .expect("surface");
+        let surface = BoundarySurface::new(&job.geometry.positions_m, &job.geometry.triangles, &job.geometry.tri_face, &surf_opts).expect("surface");
         let cdt_mesh = cdt::tetrahedralize(&surface, &CdtOptions::default()).expect("cdt");
         let analytics: Vec<Option<AnalyticSurface>> = job.geometry.faces.iter().map(|f| f.analytic.map(to_analytic)).collect();
         let qopts = QualityOptions {
@@ -3358,11 +3180,8 @@ mod tests {
             let out = &qmesh.report.output;
             assert_eq!(q.jacobian_bins.iter().sum::<usize>(), qmesh.elements.len(), "{}", job.job_id);
             // The per-element corner formula is the report's own: same minimum, same mean.
-            let sj: Vec<f64> = qmesh
-                .elements
-                .iter()
-                .map(|conn| diagnostics::corner_scaled_jacobian(&qmesh.points, conn).expect("measurable"))
-                .collect();
+            let sj: Vec<f64> =
+                qmesh.elements.iter().map(|conn| diagnostics::corner_scaled_jacobian(&qmesh.points, conn).expect("measurable")).collect();
             let min = sj.iter().copied().fold(f64::INFINITY, f64::min);
             let mean = sj.iter().sum::<f64>() / sj.len() as f64;
             assert_eq!(min, out.min_scaled_jacobian, "{}", job.job_id);

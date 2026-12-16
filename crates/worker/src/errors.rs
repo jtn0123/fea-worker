@@ -102,9 +102,7 @@ impl WorkerError {
             }
             WorkerError::Cancelled => (WireErrorCode::Cancelled, None, None, Vec::new()),
             // The step ran out of increments, or its increments became too small: a limit.
-            WorkerError::NotConverged { .. } => {
-                (WireErrorCode::LimitExceeded, Some("analysis".into()), Some(NOT_CONVERGED_HINT), Vec::new())
-            }
+            WorkerError::NotConverged { .. } => (WireErrorCode::LimitExceeded, Some("analysis".into()), Some(NOT_CONVERGED_HINT), Vec::new()),
             WorkerError::Internal(_) | WorkerError::Io(_) => (WireErrorCode::Internal, None, None, Vec::new()),
             WorkerError::Json(_) => (WireErrorCode::InvalidInput, Some("request.json".into()), None, Vec::new()),
             WorkerError::Mesh(e) => {
@@ -120,26 +118,15 @@ impl WorkerError {
                 (code, owner, hint, Vec::new())
             }
         };
-        WireError {
-            protocol_version: PROTOCOL_VERSION,
-            code,
-            message: self.to_string(),
-            owner,
-            hint: hint.map(str::to_string),
-            free_motions,
-        }
+        WireError { protocol_version: PROTOCOL_VERSION, code, message: self.to_string(), owner, hint: hint.map(str::to_string), free_motions }
     }
 }
 
-const MESH_HINT: &str =
-    "The mesher could not build valid elements; simplify tiny features or slivers, or try a different element size.";
-const LIMIT_HINT: &str =
-    "The model is too large for the current limits; use a larger element size, linear elements, or raise the limit.";
-const FACTOR_HINT: &str =
-    "The solver needs more memory than allowed; use a larger element size or raise max_factor_entries in the study limits.";
+const MESH_HINT: &str = "The mesher could not build valid elements; simplify tiny features or slivers, or try a different element size.";
+const LIMIT_HINT: &str = "The model is too large for the current limits; use a larger element size, linear elements, or raise the limit.";
+const FACTOR_HINT: &str = "The solver needs more memory than allowed; use a larger element size or raise max_factor_entries in the study limits.";
 /// What to try when a nonlinear static step does not converge.
-pub const NOT_CONVERGED_HINT: &str =
-    "Try smaller initial_increment, enable line_search, or check contact/support constraints";
+pub const NOT_CONVERGED_HINT: &str = "Try smaller initial_increment, enable line_search, or check contact/support constraints";
 const SINGULAR_HINT: &str = "Part of the model can move without straining: add supports, or join bodies that are not connected.";
 
 fn mesh_code(e: &fieldcraft_mesh::Error) -> (WireErrorCode, Option<&'static str>) {
@@ -216,9 +203,7 @@ mod tests {
 
     #[test]
     fn singular_pivot_names_its_node() {
-        let e = WorkerError::Solver(fieldcraft_solver::Error::Singular(
-            "the stiffness is singular at node 42 in X: the model can move".into(),
-        ));
+        let e = WorkerError::Solver(fieldcraft_solver::Error::Singular("the stiffness is singular at node 42 in X: the model can move".into()));
         let w = e.to_wire();
         assert_eq!(w.code, WireErrorCode::SingularMatrix);
         assert_eq!(w.owner.as_deref(), Some("node 42"));

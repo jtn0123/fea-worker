@@ -27,16 +27,16 @@ use std::time::Instant;
 
 use fieldcraft_solver::{FrequencyOptions, PsdDamping, PsdInput, PsdInterpolation, solve_frequency, solve_psd};
 use fx_sim_wire::{
-    FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireJob, WirePsdSummary, WireResultSummary, WireStage,
-    WireSurfaceField, WireVolumeField,
+    FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireJob, WirePsdSummary, WireResultSummary, WireStage, WireSurfaceField,
+    WireVolumeField,
 };
 
 use crate::assembly::{Assembly, BodyLayout};
 use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult};
 use crate::{
-    Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_constraints, build_box_geometry_mm, count_body_summaries, diagnostics,
-    label_index, modal, scalar_field, solver_limits, surface_tie_warnings, validate_common, vec3_norm, volume_field, vtu, worker_info,
+    Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_constraints, build_box_geometry_mm, count_body_summaries, diagnostics, label_index,
+    modal, scalar_field, solver_limits, surface_tie_warnings, validate_common, vec3_norm, volume_field, vtu, worker_info,
 };
 
 /// Name of the FieldCraft frequency step of a random vibration study.
@@ -150,22 +150,30 @@ pub fn validate_table(table: &[[f64; 2]]) -> Result<(), WorkerError> {
     let owner = Some("analysis");
     let hint = "Give the base PSD as [frequency Hz, density g²/Hz] pairs in increasing frequency, such as [[20, 0.01], [2000, 0.01]].";
     if !(2..=MAX_PSD_POINTS).contains(&table.len()) {
-        return Err(WorkerError::invalid_hint(
-            owner,
-            format!("the PSD table needs 2 to {MAX_PSD_POINTS} breakpoints, got {}", table.len()),
-            hint,
-        ));
+        return Err(WorkerError::invalid_hint(owner, format!("the PSD table needs 2 to {MAX_PSD_POINTS} breakpoints, got {}", table.len()), hint));
     }
     let mut previous: Option<f64> = None;
     for (k, &[f, psd]) in table.iter().enumerate() {
         if !(f.is_finite() && f >= 0.0) {
-            return Err(WorkerError::invalid_hint(owner, format!("PSD breakpoint {} has frequency {f}; it must be a finite number >= 0 Hz", k + 1), hint));
+            return Err(WorkerError::invalid_hint(
+                owner,
+                format!("PSD breakpoint {} has frequency {f}; it must be a finite number >= 0 Hz", k + 1),
+                hint,
+            ));
         }
         if !(psd.is_finite() && psd >= 0.0) {
-            return Err(WorkerError::invalid_hint(owner, format!("PSD breakpoint {} has density {psd}; it must be a finite number >= 0 g²/Hz", k + 1), hint));
+            return Err(WorkerError::invalid_hint(
+                owner,
+                format!("PSD breakpoint {} has density {psd}; it must be a finite number >= 0 g²/Hz", k + 1),
+                hint,
+            ));
         }
         if previous.is_some_and(|p| f <= p) {
-            return Err(WorkerError::invalid_hint(owner, format!("the PSD frequencies must strictly increase (breakpoint {} at {f} Hz)", k + 1), hint));
+            return Err(WorkerError::invalid_hint(
+                owner,
+                format!("the PSD frequencies must strictly increase (breakpoint {} at {f} Hz)", k + 1),
+                hint,
+            ));
         }
         previous = Some(f);
     }
@@ -179,11 +187,7 @@ pub fn validate_table(table: &[[f64; 2]]) -> Result<(), WorkerError> {
 /// (in `labels` order), zero where the solve has none.
 fn per_mesh_node<T: Copy + Default>(n: usize, labels: &[u32], per_label: &[T]) -> Vec<T> {
     let index = label_index(labels);
-    (0..n)
-        .map(|i| {
-            u32::try_from(i + 1).ok().and_then(|l| index.get(&l)).and_then(|&k| per_label.get(k)).copied().unwrap_or_default()
-        })
-        .collect()
+    (0..n).map(|i| u32::try_from(i + 1).ok().and_then(|l| index.get(&l)).and_then(|&k| per_label.get(k)).copied().unwrap_or_default()).collect()
 }
 
 /// The smallest `yield / σ` over the bodies with a yield stress, `σ` the largest of `von_mises`
@@ -235,9 +239,7 @@ pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'
     progress(WireStage::Solving, "Extracting natural frequencies", 0.5);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
-    let freq = fieldcraft_parallel::with_threads(threads, || {
-        solve_frequency(&model, Some(PSD_STEP), &FrequencyOptions::default(), &limits)
-    })?;
+    let freq = fieldcraft_parallel::with_threads(threads, || solve_frequency(&model, Some(PSD_STEP), &FrequencyOptions::default(), &limits))?;
     warnings.extend(freq.warnings.iter().cloned());
     surface_tie_warnings(&mut warnings, &tie_names);
     progress(WireStage::Solving, "Superposing the modes under the base PSD", 0.7);

@@ -24,10 +24,7 @@
 
 use std::path::Path;
 
-use fx_sim_wire::{
-    PROTOCOL_VERSION, WireAnalyticSurface, WireBody, WireFaceRef, WireSuggestTiesRequest, WireSuggestTiesResponse,
-    WireTieSuggestion,
-};
+use fx_sim_wire::{PROTOCOL_VERSION, WireAnalyticSurface, WireBody, WireFaceRef, WireSuggestTiesRequest, WireSuggestTiesResponse, WireTieSuggestion};
 
 use crate::errors::WorkerError;
 use crate::supports::{cross, dot, sub};
@@ -173,9 +170,7 @@ impl Tri {
 fn surface_distance(s: &WireAnalyticSurface, q: [f64; 3]) -> Option<f64> {
     match *s {
         WireAnalyticSurface::Plane { point_m, normal } => unit(normal).map(|n| dot(sub(q, point_m), n).abs()),
-        WireAnalyticSurface::Cylinder { origin_m, axis, radius_m } => {
-            unit(axis).map(|a| (radial(sub(q, origin_m), a).1 - radius_m).abs())
-        }
+        WireAnalyticSurface::Cylinder { origin_m, axis, radius_m } => unit(axis).map(|a| (radial(sub(q, origin_m), a).1 - radius_m).abs()),
         WireAnalyticSurface::Sphere { center_m, radius_m } => Some((norm(sub(q, center_m)) - radius_m).abs()),
         WireAnalyticSurface::Cone { apex_m, axis, half_angle_rad } => unit(axis).map(|a| {
             // Distance from the cone's generator line in the meridian plane of `q`.
@@ -226,10 +221,7 @@ fn centroid(p: &[[f64; 3]; 3]) -> [f64; 3] {
 fn faces_of(body: &WireBody) -> Result<Vec<FaceData<'_>>, WorkerError> {
     let g = &body.geometry;
     if g.tri_face.len() != g.triangles.len() {
-        return Err(WorkerError::invalid(
-            Some(&body.id),
-            format!("{} triangles but {} triangle face tags", g.triangles.len(), g.tri_face.len()),
-        ));
+        return Err(WorkerError::invalid(Some(&body.id), format!("{} triangles but {} triangle face tags", g.triangles.len(), g.tri_face.len())));
     }
     let mut faces: Vec<FaceData<'_>> = g
         .faces
@@ -247,13 +239,14 @@ fn faces_of(body: &WireBody) -> Result<Vec<FaceData<'_>>, WorkerError> {
         .collect();
     for (t, &fid) in g.triangles.iter().zip(&g.tri_face) {
         let vertex = |i: u32| -> Result<[f64; 3], WorkerError> {
-            g.positions_m.get(i as usize).copied().filter(|p| p.iter().all(|c| c.is_finite())).ok_or_else(|| {
-                WorkerError::invalid(Some(&body.id), format!("triangle vertex {i} is missing or not a finite point"))
-            })
+            g.positions_m
+                .get(i as usize)
+                .copied()
+                .filter(|p| p.iter().all(|c| c.is_finite()))
+                .ok_or_else(|| WorkerError::invalid(Some(&body.id), format!("triangle vertex {i} is missing or not a finite point")))
         };
-        let face = faces.get_mut(fid as usize).ok_or_else(|| {
-            WorkerError::invalid(Some(&body.id), format!("triangle face tag {fid} names no face"))
-        })?;
+        let face =
+            faces.get_mut(fid as usize).ok_or_else(|| WorkerError::invalid(Some(&body.id), format!("triangle face tag {fid} names no face")))?;
         let tri = Tri::new([vertex(t[0])?, vertex(t[1])?, vertex(t[2])?]);
         for k in 0..3 {
             face.lo[k] = face.lo[k].min(tri.lo[k]);
@@ -322,10 +315,7 @@ fn analytic_gap(a: &FaceData<'_>, b: &FaceData<'_>, tol: f64) -> Option<Option<f
             let opposite = curved_side(a, ca, None) * curved_side(b, cb, None) < 0.0;
             (centre_distance <= tol && dr <= tol && opposite).then_some(dr + centre_distance)
         }
-        (
-            S::Cone { apex_m: pa, axis: aa, half_angle_rad: ha },
-            S::Cone { apex_m: pb, axis: ab, half_angle_rad: hb },
-        ) => {
+        (S::Cone { apex_m: pa, axis: aa, half_angle_rad: ha }, S::Cone { apex_m: pb, axis: ab, half_angle_rad: hb }) => {
             let (Some(aa), Some(ab)) = (unit(aa), unit(ab)) else { return Some(None) };
             if dot(aa, ab) < 1.0 - PARALLEL_EPS {
                 return Some(None);
@@ -487,9 +477,8 @@ pub fn suggest_ties_command(args: &[String]) -> ! {
         Ok(_) => std::process::exit(0),
         Err(e) => {
             let wire = e.to_wire();
-            let written = serde_json::to_vec_pretty(&wire)
-                .map_err(std::io::Error::other)
-                .and_then(|bytes| write_atomic(&dir.join(ERROR_FILE), &bytes));
+            let written =
+                serde_json::to_vec_pretty(&wire).map_err(std::io::Error::other).and_then(|bytes| write_atomic(&dir.join(ERROR_FILE), &bytes));
             if let Err(w) = written {
                 eprintln!("fea-worker: could not write {ERROR_FILE}: {w}");
             }
@@ -562,11 +551,7 @@ mod tests {
             mesh: None,
             shell: None,
         };
-        let req = WireSuggestTiesRequest {
-            protocol_version: PROTOCOL_VERSION,
-            bodies: vec![block("Cube", [0.0, 0.0, 0.0]), big],
-            tolerance_m: 1e-4,
-        };
+        let req = WireSuggestTiesRequest { protocol_version: PROTOCOL_VERSION, bodies: vec![block("Cube", [0.0, 0.0, 0.0]), big], tolerance_m: 1e-4 };
         let res = suggest_ties(&req).expect("suggest");
         assert_eq!(res.suggestions.len(), 1, "{res:#?}");
         let s = &res.suggestions[0];
@@ -583,10 +568,7 @@ mod tests {
         let body = |id: &str, geometry| WireBody { id: id.into(), geometry, material: steel(), mesh: None, shell: None };
         let req = WireSuggestTiesRequest {
             protocol_version: PROTOCOL_VERSION,
-            bodies: vec![
-                body("Shaft", solid_cylinder_mm(5.0, 10.0, 48)),
-                body("Hub", ring_mm(5.0, 10.0, 10.0, 48, 0.0, 2.0 * std::f64::consts::PI)),
-            ],
+            bodies: vec![body("Shaft", solid_cylinder_mm(5.0, 10.0, 48)), body("Hub", ring_mm(5.0, 10.0, 10.0, 48, 0.0, 2.0 * std::f64::consts::PI))],
             tolerance_m: 1e-4,
         };
         let res = suggest_ties(&req).expect("suggest");

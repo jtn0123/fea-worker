@@ -23,35 +23,27 @@
 //! The surface field (`FXSF` v2) is the shell mesh itself, with the static frame's eight fields
 //! (or one frame per mode of a modal study).
 
-#![deny(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::unimplemented,
-    clippy::todo,
-    clippy::unreachable
-)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use fieldcraft_model::{
-    BoundaryCondition, Distribution, Elastic, ElementKind, Formulation, Load, Material, Model, Procedure, Section, SectionKind, Set,
-    Step, Target,
+    BoundaryCondition, Distribution, Elastic, ElementKind, Formulation, Load, Material, Model, Procedure, Section, SectionKind, Set, Step, Target,
 };
 use fieldcraft_solver::{FrequencyOptions, solve_frequency, solve_static};
 use fx_sim_wire::{
-    FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireConstraint, WireGeometry, WireJob, WireLoad,
-    WireResultSummary, WireShellSection, WireStage, WireSurfaceField,
+    FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireConstraint, WireGeometry, WireJob, WireLoad, WireResultSummary,
+    WireShellSection, WireStage, WireSurfaceField,
 };
 
 use crate::assembly::Assembly;
 use crate::errors::WorkerError;
 use crate::supports::{cross, dot, sub};
 use crate::{
-    MODAL_STEP, ProgressSink, STATIC_STEP, SolveOutput, analysis_name, label_index, modal, sanitize_fc_name, scalar_field,
-    solver_limits, validate_common, vec3_norm, worker_info,
+    MODAL_STEP, ProgressSink, STATIC_STEP, SolveOutput, analysis_name, label_index, modal, sanitize_fc_name, scalar_field, solver_limits,
+    validate_common, vec3_norm, worker_info,
 };
 
 /// Integration points through the shell's thickness.
@@ -244,7 +236,8 @@ impl ShellMesh {
                     *slot = s;
                     continue;
                 }
-                let p = g.positions_m.get(v as usize).copied().ok_or_else(|| WorkerError::invalid(Some(OWNER), "a triangle indexes a missing vertex"))?;
+                let p =
+                    g.positions_m.get(v as usize).copied().ok_or_else(|| WorkerError::invalid(Some(OWNER), "a triangle indexes a missing vertex"))?;
                 let c = cell(p);
                 let mut found: Option<u32> = None;
                 for dx in -1..=1 {
@@ -414,10 +407,13 @@ impl ShellMesh {
     }
 
     pub fn total_area(&self) -> f64 {
-        self.tris.iter().map(|&t| {
-            let [a, b, c] = self.corners(t);
-            vec3_norm(area_vector(a, b, c))
-        }).sum()
+        self.tris
+            .iter()
+            .map(|&t| {
+                let [a, b, c] = self.corners(t);
+                vec3_norm(area_vector(a, b, c))
+            })
+            .sum()
     }
 
     pub fn min_quality(&self) -> f64 {
@@ -513,20 +509,14 @@ impl FaceLocator<'_> {
         }
         let nodes: BTreeSet<u32> = distance.iter().filter(|(_, d)| *d <= d_min + self.eps).map(|(i, _)| *i).collect();
         let on = |i: u32| nodes.contains(&i);
-        let face_tris: Vec<usize> =
-            self.mesh.tris.iter().enumerate().filter(|(_, t)| t.iter().all(|&i| on(i))).map(|(k, _)| k).collect();
+        let face_tris: Vec<usize> = self.mesh.tris.iter().enumerate().filter(|(_, t)| t.iter().all(|&i| on(i))).map(|(k, _)| k).collect();
         let edges: Vec<(u32, u32)> = if face_tris.is_empty() {
             self.mesh.edges().into_iter().filter(|e| on(e[0]) && on(e[1])).map(|e| (e[0], e[1])).collect()
         } else {
             Vec::new()
         };
         let n = vec3_norm(normal);
-        Ok(FaceNodes {
-            nodes: nodes.into_iter().collect(),
-            tris: face_tris,
-            edges,
-            normal: if n > 0.0 { scale(normal, 1.0 / n) } else { [0.0; 3] },
-        })
+        Ok(FaceNodes { nodes: nodes.into_iter().collect(), tris: face_tris, edges, normal: if n > 0.0 { scale(normal, 1.0 / n) } else { [0.0; 3] } })
     }
 }
 
@@ -628,8 +618,7 @@ fn build_model(job: &WireJob, sh: &WireShellSection, progress: ProgressSink<'_>)
     let fids: BTreeSet<u32> = if sh.face_names.is_empty() {
         (0..g.faces.len()).filter_map(|f| u32::try_from(f).ok()).collect()
     } else {
-        let refs: Vec<fx_sim_wire::WireFaceRef> =
-            sh.face_names.iter().map(|n| fx_sim_wire::WireFaceRef { body: 0, face: n.clone() }).collect();
+        let refs: Vec<fx_sim_wire::WireFaceRef> = sh.face_names.iter().map(|n| fx_sim_wire::WireFaceRef { body: 0, face: n.clone() }).collect();
         asm.resolve(OWNER, &refs)?.into_iter().collect()
     };
 
@@ -701,10 +690,9 @@ fn build_model(job: &WireJob, sh: &WireShellSection, progress: ProgressSink<'_>)
         let bc = match c {
             // A fixed face clamps the shell: translations and rotations.
             WireConstraint::Fixed { .. } => BoundaryCondition::Displacement { target, values: [Some(0.0); 6] },
-            WireConstraint::Displacement { values_m, .. } => BoundaryCondition::Displacement {
-                target,
-                values: [values_m[0], values_m[1], values_m[2], None, None, None],
-            },
+            WireConstraint::Displacement { values_m, .. } => {
+                BoundaryCondition::Displacement { target, values: [values_m[0], values_m[1], values_m[2], None, None, None] }
+            }
             WireConstraint::Symmetry { normal, .. } => {
                 let fids: Vec<u32> = faces.iter().map(|(f, _)| *f).collect();
                 let n = crate::supports::symmetry_normal(g, name, &fids, *normal)?;
@@ -808,7 +796,15 @@ pub fn solve_shell_job(job: &WireJob, progress: ProgressSink<'_>) -> Result<Solv
 }
 
 /// The summary fields every shell study shares.
-fn base_summary(job: &WireJob, sh: &WireShellSection, mesh: &ShellMesh, stats: &fieldcraft_solver::Stats, warnings: Vec<String>, mesh_elapsed_ms: u64, solve_elapsed_ms: u64) -> WireResultSummary {
+fn base_summary(
+    job: &WireJob,
+    sh: &WireShellSection,
+    mesh: &ShellMesh,
+    stats: &fieldcraft_solver::Stats,
+    warnings: Vec<String>,
+    mesh_elapsed_ms: u64,
+    solve_elapsed_ms: u64,
+) -> WireResultSummary {
     WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
         job_id: job.job_id.clone(),
@@ -1070,13 +1066,8 @@ pub fn shell_cantilever_oracle() -> crate::oracles::OracleResult<Vec<crate::orac
 fn tip_mean(field: &WireSurfaceField, name: &str) -> crate::oracles::OracleResult<f64> {
     let f = field.field(0, name).ok_or_else(|| format!("no {name} field"))?;
     let (l, _, _) = PLATE;
-    let at_tip: Vec<f64> = field
-        .positions_m
-        .iter()
-        .zip(&f.values)
-        .filter(|(p, _)| (f64::from(p[0]) - l).abs() < 1e-7)
-        .map(|(_, v)| f64::from(*v))
-        .collect();
+    let at_tip: Vec<f64> =
+        field.positions_m.iter().zip(&f.values).filter(|(p, _)| (f64::from(p[0]) - l).abs() < 1e-7).map(|(_, v)| f64::from(*v)).collect();
     if at_tip.is_empty() {
         return Err("no shell node at the tip".into());
     }
@@ -1148,7 +1139,7 @@ mod tests {
         }
         g.triangles[11] = [base, base + 1, base + 2];
         let fids: BTreeSet<u32> = [5].into_iter().collect();
-        let mesh = ShellMesh::welded(&g, &fids, 1e-9, ).expect("welded");
+        let mesh = ShellMesh::welded(&g, &fids, 1e-9).expect("welded");
         assert_eq!(mesh.points.len(), 4);
         assert_eq!(mesh.tris.len(), 2);
     }
@@ -1243,9 +1234,19 @@ mod tests {
             ("frictionless", with(&|j| j.constraints = vec![crate::oracles::frictionless("F", &["X_MIN"])])),
             ("zero size", with(&|j| j.mesh.target_size_m = Some(0.0))),
             ("element cap", with(&|j| j.mesh.max_tets = 10)),
-            ("remote load", with(&|j| j.loads = vec![WireLoad::RemoteLoad {
-                name: "R".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], point_m: None, force_n: [0.0, 0.0, 1.0], moment_n_m: [0.0; 3],
-            }])),
+            (
+                "remote load",
+                with(&|j| {
+                    j.loads = vec![WireLoad::RemoteLoad {
+                        name: "R".into(),
+                        face_refs: Vec::new(),
+                        face_names: vec!["X_MAX".into()],
+                        point_m: None,
+                        force_n: [0.0, 0.0, 1.0],
+                        moment_n_m: [0.0; 3],
+                    }]
+                }),
+            ),
         ];
         for (what, job) in cases {
             let err = solve(&job).err().unwrap_or_else(|| panic!("{what} must be refused"));

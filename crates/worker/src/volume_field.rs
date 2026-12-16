@@ -10,14 +10,7 @@
 //! The field is skipped (with a warning) when the corner nodes or elements exceed
 //! [`MAX_VOLUME_NODES`] / [`MAX_VOLUME_TETS`].
 
-#![deny(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::unimplemented,
-    clippy::todo,
-    clippy::unreachable
-)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -82,16 +75,8 @@ impl CornerLayout {
 pub fn build(qmesh: &QualityMesh, displacements: &[[f64; 3]], fields: &[(&str, &[f64])]) -> Result<WireVolumeField, String> {
     let layout = CornerLayout::new(qmesh)?;
     let at = |n: u32| n as usize;
-    let positions_m = layout
-        .mesh_node
-        .iter()
-        .map(|&n| qmesh.points.get(at(n)).copied().unwrap_or_default().map(|c| c as f32))
-        .collect();
-    let displacements_m = layout
-        .mesh_node
-        .iter()
-        .map(|&n| displacements.get(at(n)).copied().unwrap_or_default().map(|c| c as f32))
-        .collect();
+    let positions_m = layout.mesh_node.iter().map(|&n| qmesh.points.get(at(n)).copied().unwrap_or_default().map(|c| c as f32)).collect();
+    let displacements_m = layout.mesh_node.iter().map(|&n| displacements.get(at(n)).copied().unwrap_or_default().map(|c| c as f32)).collect();
     let fields = fields
         .iter()
         .map(|(name, values)| WireVolumeScalar {
@@ -114,8 +99,7 @@ impl NodalStatic {
     pub fn new(nodes: usize, res: &fieldcraft_solver::StaticResult) -> Self {
         let index = label_index(&res.nodes);
         let at = |i: usize| u32::try_from(i + 1).ok().and_then(|label| index.get(&label)).copied();
-        let displacement: Vec<[f64; 3]> =
-            (0..nodes).map(|i| at(i).and_then(|k| res.displacement.get(k)).copied().unwrap_or_default()).collect();
+        let displacement: Vec<[f64; 3]> = (0..nodes).map(|i| at(i).and_then(|k| res.displacement.get(k)).copied().unwrap_or_default()).collect();
         let von_mises = (0..nodes).map(|i| at(i).and_then(|k| res.von_mises.get(k)).copied().unwrap_or(0.0)).collect();
         let disp_mag = displacement.iter().map(|u| vec3_norm(*u)).collect();
         NodalStatic { displacement, von_mises, disp_mag }
@@ -160,19 +144,13 @@ pub fn volume_field_oracle() -> crate::oracles::OracleResult<Vec<crate::oracles:
     let bad_corners = decoded.tet_corners.iter().flatten().filter(|&&i| i as usize >= n).count();
     let vm = decoded.field(VON_MISES).ok_or("no von Mises field")?;
     let inside = |p: &[f32; 3]| p.iter().zip([0.1f32, 0.01, 0.01]).all(|(&c, hi)| c > 1e-4 && c < hi - 1e-4);
-    let interior: Vec<f64> =
-        decoded.positions_m.iter().zip(&vm.values).filter(|(p, _)| inside(p)).map(|(_, v)| f64::from(*v)).collect();
+    let interior: Vec<f64> = decoded.positions_m.iter().zip(&vm.values).filter(|(p, _)| inside(p)).map(|(_, v)| f64::from(*v)).collect();
     if interior.is_empty() {
         return Err("the bar mesh has no interior vertices".into());
     }
     let worst = interior.iter().map(|v| (v - 10e6).abs()).fold(0.0, f64::max);
-    let tip: Vec<f64> = decoded
-        .positions_m
-        .iter()
-        .zip(&decoded.displacements_m)
-        .filter(|(p, _)| (p[0] - 0.1).abs() < 1e-6)
-        .map(|(_, u)| f64::from(u[0]))
-        .collect();
+    let tip: Vec<f64> =
+        decoded.positions_m.iter().zip(&decoded.displacements_m).filter(|(p, _)| (p[0] - 0.1).abs() < 1e-6).map(|(_, u)| f64::from(u[0])).collect();
     let tip_mean = if tip.is_empty() { 0.0 } else { tip.iter().sum::<f64>() / tip.len() as f64 };
     Ok(vec![
         Check::new("FXVF round-trips (decoded == written)", f64::from(u8::from(decoded == field)), 1.0, 0.0),

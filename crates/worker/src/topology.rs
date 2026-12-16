@@ -48,14 +48,7 @@
 //! (the density-scaled stress `s_e σ⁰`), the `FXVF` section-cut field of the final design with the
 //! same fields, and optionally the volume VTU with `Density` point and `Density_elem` cell data.
 
-#![deny(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::unimplemented,
-    clippy::todo,
-    clippy::unreachable
-)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -76,8 +69,8 @@ use fx_sim_wire::{
 use crate::assembly::Assembly;
 use crate::errors::WorkerError;
 use crate::{
-    Prepared, ProgressSink, STATIC_STEP, SolveOutput, SurfaceMesh, Timing, active_constraints, active_loads, scalar_field,
-    solver_limits, static_frame, static_results, supports, validate_job, volume_field, vtu,
+    Prepared, ProgressSink, STATIC_STEP, SolveOutput, SurfaceMesh, Timing, active_constraints, active_loads, scalar_field, solver_limits,
+    static_frame, static_results, supports, validate_job, volume_field, vtu,
 };
 
 /// Owner of the study's errors.
@@ -156,10 +149,7 @@ impl TopologySettings {
             );
         }
         if !(self.penalty.is_finite() && (1.0..=5.0).contains(&self.penalty)) {
-            return bad(
-                format!("the SIMP penalty must lie in [1, 5], got {}", self.penalty),
-                "Use a penalty of 3, the usual choice.",
-            );
+            return bad(format!("the SIMP penalty must lie in [1, 5], got {}", self.penalty), "Use a penalty of 3, the usual choice.");
         }
         if !(self.filter_radius_m.is_finite() && self.filter_radius_m >= 0.0) {
             return bad(
@@ -168,10 +158,7 @@ impl TopologySettings {
             );
         }
         if !(1..=100).contains(&self.max_iterations) {
-            return bad(
-                format!("the iteration limit must lie in 1..=100, got {}", self.max_iterations),
-                "Use 25 iterations, the default.",
-            );
+            return bad(format!("the iteration limit must lie in 1..=100, got {}", self.max_iterations), "Use 25 iterations, the default.");
         }
         if !(self.min_member_thickness_m.is_finite() && self.min_member_thickness_m >= 0.0) {
             return bad(
@@ -190,7 +177,11 @@ impl TopologySettings {
             return Ok(());
         }
         let mut extents = [0, 1, 2].map(|a| {
-            let (lo, hi) = positions_m.iter().filter_map(|p| p.get(a).copied()).filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
+            let (lo, hi) = positions_m
+                .iter()
+                .filter_map(|p| p.get(a).copied())
+                .filter(|x| x.is_finite())
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
             if hi >= lo { hi - lo } else { 0.0 }
         });
         extents.sort_by(f64::total_cmp);
@@ -348,11 +339,9 @@ fn limit(message: String) -> WorkerError {
 
 fn factor_error(e: FactorError) -> WorkerError {
     match e {
-        FactorError::NotPositiveDefinite { .. } | FactorError::Singular { .. } => {
-            WorkerError::Solver(fieldcraft_solver::Error::Singular(
-                "the stiffness matrix of the design is singular; check that the supports hold the part".into(),
-            ))
-        }
+        FactorError::NotPositiveDefinite { .. } | FactorError::Singular { .. } => WorkerError::Solver(fieldcraft_solver::Error::Singular(
+            "the stiffness matrix of the design is singular; check that the supports hold the part".into(),
+        )),
         FactorError::TooLarge { entries, limit: max } => {
             limit(format!("the factorization needs {entries} entries; the limit is {max} entries (refine less or raise max_factor_entries)"))
         }
@@ -459,14 +448,7 @@ fn bc_region_slots(job: &WireJob, qmesh: &QualityMesh, mesh: &Mesh) -> Result<Ve
 
 /// Per design element: `true` when one of its nodes is in `slots` (see [`bc_region_slots`]).
 fn passive_elements(mesh: &Mesh, elements: &[DesignElement], slots: &[bool]) -> Vec<bool> {
-    elements
-        .iter()
-        .map(|e| {
-            mesh.elements
-                .get(e.index)
-                .is_some_and(|el| el.nodes.iter().any(|&n| slots.get(n).copied().unwrap_or(false)))
-        })
-        .collect()
+    elements.iter().map(|e| mesh.elements.get(e.index).is_some_and(|el| el.nodes.iter().any(|&n| slots.get(n).copied().unwrap_or(false)))).collect()
 }
 
 /// The free equations in nested-dissection order and the reduced matrix pattern (both triangles,
@@ -540,12 +522,7 @@ fn design_elements(mesh: &Mesh, reduced: &Reduced) -> Result<Vec<DesignElement>,
             return NOT_FREE;
         }
         let (a, b) = (pattern.ptr.get(ei).copied().unwrap_or(0), pattern.ptr.get(ei + 1).copied().unwrap_or(0));
-        pattern
-            .idx
-            .get(a..b)
-            .and_then(|cols| cols.binary_search(&ej).ok())
-            .and_then(|k| u32::try_from(a + k).ok())
-            .unwrap_or(NOT_FREE)
+        pattern.idx.get(a..b).and_then(|cols| cols.binary_search(&ej).ok()).and_then(|k| u32::try_from(a + k).ok()).unwrap_or(NOT_FREE)
     };
     const KINDS: [DofKind; 3] = [DofKind::Ux, DofKind::Uy, DofKind::Uz];
     let built = fieldcraft_parallel::map_grained(mesh.elements.len(), GRAIN, |index| -> Result<DesignElement, WorkerError> {
@@ -771,9 +748,7 @@ impl Filter {
         });
         let pairs: usize = lists.iter().map(Vec::len).sum();
         if pairs > MAX_FILTER_PAIRS {
-            return Err(limit(format!(
-                "the sensitivity filter links {pairs} element pairs (limit {MAX_FILTER_PAIRS}); use a smaller filter radius"
-            )));
+            return Err(limit(format!("the sensitivity filter links {pairs} element pairs (limit {MAX_FILTER_PAIRS}); use a smaller filter radius")));
         }
         let mut f = Filter { ptr: Vec::with_capacity(elements.len() + 1), idx: Vec::with_capacity(pairs), weight: Vec::with_capacity(pairs) };
         f.ptr.push(0);
@@ -793,11 +768,7 @@ impl Filter {
             let (a, b) = (self.ptr.get(e).copied().unwrap_or(0), self.ptr.get(e + 1).copied().unwrap_or(0));
             let (mut num, mut den) = (0.0, 0.0);
             for (&j, &w) in self.idx.get(a..b).unwrap_or_default().iter().zip(self.weight.get(a..b).unwrap_or_default()) {
-                let (rj, dj, vj) = (
-                    rho.get(j).copied().unwrap_or(0.0),
-                    dc.get(j).copied().unwrap_or(0.0),
-                    elements.get(j).map_or(1.0, |o| o.volume),
-                );
+                let (rj, dj, vj) = (rho.get(j).copied().unwrap_or(0.0), dc.get(j).copied().unwrap_or(0.0), elements.get(j).map_or(1.0, |o| o.volume));
                 num += w * rj * dj / vj;
                 den += w;
             }
@@ -1024,11 +995,8 @@ impl<'a> DesignMap<'a> {
             }
             let idx = f.idx.get(a..b).unwrap_or_default();
             let w = f.weight.get(a..b).unwrap_or_default();
-            let sum: f64 = idx
-                .iter()
-                .zip(w)
-                .map(|(&j, &w)| w * self.elements.get(j).map_or(0.0, |o| o.volume) * x.get(j).copied().unwrap_or(0.0))
-                .sum();
+            let sum: f64 =
+                idx.iter().zip(w).map(|(&j, &w)| w * self.elements.get(j).map_or(0.0, |o| o.volume) * x.get(j).copied().unwrap_or(0.0)).sum();
             sum / n
         });
         match &self.restrict.mirror {
@@ -1044,12 +1012,8 @@ impl<'a> DesignMap<'a> {
 
     /// `∂f/∂x` from `g = ∂f/∂ρ̄` at the filtered densities `rt`.
     fn backward(&self, rt: &[f64], beta: f64, g: &[f64]) -> Vec<f64> {
-        let through_projection: Vec<f64> = g
-            .iter()
-            .zip(rt)
-            .enumerate()
-            .map(|(e, (&ge, &r))| if self.passive(e) { 0.0 } else { ge * project_slope(r, beta) })
-            .collect();
+        let through_projection: Vec<f64> =
+            g.iter().zip(rt).enumerate().map(|(e, (&ge, &r))| if self.passive(e) { 0.0 } else { ge * project_slope(r, beta) }).collect();
         // The mirror averaging `y_e = Σ_g V_k x_k / Σ_g V_k` has the transpose
         // `(Sᵀ y)_k = V_k Σ_g y / Σ_g V`: the extensive form of [`symmetrize`].
         let through_mirror = match &self.restrict.mirror {
@@ -1195,7 +1159,9 @@ impl NodeFilter {
         });
         let pairs: usize = lists.iter().map(Vec::len).sum();
         if pairs > MAX_FILTER_PAIRS {
-            return Err(limit(format!("the nodal density filter links {pairs} node–element pairs (limit {MAX_FILTER_PAIRS}); use a smaller filter radius")));
+            return Err(limit(format!(
+                "the nodal density filter links {pairs} node–element pairs (limit {MAX_FILTER_PAIRS}); use a smaller filter radius"
+            )));
         }
         let mut f = NodeFilter { ptr: Vec::with_capacity(points.len() + 1), idx: Vec::with_capacity(pairs), weight: Vec::with_capacity(pairs), held };
         f.ptr.push(0);
@@ -1225,11 +1191,8 @@ impl NodeFilter {
             }
             if den > 0.0 { num / den } else { unproject(fallback.get(i).copied().unwrap_or(0.0), beta) }
         });
-        let projected = filtered
-            .iter()
-            .enumerate()
-            .map(|(i, &r)| if self.held.get(i).copied().unwrap_or(false) { 1.0 } else { project(r, beta) })
-            .collect();
+        let projected =
+            filtered.iter().enumerate().map(|(i, &r)| if self.held.get(i).copied().unwrap_or(false) { 1.0 } else { project(r, beta) }).collect();
         (projected, filtered)
     }
 }
@@ -1297,9 +1260,8 @@ fn design_result(
             // Internal forces s K⁰ u of the element, for the reactions.
             let n = de.dofs.len();
             let uv: Vec<f64> = de.dofs.iter().map(|&d| u.get(d).copied().unwrap_or(0.0)).collect();
-            let forces: Vec<f64> = (0..n)
-                .map(|a| s * de.ke.get(a * n..(a + 1) * n).unwrap_or_default().iter().zip(&uv).map(|(k, x)| k * x).sum::<f64>())
-                .collect();
+            let forces: Vec<f64> =
+                (0..n).map(|a| s * de.ke.get(a * n..(a + 1) * n).unwrap_or_default().iter().zip(&uv).map(|(k, x)| k * x).sum::<f64>()).collect();
             Ok((points, kernel.ty(), kernel.rule(), forces))
         })
     });
@@ -1336,8 +1298,7 @@ fn design_result(
         element_stress.push(ElementStress { label: e.label, kind: e.kind, points, nodal, plastic_strain: Vec::new() });
     }
     element_stress.sort_by_key(|e| e.label);
-    let stress: Vec<[f64; 6]> =
-        sum.iter().zip(&count).map(|(s, c)| s.map(|v| if *c > 0 { v / f64::from(*c) } else { 0.0 })).collect();
+    let stress: Vec<[f64; 6]> = sum.iter().zip(&count).map(|(s, c)| s.map(|v| if *c > 0 { v / f64::from(*c) } else { 0.0 })).collect();
     let von_mises = stress.iter().map(fieldcraft_fem::von_mises).collect();
     // Reactions K u − f at the held degrees of freedom; the totals by direction.
     let mut reaction = vec![[0.0; 3]; nodes];
@@ -1436,9 +1397,9 @@ pub fn solve_topology_job(
         passive.iter_mut().for_each(|p| *p = false);
     }
     let passive_volume: f64 = elements.iter().zip(&passive).filter(|(_, p)| **p).map(|(e, _)| e.volume).sum();
-    let mirror = settings.symmetry_plane.map(|axis| {
-        mirror_groups(&fieldcraft_parallel::with_threads(threads, || mirror_map(&elements, &grid, &qmesh.points, axis.axis())))
-    });
+    let mirror = settings
+        .symmetry_plane
+        .map(|axis| mirror_groups(&fieldcraft_parallel::with_threads(threads, || mirror_map(&elements, &grid, &qmesh.points, axis.axis()))));
     let restrict = Restrictions { passive, mirror };
     let map = fieldcraft_parallel::with_threads(threads, || DesignMap::new(&elements, &filter, &restrict));
 
@@ -1467,11 +1428,7 @@ pub fn solve_topology_job(
     let mut beta = beta_of(level);
     for k in 1..=n_iter {
         // ∂C/∂ρ_e = −p ρ_e^(p−1) (1 − E_min/E_0) u_eᵀ K_e⁰ u_e at the solved (physical) design.
-        let dc: Vec<f64> = rho
-            .iter()
-            .zip(&solved.energy)
-            .map(|(&r, &w)| -p * r.powf(p - 1.0) * (1.0 - E_MIN_RATIO) * w)
-            .collect();
+        let dc: Vec<f64> = rho.iter().zip(&solved.energy).map(|(&r, &w)| -p * r.powf(p - 1.0) * (1.0 - E_MIN_RATIO) * w).collect();
         let change = if crisp {
             level = level.max(scheduled_level(k, n_iter));
             beta = beta_of(level);
@@ -1671,16 +1628,20 @@ mod tests {
         ] {
             assert!(bad.validate().is_err(), "{bad:?} should be refused");
         }
-        assert!(TopologySettings {
-            volume_fraction: 0.95,
-            penalty: 1.0,
-            filter_radius_m: 0.0,
-            max_iterations: 100,
-            preserve_bc_regions: true,
-            symmetry_plane: None,
-            crisp_edges: true,
-            min_member_thickness_m: 0.0,
-        }.validate().is_ok());
+        assert!(
+            TopologySettings {
+                volume_fraction: 0.95,
+                penalty: 1.0,
+                filter_radius_m: 0.0,
+                max_iterations: 100,
+                preserve_bc_regions: true,
+                symmetry_plane: None,
+                crisp_edges: true,
+                min_member_thickness_m: 0.0,
+            }
+            .validate()
+            .is_ok()
+        );
         let job = with_analysis(
             base,
             WireAnalysisType::TopologyOpt {
@@ -1773,7 +1734,8 @@ mod tests {
         let restrict = Restrictions { passive, mirror };
         let map = DesignMap::new(&elements, &filter, &restrict);
         // A non-uniform design around the threshold, where the projection is steepest.
-        let x: Vec<f64> = (0..elements.len()).map(|e| if restrict.passive[e] { 1.0 } else { 0.35 + 0.3 * ((e as f64 * 0.7311).sin() * 0.5 + 0.5) }).collect();
+        let x: Vec<f64> =
+            (0..elements.len()).map(|e| if restrict.passive[e] { 1.0 } else { 0.35 + 0.3 * ((e as f64 * 0.7311).sin() * 0.5 + 0.5) }).collect();
         let beta = 8.0;
         let compliance = |x: &[f64]| {
             let rho = map.physical(&map.filtered(x), beta);
@@ -1795,7 +1757,11 @@ mod tests {
             down[j] -= h;
             let fd_c = (compliance(&up) - compliance(&down)) / (2.0 * h);
             let fd_v = (map.volume(&map.physical(&map.filtered(&up), beta)) - map.volume(&map.physical(&map.filtered(&down), beta))) / (2.0 * h);
-            assert!((fd_c - dc_x[j]).abs() <= 1e-4 * fd_c.abs().max(1e-6 * solved.compliance), "element {j}: dC/dx {} vs finite difference {fd_c}", dc_x[j]);
+            assert!(
+                (fd_c - dc_x[j]).abs() <= 1e-4 * fd_c.abs().max(1e-6 * solved.compliance),
+                "element {j}: dC/dx {} vs finite difference {fd_c}",
+                dc_x[j]
+            );
             assert!((fd_v - dv_x[j]).abs() <= 1e-6 * fd_v.abs().max(1e-12), "element {j}: dV/dx {} vs finite difference {fd_v}", dv_x[j]);
             assert!(dc_x[j] <= 0.0 && dv_x[j] >= 0.0);
             checked += 1;
@@ -1843,13 +1809,7 @@ mod tests {
         // An assembly.
         let mut job = base.clone();
         job.bodies = vec![
-            fx_sim_wire::WireBody {
-                id: "A".into(),
-                geometry: base.geometry.clone(),
-                material: base.material.clone(),
-                mesh: None,
-                shell: None,
-            },
+            fx_sim_wire::WireBody { id: "A".into(), geometry: base.geometry.clone(), material: base.material.clone(), mesh: None, shell: None },
             fx_sim_wire::WireBody {
                 id: "B".into(),
                 geometry: crate::translate_geometry(base.geometry.clone(), [0.2, 0.0, 0.0]),
@@ -1892,15 +1852,15 @@ mod tests {
         job.mesh.target_size_m = Some(0.01);
         job.export_volume_vtu = true;
         job.analysis = WireAnalysisType::TopologyOpt {
-                volume_fraction: 0.5,
-                penalty: 3.0,
-                filter_radius_m: 0.0,
-                max_iterations: 6,
-                preserve_bc_regions: true,
-                symmetry_plane: None,
-                crisp_edges: true,
-                min_member_thickness_m: 0.0,
-            };
+            volume_fraction: 0.5,
+            penalty: 3.0,
+            filter_radius_m: 0.0,
+            max_iterations: 6,
+            preserve_bc_regions: true,
+            symmetry_plane: None,
+            crisp_edges: true,
+            min_member_thickness_m: 0.0,
+        };
         let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("Tet10 topology solves");
         let t = out.summary.topology.clone().expect("topology summary");
         assert!((t.volume_fraction_achieved - 0.5).abs() < 0.02, "{t:?}");
@@ -1921,15 +1881,15 @@ mod tests {
         let mut job = topology_cantilever_job(false);
         job.mesh.target_size_m = Some(0.01);
         job.analysis = WireAnalysisType::TopologyOpt {
-                volume_fraction: 0.4,
-                penalty: 3.0,
-                filter_radius_m: 0.0,
-                max_iterations: 4,
-                preserve_bc_regions: true,
-                symmetry_plane: None,
-                crisp_edges: true,
-                min_member_thickness_m: 0.0,
-            };
+            volume_fraction: 0.4,
+            penalty: 3.0,
+            filter_radius_m: 0.0,
+            max_iterations: 4,
+            preserve_bc_regions: true,
+            symmetry_plane: None,
+            crisp_edges: true,
+            min_member_thickness_m: 0.0,
+        };
         let mut one = job.clone();
         one.limits.max_threads = Some(1);
         let a = FieldCraftBackend.solve(&one, &mut no_progress()).expect("solves");
@@ -1953,7 +1913,8 @@ mod tests {
     /// earlier measure) at no more than 10% more compliance, and end at the full sharpness.
     #[test]
     fn crisp_edges_cut_the_grey_measure_without_losing_stiffness() {
-        let solve = |crisp: bool| FieldCraftBackend.solve(&gate_job(crisp), &mut no_progress()).expect("solves").summary.topology.expect("topology summary");
+        let solve =
+            |crisp: bool| FieldCraftBackend.solve(&gate_job(crisp), &mut no_progress()).expect("solves").summary.topology.expect("topology summary");
         let (old, crisp) = (solve(false), solve(true));
         assert_eq!(old.projection_beta, None);
         assert_eq!(crisp.projection_beta, Some(TOPOLOGY_PROJECTION_BETA_MAX));
@@ -2071,7 +2032,8 @@ mod tests {
     /// volume, and a passive member keeps its value.
     #[test]
     fn mirror_groups_share_one_density_and_keep_their_volume() {
-        let element = |volume: f64, x: f64| DesignElement { index: 0, dofs: Vec::new(), ke: Vec::new(), volume, centroid: [x, 0.0, 0.0], scatter: Vec::new() };
+        let element =
+            |volume: f64, x: f64| DesignElement { index: 0, dofs: Vec::new(), ke: Vec::new(), volume, centroid: [x, 0.0, 0.0], scatter: Vec::new() };
         let elements = vec![element(1.0, 0.0), element(2.0, 1.0), element(1.0, 2.0), element(1.0, 3.0)];
         let groups = mirror_groups(&[1, 2, 1, 3]);
         assert_eq!(groups, vec![0, 0, 0, 3]);

@@ -54,21 +54,18 @@ use std::time::Instant;
 use fieldcraft_model::{Directional, ElementKind, Procedure, Thermal, Transient};
 use fieldcraft_solver::{HeatResult, solve_heat, solve_static};
 use fx_sim_wire::{
-    FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_TEMPERATURE, FieldLocation,
-    NamedScalarField, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireConstraint, WireErrorCode,
-    WireJob, WireLoad, WireMaterial, WireResultSummary, WireStage, WireSurfaceField, WireThermalSummary, WireTimeTempPoint,
-    WireTransientThermalSummary, default_reference_temp_c,
+    FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_TEMPERATURE, FieldLocation, NamedScalarField,
+    PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireConstraint, WireErrorCode, WireJob, WireLoad, WireMaterial,
+    WireResultSummary, WireStage, WireSurfaceField, WireThermalSummary, WireTimeTempPoint, WireTransientThermalSummary, default_reference_temp_c,
 };
 
 use crate::assembly::{Assembly, BodyLayout};
 use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult, face_vertices, mean, node_field};
 use crate::{
-    Prepared, ProgressSink, SolveOutput, SurfaceMesh, THERMAL_STEP, THERMAL_STRESS_STEP, TRANSIENT_THERMAL_STEP, Timing,
-    build_box_geometry_mm,
-    check_rigid_body_restraint, count_body_summaries, diagnostics, label_index, rigid, scalar_field, solver_limits,
-    static_results, steel, surface_tie_warnings, tied, validate_common, vec3_norm, volume_field, vtu,
-    worker_info,
+    Prepared, ProgressSink, SolveOutput, SurfaceMesh, THERMAL_STEP, THERMAL_STRESS_STEP, TRANSIENT_THERMAL_STEP, Timing, build_box_geometry_mm,
+    check_rigid_body_restraint, count_body_summaries, diagnostics, label_index, rigid, scalar_field, solver_limits, static_results, steel,
+    surface_tie_warnings, tied, validate_common, vec3_norm, volume_field, vtu, worker_info,
 };
 
 /// 0 °C in kelvin.
@@ -78,8 +75,7 @@ pub const CELSIUS_ZERO_K: f64 = 273.15;
 pub const ABSOLUTE_ZERO_C: f64 = -CELSIUS_ZERO_K;
 
 /// The advice when nothing fixes the temperature level of a connected part.
-pub const THERMAL_LEVEL_HINT: &str =
-    "Add a Temperature or Convection boundary condition so the steady temperature level is determined";
+pub const THERMAL_LEVEL_HINT: &str = "Add a Temperature or Convection boundary condition so the steady temperature level is determined";
 
 /// Smallest heat-flow scale (W) the heat balance is measured against.
 const MIN_HEAT_SCALE_W: f64 = 1e-12;
@@ -225,10 +221,7 @@ fn check_thermal_level(job: &WireJob, asm: &Assembly<'_>) -> Result<(), WorkerEr
     }
     let message = if asm.is_multi() {
         let names: Vec<String> = free.iter().map(|g| asm.bodies_label(g)).collect();
-        format!(
-            "the steady temperature of {} is not determined: no prescribed temperature or convection acts on it",
-            names.join("; ")
-        )
+        format!("the steady temperature of {} is not determined: no prescribed temperature or convection acts on it", names.join("; "))
     } else {
         "the steady temperature is not determined: no prescribed temperature or convection acts on the part".to_string()
     };
@@ -286,12 +279,7 @@ pub struct TransientSettings {
 impl TransientSettings {
     /// FieldCraft's transient heat transfer step (temperatures in kelvin).
     pub fn transient(&self) -> Transient {
-        Transient {
-            end_time: self.end_time_s,
-            increment: self.dt_s,
-            theta: self.theta,
-            initial_temperature: kelvin(self.initial_temp_c),
-        }
+        Transient { end_time: self.end_time_s, increment: self.dt_s, theta: self.theta, initial_temperature: kelvin(self.initial_temp_c) }
     }
 
     pub fn procedure(&self) -> Procedure {
@@ -435,8 +423,7 @@ fn thermal_summary(heat: &HeatResult, nodal: &NodalHeat, reference_temp_c: Optio
 
 /// The five thermal node fields of the surface vertices, in wire order.
 fn thermal_fields(surface: &SurfaceMesh, nodal: &NodalHeat) -> Vec<NamedScalarField> {
-    let temperature: Vec<f32> =
-        surface.mesh_node.iter().map(|&n| nodal.temperature_c.get(n as usize).copied().unwrap_or(f64::NAN) as f32).collect();
+    let temperature: Vec<f32> = surface.mesh_node.iter().map(|&n| nodal.temperature_c.get(n as usize).copied().unwrap_or(f64::NAN) as f32).collect();
     let flux: Vec<[f64; 3]> = surface.mesh_node.iter().map(|&n| nodal.flux.get(n as usize).copied().unwrap_or_default()).collect();
     let comp = |c: usize| flux.iter().map(|q| q[c] as f32).collect::<Vec<f32>>();
     vec![
@@ -545,11 +532,7 @@ pub fn solve_thermal_job(job: &WireJob, prepared: Prepared, progress: ProgressSi
         cfd: None,
     };
     let volume_field = volume_field::or_warn(
-        volume_field::build(
-            &qmesh,
-            &[],
-            &[(FIELD_TEMPERATURE, &nodal.temperature_c), (FIELD_HEAT_FLUX_MAG, &flux_magnitude(&nodal))],
-        ),
+        volume_field::build(&qmesh, &[], &[(FIELD_TEMPERATURE, &nodal.temperature_c), (FIELD_HEAT_FLUX_MAG, &flux_magnitude(&nodal))]),
         &mut summary.warnings,
     );
     Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
@@ -616,19 +599,13 @@ pub fn solve_thermal_stress_job(
 fn frame_celsius(nodes: usize, heat: &HeatResult, index: &std::collections::BTreeMap<u32, usize>, frame: usize) -> Vec<f64> {
     let t = heat.frames.get(frame).map(Vec::as_slice).unwrap_or_default();
     (0..nodes)
-        .map(|i| {
-            u32::try_from(i + 1).ok().and_then(|label| index.get(&label)).and_then(|&k| t.get(k)).map_or(f64::NAN, |&tk| celsius(tk))
-        })
+        .map(|i| u32::try_from(i + 1).ok().and_then(|label| index.get(&label)).and_then(|&k| t.get(k)).map_or(f64::NAN, |&tk| celsius(tk)))
         .collect()
 }
 
 /// `(min, max)` of the finite values, or `None`.
 fn finite_min_max(values: &[f64]) -> Option<(f64, f64)> {
-    values
-        .iter()
-        .copied()
-        .filter(|t| t.is_finite())
-        .fold(None, |acc, t| Some(acc.map_or((t, t), |(lo, hi): (f64, f64)| (lo.min(t), hi.max(t)))))
+    values.iter().copied().filter(|t| t.is_finite()).fold(None, |acc, t| Some(acc.map_or((t, t), |(lo, hi): (f64, f64)| (lo.min(t), hi.max(t)))))
 }
 
 /// The volume weights `∫ N_j dV` of one element's nodes on its straight-sided corner geometry:
@@ -673,8 +650,7 @@ fn stored_heat_rate(qmesh: &fieldcraft_mesh::tet::QualityMesh, layout: &BodyLayo
 /// The surface frame of one solved time: zero displacements and `temperature`, plus the heat
 /// flux when `flux` is given (the last frame).
 fn transient_frame(surface: &SurfaceMesh, time_s: f64, temperature_c: &[f64], flux: Option<&[[f64; 3]]>) -> SurfaceFrame {
-    let temperature: Vec<f32> =
-        surface.mesh_node.iter().map(|&n| temperature_c.get(n as usize).copied().unwrap_or(f64::NAN) as f32).collect();
+    let temperature: Vec<f32> = surface.mesh_node.iter().map(|&n| temperature_c.get(n as usize).copied().unwrap_or(f64::NAN) as f32).collect();
     let mut fields = vec![scalar_field(FIELD_TEMPERATURE, "C", FieldLocation::Node, temperature)];
     if let Some(flux) = flux {
         let q: Vec<[f64; 3]> = surface.mesh_node.iter().map(|&n| flux.get(n as usize).copied().unwrap_or_default()).collect();
@@ -684,12 +660,7 @@ fn transient_frame(surface: &SurfaceMesh, time_s: f64, temperature_c: &[f64], fl
         fields.push(scalar_field(FIELD_HEAT_FLUX_Y, "W/m^2", FieldLocation::Node, comp(1)));
         fields.push(scalar_field(FIELD_HEAT_FLUX_Z, "W/m^2", FieldLocation::Node, comp(2)));
     }
-    SurfaceFrame {
-        label: transient_label(time_s),
-        displacements_m: vec![[0.0; 3]; surface.mesh_node.len()],
-        max_displacement_m: 0.0,
-        fields,
-    }
+    SurfaceFrame { label: transient_label(time_s), displacements_m: vec![[0.0; 3]; surface.mesh_node.len()], max_displacement_m: 0.0, fields }
 }
 
 /// `t = 12.00 s`: the label of a frame at `time_s`.
@@ -713,11 +684,7 @@ pub fn solve_transient_thermal_job(
     warnings.extend(heat.warnings.iter().cloned());
     surface_tie_warnings(&mut warnings, &tie_names);
     if heat.frames.is_empty() || heat.frames.len() != heat.times.len() {
-        return Err(WorkerError::Internal(format!(
-            "the transient heat solve returned {} frames for {} times",
-            heat.frames.len(),
-            heat.times.len()
-        )));
+        return Err(WorkerError::Internal(format!("the transient heat solve returned {} frames for {} times", heat.frames.len(), heat.times.len())));
     }
 
     progress(WireStage::RecoveringStress, "Recovering temperatures and heat flux", 0.85);
@@ -841,12 +808,7 @@ const THERMAL_MESH_M: f64 = 0.005;
 
 /// Steel (`E = 200 GPa`, `ν = 0.3`) that conducts (`k = 50`) and expands (`α = 12e-6`).
 pub fn thermal_steel() -> WireMaterial {
-    WireMaterial {
-        name: "Steel".into(),
-        conductivity_w_m_k: Some(STEEL_K),
-        thermal_expansion_1_k: Some(STEEL_ALPHA),
-        ..steel()
-    }
+    WireMaterial { name: "Steel".into(), conductivity_w_m_k: Some(STEEL_K), thermal_expansion_1_k: Some(STEEL_ALPHA), ..steel() }
 }
 
 /// Copper (`k = 385`).
@@ -876,12 +838,7 @@ pub fn temperature(name: &str, faces: &[&str], temperature_c: f64) -> WireConstr
 }
 
 pub fn heat_flux(name: &str, faces: &[&str], flux_w_m2: f64) -> WireLoad {
-    WireLoad::HeatFlux {
-        name: name.into(),
-        face_names: faces.iter().map(|f| (*f).to_string()).collect(),
-        face_refs: Vec::new(),
-        flux_w_m2,
-    }
+    WireLoad::HeatFlux { name: name.into(), face_names: faces.iter().map(|f| (*f).to_string()).collect(), face_refs: Vec::new(), flux_w_m2 }
 }
 
 pub fn convection(name: &str, faces: &[&str], film_w_m2_k: f64, ambient_temp_c: f64) -> WireLoad {
@@ -900,13 +857,7 @@ pub fn heat_generation(name: &str, power_w_m3: f64) -> WireLoad {
 
 /// The `100 × 10 × 10 mm` thermal steel slab as a study of kind `analysis`.
 pub fn slab_job(id: &str, analysis: WireAnalysisType, constraints: Vec<WireConstraint>, loads: Vec<WireLoad>) -> WireJob {
-    let mut job = oracles::job(
-        id,
-        build_box_geometry_mm(SLAB_L_M * 1e3, 10.0, 10.0),
-        oracles::mesh(THERMAL_MESH_M),
-        constraints,
-        loads,
-    );
+    let mut job = oracles::job(id, build_box_geometry_mm(SLAB_L_M * 1e3, 10.0, 10.0), oracles::mesh(THERMAL_MESH_M), constraints, loads);
     job.material = thermal_steel();
     job.analysis = analysis;
     job
@@ -1078,18 +1029,8 @@ pub fn tied_conduction_job() -> WireJob {
         vec![tied::tie("Interface", tied::face(1, "X_MIN"), tied::face(0, "X_MAX"))],
         0.005,
         vec![
-            WireConstraint::Temperature {
-                name: "Hot".into(),
-                face_names: Vec::new(),
-                face_refs: vec![tied::face(0, "X_MIN")],
-                temperature_c: 100.0,
-            },
-            WireConstraint::Temperature {
-                name: "Cold".into(),
-                face_names: Vec::new(),
-                face_refs: vec![tied::face(1, "X_MAX")],
-                temperature_c: 20.0,
-            },
+            WireConstraint::Temperature { name: "Hot".into(), face_names: Vec::new(), face_refs: vec![tied::face(0, "X_MIN")], temperature_c: 100.0 },
+            WireConstraint::Temperature { name: "Cold".into(), face_names: Vec::new(), face_refs: vec![tied::face(1, "X_MAX")], temperature_c: 20.0 },
         ],
         Vec::new(),
     );
@@ -1229,8 +1170,8 @@ pub fn cooling_cube_oracle() -> OracleResult<Vec<Check>> {
     let last = frames.len().saturating_sub(1);
     let (first_lo, first_hi) = frame_temperature(&out.surface_field, 0)?;
     let (last_lo, last_hi) = frame_temperature(&out.surface_field, last)?;
-    let labels_ok = frames.first().is_some_and(|f| f.label == transient_label(0.0))
-        && frames.last().is_some_and(|f| f.label == transient_label(CUBE_END_S));
+    let labels_ok =
+        frames.first().is_some_and(|f| f.label == transient_label(0.0)) && frames.last().is_some_and(|f| f.label == transient_label(CUBE_END_S));
     let heat = thermal_of(&out)?;
     // At the end the cube loses h A (T − T∞) and stores the same.
     let loss = CUBE_FILM * 6.0 * CUBE_L_M * CUBE_L_M * (t_end - CUBE_AMBIENT_C);

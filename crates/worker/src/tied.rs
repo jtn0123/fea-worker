@@ -20,10 +20,7 @@
 //! - **Floating body**: an untied, unsupported second body fails the support check before
 //!   meshing, naming the body.
 
-use fx_sim_wire::{
-    WireBody, WireConstraint, WireErrorCode, WireFaceRef, WireGeometry, WireJob, WireLoad, WireMaterial,
-    WireTie, mm_to_m,
-};
+use fx_sim_wire::{WireBody, WireConstraint, WireErrorCode, WireFaceRef, WireGeometry, WireJob, WireLoad, WireMaterial, WireTie, mm_to_m};
 
 use crate::oracles::{self, Check, OracleResult, displacements, face_vertices, mean, node_field};
 use crate::{FieldCraftBackend, SimBackend, build_box_geometry_mm, steel, steel_no_poisson, translate_geometry};
@@ -239,10 +236,7 @@ pub fn bimetallic_oracle() -> OracleResult<Vec<Check>> {
 pub fn floating_body_job() -> WireJob {
     assembly_job(
         "oracle-tied-floating-body",
-        vec![
-            box_body("Held", [10.0, 10.0, 10.0], [0.0; 3], steel(), None),
-            box_body("Loose", [10.0, 10.0, 10.0], [20.0, 0.0, 0.0], steel(), None),
-        ],
+        vec![box_body("Held", [10.0, 10.0, 10.0], [0.0; 3], steel(), None), box_body("Loose", [10.0, 10.0, 10.0], [20.0, 0.0, 0.0], steel(), None)],
         Vec::new(),
         0.004,
         vec![fixed_refs("Clamp", vec![face(0, "X_MIN")])],
@@ -400,22 +394,13 @@ mod tests {
             ("unknown face", vec![tie("T", face(1, "NOPE"), face(0, "X_MAX"))]),
             ("unknown body", vec![tie("T", face(7, "X_MIN"), face(0, "X_MAX"))]),
             ("face to itself", vec![tie("T", face(0, "X_MAX"), face(0, "X_MAX"))]),
-            (
-                "both ways",
-                vec![tie("T", face(1, "X_MIN"), face(0, "X_MAX")), tie("U", face(0, "X_MAX"), face(1, "X_MIN"))],
-            ),
-            (
-                "bad tolerance",
-                vec![WireTie { position_tolerance_m: Some(-1.0), ..tie("T", face(1, "X_MIN"), face(0, "X_MAX")) }],
-            ),
+            ("both ways", vec![tie("T", face(1, "X_MIN"), face(0, "X_MAX")), tie("U", face(0, "X_MAX"), face(1, "X_MIN"))]),
+            ("bad tolerance", vec![WireTie { position_tolerance_m: Some(-1.0), ..tie("T", face(1, "X_MIN"), face(0, "X_MAX")) }]),
         ];
         for (what, ties) in cases {
             let job = WireJob { ties, ..base.clone() };
             let wire = refused(&job);
-            assert!(
-                matches!(wire.code, WireErrorCode::InvalidInput | WireErrorCode::UnknownFace),
-                "{what}: {wire:?}"
-            );
+            assert!(matches!(wire.code, WireErrorCode::InvalidInput | WireErrorCode::UnknownFace), "{what}: {wire:?}");
         }
         // Duplicate body ids are refused too.
         let mut job = composite_bar_job();
@@ -449,11 +434,7 @@ mod tests {
         job.loads = vec![force_refs("Push", vec![face(0, "Y_MAX")], [0.0, 10.0, 0.0])];
         match FieldCraftBackend.run_static(&job, &mut no_progress()) {
             Ok((summary, _)) => {
-                assert!(
-                    summary.warnings.iter().any(|w| w.starts_with("Tie 'Interface'") && w.contains("stay free")),
-                    "{:?}",
-                    summary.warnings
-                );
+                assert!(summary.warnings.iter().any(|w| w.starts_with("Tie 'Interface'") && w.contains("stay free")), "{:?}", summary.warnings);
             }
             Err(WorkerError::Solver(e)) => panic!("solver refused the free tie: {e}"),
             Err(e) => panic!("{e}"),

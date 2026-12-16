@@ -17,9 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use fieldcraft_mesh::tet::{QualityMesh, QualityReport, TaggedFace, TetQuality};
-use fx_sim_wire::{
-    WireContact, WireFace, WireFaceRef, WireGeometry, WireJob, WireLocalMeshSize, WireMaterial, WireMeshSettings, WireTie,
-};
+use fx_sim_wire::{WireContact, WireFace, WireFaceRef, WireGeometry, WireJob, WireLocalMeshSize, WireMaterial, WireMeshSettings, WireTie};
 
 use crate::errors::WorkerError;
 
@@ -61,18 +59,11 @@ impl<'a> Assembly<'a> {
         } else {
             job.bodies
                 .iter()
-                .map(|b| BodyRef {
-                    id: &b.id,
-                    geometry: &b.geometry,
-                    material: &b.material,
-                    mesh: b.mesh.as_ref().unwrap_or(&job.mesh),
-                })
+                .map(|b| BodyRef { id: &b.id, geometry: &b.geometry, material: &b.material, mesh: b.mesh.as_ref().unwrap_or(&job.mesh) })
                 .collect()
         };
-        let names = bodies
-            .iter()
-            .map(|b| b.geometry.faces.iter().enumerate().map(|(i, f)| (f.persistent_name.as_str(), i as u32)).collect())
-            .collect();
+        let names =
+            bodies.iter().map(|b| b.geometry.faces.iter().enumerate().map(|(i, f)| (f.persistent_name.as_str(), i as u32)).collect()).collect();
         let offsets = |count: fn(&WireGeometry) -> usize| {
             let mut out = vec![0u32];
             let mut at = 0u32;
@@ -141,11 +132,7 @@ impl<'a> Assembly<'a> {
 
     /// The global indices of `refs`, or [`WorkerError::UnknownFace`] naming `owner`.
     pub fn resolve(&self, owner: &str, refs: &[WireFaceRef]) -> Result<Vec<u32>, WorkerError> {
-        refs.iter()
-            .map(|r| {
-                self.face_id(r).ok_or_else(|| WorkerError::UnknownFace { owner: owner.to_string(), face: self.ref_label(r) })
-            })
-            .collect()
+        refs.iter().map(|r| self.face_id(r).ok_or_else(|| WorkerError::UnknownFace { owner: owner.to_string(), face: self.ref_label(r) })).collect()
     }
 
     /// `(body of a main face, body of a secondary face)` for every face pair of every tie (bad
@@ -178,8 +165,7 @@ impl<'a> Assembly<'a> {
 
     /// `'A'` or `'A', 'B'`: the bodies `group` names.
     pub fn bodies_label(&self, group: &[usize]) -> String {
-        let names: Vec<String> =
-            group.iter().map(|&b| format!("'{}'", self.bodies.get(b).map_or("?", |body| body.id))).collect();
+        let names: Vec<String> = group.iter().map(|&b| format!("'{}'", self.bodies.get(b).map_or("?", |body| body.id))).collect();
         if names.len() == 1 { format!("body {}", names.join(", ")) } else { format!("bodies {}", names.join(", ")) }
     }
 
@@ -187,8 +173,7 @@ impl<'a> Assembly<'a> {
     /// (`face_names` on body 0, or `face_refs`), and those of each body with mesh settings of its
     /// own (`face_names` on that body, or `face_refs`).
     pub fn local_sizes<'j>(&self, job: &'j WireJob) -> Vec<(&'j WireLocalMeshSize, Vec<WireFaceRef>)> {
-        let mut out: Vec<(&WireLocalMeshSize, Vec<WireFaceRef>)> =
-            job.mesh.local_sizes.iter().map(|l| (l, l.resolved_face_refs())).collect();
+        let mut out: Vec<(&WireLocalMeshSize, Vec<WireFaceRef>)> = job.mesh.local_sizes.iter().map(|l| (l, l.resolved_face_refs())).collect();
         for (b, body) in job.bodies.iter().enumerate() {
             let Some(mesh) = &body.mesh else { continue };
             for l in &mesh.local_sizes {
@@ -220,9 +205,7 @@ fn combine(bodies: &[BodyRef<'_>], face_offset: &[u32], vertex_offset: &[u32]) -
         out.positions_m.extend_from_slice(&g.positions_m);
         out.triangles.extend(g.triangles.iter().map(|t| t.map(|v| v.saturating_add(vo))));
         out.tri_face.extend(g.tri_face.iter().map(|f| f.saturating_add(fo)));
-        out.faces.extend(
-            g.faces.iter().map(|f| WireFace { persistent_name: qualified_name(body.id, &f.persistent_name), ..f.clone() }),
-        );
+        out.faces.extend(g.faces.iter().map(|f| WireFace { persistent_name: qualified_name(body.id, &f.persistent_name), ..f.clone() }));
         out.cad_volume_m3 = match (out.cad_volume_m3, g.cad_volume_m3) {
             (Some(total), Some(v)) => Some(total + v),
             _ => None,
@@ -305,11 +288,7 @@ pub fn merge_meshes(meshes: Vec<QualityMesh>, face_offsets: &[u32]) -> Result<Me
         elem_ranges.push(merged.elements.len()..merged.elements.len() + mesh.elements.len());
         merged.points.extend_from_slice(&mesh.points);
         merged.elements.extend(mesh.elements.iter().map(|conn| conn.iter().map(|&n| n + node_off).collect::<Vec<u32>>()));
-        merged.boundary.extend(mesh.boundary.iter().map(|t| TaggedFace {
-            tet: t.tet + elem_off,
-            opposite: t.opposite,
-            face: t.face + face_off,
-        }));
+        merged.boundary.extend(mesh.boundary.iter().map(|t| TaggedFace { tet: t.tet + elem_off, opposite: t.opposite, face: t.face + face_off }));
         merged.report = merge_reports(&merged.report, &mesh.report);
     }
     Ok(Merged { mesh: merged, node_ranges, elem_ranges })
@@ -423,8 +402,7 @@ mod tests {
             .collect();
         let (n0, e0) = (meshes[0].points.len(), meshes[0].elements.len());
         let total_e = e0 + meshes[1].elements.len();
-        let Merged { mesh: merged, node_ranges: nodes, elem_ranges: elems } =
-            merge_meshes(meshes, &[0, 6, 12]).expect("merges");
+        let Merged { mesh: merged, node_ranges: nodes, elem_ranges: elems } = merge_meshes(meshes, &[0, 6, 12]).expect("merges");
         assert_eq!(nodes[0], 0..n0);
         assert_eq!(nodes[1].start, n0);
         assert_eq!(elems[1], e0..total_e);

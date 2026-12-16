@@ -20,24 +20,10 @@ fn job_dir(name: &str) -> PathBuf {
 /// A 100 x 10 x 10 mm box (faces X_MIN, X_MAX, Y_MIN, Y_MAX, Z_MIN, Z_MAX) in metres.
 fn box_job(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
     let (lx, ly, lz) = (0.1, 0.01, 0.01);
-    let positions_m = vec![
-        [0.0, 0.0, 0.0],
-        [lx, 0.0, 0.0],
-        [lx, ly, 0.0],
-        [0.0, ly, 0.0],
-        [0.0, 0.0, lz],
-        [lx, 0.0, lz],
-        [lx, ly, lz],
-        [0.0, ly, lz],
-    ];
-    let triangles = vec![
-        [0, 4, 7], [0, 7, 3],
-        [1, 2, 6], [1, 6, 5],
-        [0, 1, 5], [0, 5, 4],
-        [3, 7, 6], [3, 6, 2],
-        [0, 3, 2], [0, 2, 1],
-        [4, 5, 6], [4, 6, 7],
-    ];
+    let positions_m =
+        vec![[0.0, 0.0, 0.0], [lx, 0.0, 0.0], [lx, ly, 0.0], [0.0, ly, 0.0], [0.0, 0.0, lz], [lx, 0.0, lz], [lx, ly, lz], [0.0, ly, lz]];
+    let triangles =
+        vec![[0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5], [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2], [0, 3, 2], [0, 2, 1], [4, 5, 6], [4, 6, 7]];
     let face = |name: &str| WireFace { persistent_name: name.into(), inferred: false, cad_area_m2: None, analytic: None };
     WireJob {
         protocol_version: PROTOCOL_VERSION,
@@ -63,11 +49,18 @@ fn box_job(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
             hardening_modulus_pa: None,
             specific_heat_j_kg_k: None,
         },
-        mesh: WireMeshSettings { target_size_m: Some(0.006), quadratic: true, max_tets: 100_000, layers_through_thickness: None, local_sizes: Vec::new() },
+        mesh: WireMeshSettings {
+            target_size_m: Some(0.006),
+            quadratic: true,
+            max_tets: 100_000,
+            layers_through_thickness: None,
+            local_sizes: Vec::new(),
+        },
         constraints,
         loads: vec![WireLoad::ForceOnFaces {
             name: "Pull".into(),
-            face_refs: Vec::new(), face_names: vec!["X_MAX".into()],
+            face_refs: Vec::new(),
+            face_names: vec!["X_MAX".into()],
             force_n: [1000.0, 0.0, 0.0],
         }],
         limits: WireLimits::default(),
@@ -82,8 +75,7 @@ fn box_job(job_id: &str, constraints: Vec<WireConstraint>) -> WireJob {
 }
 
 fn run_job(dir: &Path, request: &serde_json::Value) -> Output {
-    std::fs::write(dir.join("request.json"), serde_json::to_vec_pretty(request).expect("request"))
-        .expect("write request");
+    std::fs::write(dir.join("request.json"), serde_json::to_vec_pretty(request).expect("request")).expect("write request");
     worker().arg("run").arg(dir).stdin(Stdio::null()).output().expect("run worker")
 }
 
@@ -160,7 +152,8 @@ fn run_streams_progress_and_writes_honest_summary() {
 #[test]
 fn fatigue_run_writes_fatigue_summary_and_fields() {
     let dir = job_dir("fatigue");
-    let mut job = box_job("cli-fatigue", vec![WireConstraint::Fixed { name: "Clamp".into(), face_refs: Vec::new(), face_names: vec!["X_MIN".into()] }]);
+    let mut job =
+        box_job("cli-fatigue", vec![WireConstraint::Fixed { name: "Clamp".into(), face_refs: Vec::new(), face_names: vec!["X_MIN".into()] }]);
     // 1000 N on 10 × 10 mm: 10 MPa, far below the 200 MPa endurance limit.
     job.fatigue = Some(WireFatigueConfig {
         load_ratio: -1.0,
@@ -215,10 +208,7 @@ fn run_with_volume_export_writes_mesh_vtu() {
     assert_eq!(summary.volume_vtu_file.as_deref(), Some("mesh.vtu"));
     let doc = std::fs::read_to_string(dir.join("results/mesh.vtu")).expect("mesh.vtu written");
     assert!(doc.starts_with("<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\""));
-    assert!(doc.contains(&format!(
-        "<Piece NumberOfPoints=\"{}\" NumberOfCells=\"{}\">",
-        summary.node_count, summary.element_count
-    )));
+    assert!(doc.contains(&format!("<Piece NumberOfPoints=\"{}\" NumberOfCells=\"{}\">", summary.node_count, summary.element_count)));
     let types_at = doc.find("Name=\"types\"").expect("types array");
     let types: Vec<&str> = doc[types_at..]
         .split_once('>')
@@ -252,12 +242,8 @@ fn nonlinear_plastic_bar_writes_history_frames_and_peeq() {
     );
     job.material.yield_pa = Some(200e6);
     job.material.hardening_modulus_pa = Some(20e9);
-    job.loads = vec![WireLoad::ForceOnFaces {
-        name: "Pull".into(),
-        face_refs: Vec::new(),
-        face_names: vec!["X_MAX".into()],
-        force_n: [25_000.0, 0.0, 0.0],
-    }];
+    job.loads =
+        vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], force_n: [25_000.0, 0.0, 0.0] }];
     job.analysis = WireAnalysisType::NonlinearStatic {
         nonlinear_geometry: false,
         initial_increment: 0.25,
@@ -280,8 +266,7 @@ fn nonlinear_plastic_bar_writes_history_frames_and_peeq() {
     assert!(nl.history.windows(2).all(|w| w[0].load_factor < w[1].load_factor));
     assert!((nl.max_plastic_strain - 0.0025).abs() < 0.0025 * 0.01, "PEEQ {}", nl.max_plastic_strain);
     assert!(nl.contacts.is_empty());
-    let field = WireSurfaceField::from_bytes(&std::fs::read(dir.join("results/surface_field.bin")).expect("fxsf"))
-        .expect("FXSF decodes");
+    let field = WireSurfaceField::from_bytes(&std::fs::read(dir.join("results/surface_field.bin")).expect("fxsf")).expect("FXSF decodes");
     assert_eq!(field.frames.len(), nl.history.len());
     let last = field.frames.last().expect("frames");
     assert_eq!(last.label, "λ = 1.00");
@@ -330,24 +315,10 @@ fn garbage_request_is_invalid_input() {
 
 /// A cube of side `s` metres at `[x0, 0, 0]`, faces `X_MIN` … `Z_MAX` with their analytic planes.
 fn cube_body(id: &str, x0: f64, s: f64) -> WireBody {
-    let positions_m = vec![
-        [x0, 0.0, 0.0],
-        [x0 + s, 0.0, 0.0],
-        [x0 + s, s, 0.0],
-        [x0, s, 0.0],
-        [x0, 0.0, s],
-        [x0 + s, 0.0, s],
-        [x0 + s, s, s],
-        [x0, s, s],
-    ];
-    let triangles = vec![
-        [0, 4, 7], [0, 7, 3],
-        [1, 2, 6], [1, 6, 5],
-        [0, 1, 5], [0, 5, 4],
-        [3, 7, 6], [3, 6, 2],
-        [0, 3, 2], [0, 2, 1],
-        [4, 5, 6], [4, 6, 7],
-    ];
+    let positions_m =
+        vec![[x0, 0.0, 0.0], [x0 + s, 0.0, 0.0], [x0 + s, s, 0.0], [x0, s, 0.0], [x0, 0.0, s], [x0 + s, 0.0, s], [x0 + s, s, s], [x0, s, s]];
+    let triangles =
+        vec![[0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5], [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2], [0, 3, 2], [0, 2, 1], [4, 5, 6], [4, 6, 7]];
     let planes = [
         ("X_MIN", [x0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
         ("X_MAX", [x0 + s, 0.0, 0.0], [1.0, 0.0, 0.0]),
@@ -446,12 +417,8 @@ fn run_tied_assembly_writes_body_summaries() {
     let r = |body: u32, face: &str| WireFaceRef { body, face: face.into() };
     job.ties = vec![WireTie { name: "Glue".into(), main: vec![r(1, "X_MIN")], secondary: vec![r(0, "X_MAX")], position_tolerance_m: None }];
     job.constraints = vec![WireConstraint::Fixed { name: "Clamp".into(), face_refs: vec![r(0, "X_MIN")], face_names: Vec::new() }];
-    job.loads = vec![WireLoad::ForceOnFaces {
-        name: "Pull".into(),
-        face_refs: vec![r(1, "X_MAX")],
-        face_names: Vec::new(),
-        force_n: [1000.0, 0.0, 0.0],
-    }];
+    job.loads =
+        vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_refs: vec![r(1, "X_MAX")], face_names: Vec::new(), force_n: [1000.0, 0.0, 0.0] }];
     let out = run_job(&dir, &serde_json::to_value(&job).expect("job"));
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let summary: WireResultSummary =

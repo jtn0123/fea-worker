@@ -59,12 +59,7 @@ pub fn mesh_quality(qmesh: &QualityMesh) -> WireMeshQuality {
 /// The largest von Mises stress at any node of any element, from each element's own
 /// extrapolated nodal stresses (before averaging), or `0.0` when there are none.
 pub fn max_unaveraged_von_mises(elements: &[ElementStress]) -> f64 {
-    elements
-        .iter()
-        .flat_map(|es| es.nodal.iter())
-        .map(fieldcraft_fem::von_mises)
-        .filter(|v| v.is_finite())
-        .fold(0.0, f64::max)
+    elements.iter().flat_map(|es| es.nodal.iter()).map(fieldcraft_fem::von_mises).filter(|v| v.is_finite()).fold(0.0, f64::max)
 }
 
 fn rms(values: impl Iterator<Item = f64>) -> f64 {
@@ -100,18 +95,11 @@ pub fn stress_jump(field: &WireSurfaceField, elements: &[ElementStress]) -> Opti
     // The first vertex with the largest jump (deterministic).
     let (worst, max_jump_pa) =
         jumps.iter().copied().enumerate().fold((None, 0.0), |(at, best), (v, j)| if j > best { (Some(v), j) } else { (at, best) });
-    let max_jump_pos_m = worst
-        .and_then(|v| field.positions_m.get(v))
-        .map_or([0.0; 3], |p| p.map(f64::from));
+    let max_jump_pos_m = worst.and_then(|v| field.positions_m.get(v)).map_or([0.0; 3], |p| p.map(f64::from));
     let max_jump_faces: Vec<String> = match worst {
         Some(v) => {
-            let fids: BTreeSet<u32> = field
-                .tri_indices
-                .iter()
-                .zip(&field.tri_face)
-                .filter(|(tri, _)| tri.contains(&(v as u32)))
-                .map(|(_, &f)| f)
-                .collect();
+            let fids: BTreeSet<u32> =
+                field.tri_indices.iter().zip(&field.tri_face).filter(|(tri, _)| tri.contains(&(v as u32))).map(|(_, &f)| f).collect();
             let names: BTreeSet<&String> = fids.iter().filter_map(|&f| field.face_names.get(f as usize)).collect();
             names.into_iter().cloned().collect()
         }

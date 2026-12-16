@@ -43,12 +43,7 @@ fn golden_field() -> WireSurfaceField {
                     },
                 ],
             },
-            SurfaceFrame {
-                label: "Mode 1".into(),
-                displacements_m: vec![[0.0, 0.0, 1.0]; 4],
-                max_displacement_m: 1.0,
-                fields: Vec::new(),
-            },
+            SurfaceFrame { label: "Mode 1".into(), displacements_m: vec![[0.0, 0.0, 1.0]; 4], max_displacement_m: 1.0, fields: Vec::new() },
         ],
     }
 }
@@ -139,10 +134,7 @@ fn helpers_read_frame_zero() {
 fn v1_blobs_are_refused_with_a_clear_message() {
     let mut b = golden_bytes();
     put_u32(&mut b, 4, 1);
-    assert_eq!(
-        WireSurfaceField::from_bytes(&b).err().as_deref(),
-        Some("unsupported surface field version 1 (expected 2)")
-    );
+    assert_eq!(WireSurfaceField::from_bytes(&b).err().as_deref(), Some("unsupported surface field version 1 (expected 2)"));
     // A genuine v1 layout: 28-byte header (nv, nt, min/max vm, max u) + one vertex, no triangles.
     let mut v1 = Vec::new();
     v1.extend_from_slice(b"FXSF");
@@ -152,10 +144,7 @@ fn v1_blobs_are_refused_with_a_clear_message() {
     for f in [0.0f32; 10] {
         v1.extend_from_slice(&f.to_le_bytes());
     }
-    assert_eq!(
-        WireSurfaceField::from_bytes(&v1).err().as_deref(),
-        Some("unsupported surface field version 1 (expected 2)")
-    );
+    assert_eq!(WireSurfaceField::from_bytes(&v1).err().as_deref(), Some("unsupported surface field version 1 (expected 2)"));
     put_u32(&mut b, 4, 3);
     assert!(WireSurfaceField::from_bytes(&b).is_err());
     b[0] = b'X';
@@ -244,12 +233,7 @@ fn hostile_headers_never_panic_or_over_allocate() {
     let mut b = golden_bytes();
     put_u32(&mut b, 8, MAX_SURFACE_VERTICES as u32 + 1);
     assert!(WireSurfaceField::from_bytes(&b).unwrap_err().contains("exceeds limit"));
-    for (off, max) in [
-        (12, MAX_SURFACE_TRIANGLES),
-        (16, MAX_SURFACE_EDGES),
-        (20, MAX_SURFACE_FACES),
-        (24, MAX_SURFACE_FRAMES),
-    ] {
+    for (off, max) in [(12, MAX_SURFACE_TRIANGLES), (16, MAX_SURFACE_EDGES), (20, MAX_SURFACE_FACES), (24, MAX_SURFACE_FRAMES)] {
         let mut b = golden_bytes();
         put_u32(&mut b, off, max as u32 + 1);
         assert!(WireSurfaceField::from_bytes(&b).unwrap_err().contains("exceeds limit"));

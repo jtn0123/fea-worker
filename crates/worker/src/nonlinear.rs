@@ -30,17 +30,17 @@ use fieldcraft_model::{
 use fieldcraft_solver::StaticResult;
 use fieldcraft_solver::nonlinear::Frame;
 use fx_sim_wire::{
-    FIELD_CONTACT_PRESSURE, FIELD_PLASTIC_STRAIN, FieldLocation, SurfaceFrame, WireAnalysisType, WireConstraint,
-    WireContact, WireContactSummary, WireErrorCode, WireFaceRef, WireIncrementPoint, WireJob, WireLoad, WireMaterial,
-    WireArcLength, WireNonlinearSummary, WireStage, WireSurfaceField, default_initial_increment,
+    FIELD_CONTACT_PRESSURE, FIELD_PLASTIC_STRAIN, FieldLocation, SurfaceFrame, WireAnalysisType, WireArcLength, WireConstraint, WireContact,
+    WireContactSummary, WireErrorCode, WireFaceRef, WireIncrementPoint, WireJob, WireLoad, WireMaterial, WireNonlinearSummary, WireStage,
+    WireSurfaceField, default_initial_increment,
 };
 
 use crate::assembly::Assembly;
 use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult, face_vertices, mean};
 use crate::{
-    Prepared, ProgressSink, active_loads, SolveOutput, SurfaceMesh, Timing, build_box_geometry_mm, held_motions, label_index,
-    scalar_field, solver_limits, static_results, steel_no_poisson, tied, unheld_groups, validate_job, vec3_norm, volume_field, vtu,
+    Prepared, ProgressSink, SolveOutput, SurfaceMesh, Timing, active_loads, build_box_geometry_mm, held_motions, label_index, scalar_field,
+    solver_limits, static_results, steel_no_poisson, tied, unheld_groups, validate_job, vec3_norm, volume_field, vtu,
 };
 
 /// Name of the FieldCraft step of a nonlinear static study.
@@ -61,8 +61,7 @@ pub const PENALTY_SCALE_LIMITS: (f64, f64) = (1e-4, 1e4);
 /// Total stabilization stiffness of a contact-held body over `E · L` (see the module docs).
 pub const STABILIZATION_FRACTION: f64 = 1e-4;
 /// Why contact needs a nonlinear study.
-pub const CONTACT_NEEDS_NONLINEAR: &str =
-    "Contact pairs require a Nonlinear Static study; use Bonded Ties for linear studies";
+pub const CONTACT_NEEDS_NONLINEAR: &str = "Contact pairs require a Nonlinear Static study; use Bonded Ties for linear studies";
 
 /// The FieldCraft contact pairs and stabilization springs of a prepared study.
 #[derive(Debug, Clone, Default)]
@@ -87,12 +86,7 @@ pub struct Stabilized {
 
 /// The checks of a nonlinear static study: its increment settings, every material's hardening
 /// modulus, then the common checks and the six-motion check (contact pairs count as joins).
-pub fn validate_nonlinear_job(
-    job: &WireJob,
-    asm: &Assembly<'_>,
-    initial_increment: f64,
-    max_increments: u32,
-) -> Result<(), WorkerError> {
+pub fn validate_nonlinear_job(job: &WireJob, asm: &Assembly<'_>, initial_increment: f64, max_increments: u32) -> Result<(), WorkerError> {
     if !(initial_increment.is_finite() && (MIN_INCREMENT..=1.0).contains(&initial_increment)) {
         return Err(WorkerError::invalid_hint(
             Some("analysis"),
@@ -160,9 +154,7 @@ pub fn fieldcraft_plastic(analysis: &WireAnalysisType, m: &WireMaterial) -> Opti
         return None;
     }
     match (m.yield_pa, m.hardening_modulus_pa) {
-        (Some(yield_stress), Some(hardening_modulus)) => {
-            Some(Plastic::Bilinear { yield_stress, hardening_modulus, hardening: Hardening::Isotropic })
-        }
+        (Some(yield_stress), Some(hardening_modulus)) => Some(Plastic::Bilinear { yield_stress, hardening_modulus, hardening: Hardening::Isotropic }),
         _ => None,
     }
 }
@@ -324,10 +316,7 @@ pub fn validate_contacts(job: &WireJob, asm: &Assembly<'_>) -> Result<(), Worker
         if let Some(scale) = contact.penalty_scale
             && !(scale.is_finite() && (lo..=hi).contains(&scale))
         {
-            return Err(WorkerError::invalid(
-                Some(name),
-                format!("the penalty scale must lie between {lo:e} and {hi:e}, got {scale}"),
-            ));
+            return Err(WorkerError::invalid(Some(name), format!("the penalty scale must lie between {lo:e} and {hi:e}, got {scale}")));
         }
     }
     Ok(())
@@ -340,18 +329,10 @@ pub fn fieldcraft_contact(contact: &WireContact, main: String, secondary: String
     let asked = contact.penalty_scale.unwrap_or(1.0);
     let penalty_scale = asked.clamp(lo, hi);
     if penalty_scale != asked {
-        warnings.push(format!(
-            "Contact '{}': penalty scale {asked} is above the solver's largest, {hi}, so {hi} is used",
-            contact.name
-        ));
+        warnings.push(format!("Contact '{}': penalty scale {asked} is above the solver's largest, {hi}, so {hi} is used", contact.name));
     }
     let friction = if contact.friction == 0.0 { Friction::NONE } else { Friction::coulomb(contact.friction) };
-    Contact {
-        surfaces: ContactSurfaces::Pair { main, secondary },
-        friction,
-        penalty_scale,
-        initial_penetration: InitialPenetration::Adjust,
-    }
+    Contact { surfaces: ContactSurfaces::Pair { main, secondary }, friction, penalty_scale, initial_penetration: InitialPenetration::Adjust }
 }
 
 /// Adds weak grounded springs to every group of tied bodies its own supports leave free (held
@@ -417,9 +398,7 @@ fn solver_error(e: fieldcraft_solver::Error) -> WorkerError {
     use fieldcraft_solver::Error;
     match e {
         Error::NotConverged(message) => WorkerError::NotConverged { message },
-        Error::Limit(message) if message.starts_with("step `") || message.contains("Newton iterations") => {
-            WorkerError::NotConverged { message }
-        }
+        Error::Limit(message) if message.starts_with("step `") || message.contains("Newton iterations") => WorkerError::NotConverged { message },
         other => WorkerError::Solver(other),
     }
 }
@@ -508,10 +487,9 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
     });
     let target = arc_length.as_ref().map_or(1.0, |a| a.max_load_factor);
     if final_load_factor < target {
-        summary.warnings.push(format!(
-            "The nonlinear solve reached only {:.1}% of the load; the results are at that load",
-            final_load_factor * 100.0
-        ));
+        summary
+            .warnings
+            .push(format!("The nonlinear solve reached only {:.1}% of the load; the results are at that load", final_load_factor * 100.0));
     }
     if let Some(points) = res.nonlinear.as_ref().map(|h| &h.critical_points)
         && !points.is_empty()
@@ -581,13 +559,7 @@ fn increment_point(frame: &Frame, iterations: usize) -> WireIncrementPoint {
             *acc += fk;
         }
     }
-    WireIncrementPoint {
-        load_factor: frame.load_factor,
-        max_displacement_m,
-        max_von_mises_pa,
-        reaction_force_mag_n: vec3_norm(reaction),
-        iterations,
-    }
+    WireIncrementPoint { load_factor: frame.load_factor, max_displacement_m, max_von_mises_pa, reaction_force_mag_n: vec3_norm(reaction), iterations }
 }
 
 /// The surface frame of a converged increment: displacements, `von_mises_avg` (when the frame
@@ -741,12 +713,7 @@ pub fn plastic_bar_job() -> WireJob {
             oracles::roller("Hold y", &["Y_MIN"], [None, Some(0.0), None]),
             oracles::roller("Hold z", &["Z_MIN"], [None, None, Some(0.0)]),
         ],
-        vec![WireLoad::ForceOnFaces {
-            name: "Pull".into(),
-            face_refs: Vec::new(),
-            face_names: vec!["X_MAX".into()],
-            force_n: [BAR_FORCE, 0.0, 0.0],
-        }],
+        vec![WireLoad::ForceOnFaces { name: "Pull".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], force_n: [BAR_FORCE, 0.0, 0.0] }],
     );
     job.material = plastic_steel();
     job.analysis = WireAnalysisType::NonlinearStatic {
@@ -943,12 +910,7 @@ pub fn contact_linear_refused_oracle() -> OracleResult<Vec<Check>> {
     };
     Ok(vec![
         Check::new("contact in a linear study refused as invalid input", f64::from(u8::from(wire.code == WireErrorCode::InvalidInput)), 1.0, 0.0),
-        Check::new(
-            "the refusal says contact needs a nonlinear study",
-            f64::from(u8::from(wire.message.contains(CONTACT_NEEDS_NONLINEAR))),
-            1.0,
-            0.0,
-        ),
+        Check::new("the refusal says contact needs a nonlinear study", f64::from(u8::from(wire.message.contains(CONTACT_NEEDS_NONLINEAR))), 1.0, 0.0),
     ])
 }
 
@@ -1121,10 +1083,7 @@ mod tests {
     #[test]
     fn contact_in_a_linear_study_is_refused() {
         assert_checks(&contact_linear_refused_oracle().expect("oracle"));
-        for analysis in [
-            WireAnalysisType::Modal { modes: 3, min_hz: None, max_hz: None },
-            WireAnalysisType::Buckle { modes: 2, shift: None },
-        ] {
+        for analysis in [WireAnalysisType::Modal { modes: 3, min_hz: None, max_hz: None }, WireAnalysisType::Buckle { modes: 2, shift: None }] {
             let mut job = contact_blocks_job("contact-other", Some(PRESS_N), None);
             job.analysis = analysis;
             let wire = wire_error(&job);
@@ -1248,7 +1207,14 @@ mod tests {
     }
 
     fn nonlinear(initial_increment: f64, max_increments: u32) -> WireAnalysisType {
-        WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, initial_increment, max_increments, line_search: false, arc_length: None, preload_loads: Vec::new() }
+        WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: true,
+            initial_increment,
+            max_increments,
+            line_search: false,
+            arc_length: None,
+            preload_loads: Vec::new(),
+        }
     }
 
     #[test]

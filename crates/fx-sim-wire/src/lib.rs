@@ -652,30 +652,11 @@ pub struct WireFace {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireAnalyticSurface {
-    Plane {
-        point_m: [f64; 3],
-        normal: [f64; 3],
-    },
-    Cylinder {
-        origin_m: [f64; 3],
-        axis: [f64; 3],
-        radius_m: f64,
-    },
-    Cone {
-        apex_m: [f64; 3],
-        axis: [f64; 3],
-        half_angle_rad: f64,
-    },
-    Sphere {
-        center_m: [f64; 3],
-        radius_m: f64,
-    },
-    Torus {
-        center_m: [f64; 3],
-        axis: [f64; 3],
-        major_m: f64,
-        minor_m: f64,
-    },
+    Plane { point_m: [f64; 3], normal: [f64; 3] },
+    Cylinder { origin_m: [f64; 3], axis: [f64; 3], radius_m: f64 },
+    Cone { apex_m: [f64; 3], axis: [f64; 3], half_angle_rad: f64 },
+    Sphere { center_m: [f64; 3], radius_m: f64 },
+    Torus { center_m: [f64; 3], axis: [f64; 3], major_m: f64, minor_m: f64 },
 }
 
 /// Isotropic engineering material in SI units.
@@ -884,10 +865,7 @@ pub enum WireLoad {
         pressure_pa: f64,
     },
     /// Body gravity acceleration in m/s².
-    Gravity {
-        name: String,
-        acceleration_m_s2: [f64; 3],
-    },
+    Gravity { name: String, acceleration_m_s2: [f64; 3] },
     /// Remote force & moment (torque) distributed onto face(s). If `point_m` is `None`, uses area-weighted face centroid.
     RemoteLoad {
         name: String,
@@ -916,12 +894,7 @@ pub enum WireLoad {
         force_n: [f64; 3],
     },
     /// Centrifugal body load (requires material density).
-    Centrifugal {
-        name: String,
-        angular_velocity_rad_s: f64,
-        point_m: [f64; 3],
-        axis: [f64; 3],
-    },
+    Centrifugal { name: String, angular_velocity_rad_s: f64, point_m: [f64; 3], axis: [f64; 3] },
     /// Uniform heat flux into the faces in W/m² (positive heats the part; Phase 3D).
     HeatFlux {
         name: String,
@@ -1013,11 +986,7 @@ impl WireLocalMeshSize {
 
 /// `refs` when not empty, otherwise every name in `names` on body 0.
 fn resolve_face_refs(refs: &[WireFaceRef], names: &[String]) -> Vec<WireFaceRef> {
-    if refs.is_empty() {
-        names.iter().map(|n| WireFaceRef { body: 0, face: n.clone() }).collect()
-    } else {
-        refs.to_vec()
-    }
+    if refs.is_empty() { names.iter().map(|n| WireFaceRef { body: 0, face: n.clone() }).collect() } else { refs.to_vec() }
 }
 
 /// One solid body in a multi-body assembly job (SI units).
@@ -1138,10 +1107,7 @@ pub struct WireWorkerInfo {
 impl WireWorkerInfo {
     /// Stable key for result caches: any change of protocol, worker or solver invalidates them.
     pub fn cache_fingerprint(&self) -> String {
-        format!(
-            "p{}:{}:{}:{}",
-            self.protocol_version, self.worker_version, self.worker_git_rev, self.fieldcraft_rev
-        )
+        format!("p{}:{}:{}:{}", self.protocol_version, self.worker_version, self.worker_git_rev, self.fieldcraft_rev)
     }
 }
 
@@ -1913,10 +1879,7 @@ impl<'a> Reader<'a> {
 
     fn take(&mut self, n: usize, what: &str) -> Result<&'a [u8], String> {
         let end = self.off.checked_add(n).ok_or_else(|| format!("{} offset overflow reading {what}", self.kind))?;
-        let slice = self
-            .bytes
-            .get(self.off..end)
-            .ok_or_else(|| format!("{} truncated reading {what} at byte {}", self.kind, self.off))?;
+        let slice = self.bytes.get(self.off..end).ok_or_else(|| format!("{} truncated reading {what} at byte {}", self.kind, self.off))?;
         self.off = end;
         Ok(slice)
     }
@@ -1953,11 +1916,7 @@ impl<'a> Reader<'a> {
     fn ensure(&self, n: usize, item_bytes: usize, what: &str) -> Result<(), String> {
         let need = n.checked_mul(item_bytes).ok_or_else(|| format!("{} {what} size overflow", self.kind))?;
         if need > self.remaining() {
-            return Err(format!(
-                "{} truncated: {what} needs {need} bytes, {} remain",
-                self.kind,
-                self.remaining()
-            ));
+            return Err(format!("{} truncated: {what} needs {need} bytes, {} remain", self.kind, self.remaining()));
         }
         Ok(())
     }
@@ -1983,9 +1942,7 @@ impl<'a> Reader<'a> {
     fn string(&mut self, what: &str) -> Result<String, String> {
         let len = self.count(&format!("{what} byte length"), MAX_SURFACE_STRING_BYTES)?;
         let raw = self.take(len, what)?;
-        std::str::from_utf8(raw)
-            .map(str::to_owned)
-            .map_err(|_| format!("{} {what} is not valid UTF-8", self.kind))
+        std::str::from_utf8(raw).map(str::to_owned).map_err(|_| format!("{} {what} is not valid UTF-8", self.kind))
     }
 }
 
@@ -2035,10 +1992,7 @@ impl WireSurfaceField {
         let nf32 = count_u32("face name", self.face_names.len(), MAX_SURFACE_FACES)?;
         let nframes32 = count_u32("frame", self.frames.len(), MAX_SURFACE_FRAMES)?;
         if self.tri_face.len() != nt {
-            return Err(format!(
-                "surface field has {} triangle face tags for {nt} triangles",
-                self.tri_face.len()
-            ));
+            return Err(format!("surface field has {} triangle face tags for {nt} triangles", self.tri_face.len()));
         }
         if self.tri_indices.iter().flatten().any(|&i| i >= nv32) {
             return Err("surface field triangle index out of bounds".into());
@@ -2075,11 +2029,7 @@ impl WireSurfaceField {
             put_str(&mut out, "frame label", &frame.label)?;
             put_f32(&mut out, frame.max_displacement_m);
             if frame.displacements_m.len() != nv {
-                return Err(format!(
-                    "surface frame '{}' has {} displacements for {nv} vertices",
-                    frame.label,
-                    frame.displacements_m.len()
-                ));
+                return Err(format!("surface frame '{}' has {} displacements for {nv} vertices", frame.label, frame.displacements_m.len()));
             }
             for u in &frame.displacements_m {
                 u.iter().for_each(|&c| put_f32(&mut out, c));
@@ -2177,16 +2127,14 @@ impl WireSurfaceField {
                 let name = r.string("field name")?;
                 let unit = r.string("field unit")?;
                 let loc_byte = r.u8("field location")?;
-                let location = FieldLocation::from_u8(loc_byte)
-                    .ok_or_else(|| format!("surface field '{name}' has invalid location byte {loc_byte}"))?;
+                let location =
+                    FieldLocation::from_u8(loc_byte).ok_or_else(|| format!("surface field '{name}' has invalid location byte {loc_byte}"))?;
                 let min_val = r.f32("field min")?;
                 let max_val = r.f32("field max")?;
                 let nvals = r.u32("field value count")? as usize;
                 let expected = location.value_count(nv, nt).ok_or("surface field value count overflow")?;
                 if nvals != expected {
-                    return Err(format!(
-                        "surface field '{name}' has {nvals} values, expected {expected} for {location:?}"
-                    ));
+                    return Err(format!("surface field '{name}' has {nvals} values, expected {expected} for {location:?}"));
                 }
                 let values = r.f32s(nvals, "field values")?;
                 fields.push(NamedScalarField { name, unit, location, min_val, max_val, values });
