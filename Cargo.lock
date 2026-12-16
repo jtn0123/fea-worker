@@ -44,6 +44,7 @@ name = "fea-worker"
 version = "0.1.0"
 dependencies = [
  "fieldcraft-decks",
+ "fieldcraft-explicit",
  "fieldcraft-fem",
  "fieldcraft-mesh",
  "fieldcraft-model",
@@ -62,6 +63,19 @@ source = "git+https://github.com/tangency-labs/fieldcraft?rev=cd61ee7077ff6554d1
 dependencies = [
  "fieldcraft-model",
  "libm",
+ "thiserror",
+]
+
+[[package]]
+name = "fieldcraft-explicit"
+version = "0.10.1"
+source = "git+https://github.com/tangency-labs/fieldcraft?rev=cd61ee7077ff6554d1c80d130f92c19815473381#cd61ee7077ff6554d1c80d130f92c19815473381"
+dependencies = [
+ "fieldcraft-fem",
+ "fieldcraft-model",
+ "fieldcraft-parallel",
+ "libm",
+ "serde",
  "thiserror",
 ]
 

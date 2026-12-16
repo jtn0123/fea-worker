@@ -179,6 +179,8 @@ pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSin
         fatigue: None,
         volume_field_file: None,
         topology: None,
+        drop_test: None,
+        psd: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field: None })
 }

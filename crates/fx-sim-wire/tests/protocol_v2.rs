@@ -140,6 +140,8 @@ fn golden_bundle() -> GoldenBundle {
         fatigue: None,
         volume_field_file: None,
         topology: None,
+        drop_test: None,
+        psd: None,
     };
     let error = WireError {
         protocol_version: PROTOCOL_VERSION,
@@ -969,4 +971,126 @@ fn phase_5d_topology_round_trip() {
     assert!(!v.as_object().expect("object").contains_key("compliance_history_j"));
     assert_eq!(serde_json::from_value::<WireTopologySummary>(v).expect("parses"), bare);
     assert_eq!(FIELD_DENSITY, "density");
+}
+
+/// Phase 5B additions: an older nonlinear request stays byte-identical, the arc length, preloads,
+/// drop test and random vibration take their defaults and round-trip, and the new summary blocks
+/// stay out of older summaries.
+#[test]
+fn phase_5b_drop_psd_preload_and_arc_length_round_trip() {
+    let base = golden_bundle();
+    let v = serde_json::to_value(&base.summary).expect("summary");
+    let obj = v.as_object().expect("summary object");
+    assert!(!obj.contains_key("drop_test") && !obj.contains_key("psd"));
+
+    // A nonlinear study without arc length or preloads writes neither key.
+    let v = serde_json::to_value(WireAnalysisType::nonlinear_default()).expect("nonlinear");
+    let obj = v.as_object().expect("analysis object");
+    assert!(!obj.contains_key("arc_length") && !obj.contains_key("preload_loads"));
+    let old: WireAnalysisType =
+        serde_json::from_value(serde_json::json!({ "kind": "nonlinear_static", "initial_increment": 0.1 })).expect("old nonlinear");
+    let WireAnalysisType::NonlinearStatic { arc_length, preload_loads, .. } = &old else { panic!("{old:?}") };
+    assert!(arc_length.is_none() && preload_loads.is_empty());
+
+    // Arc length defaults: cylindrical, up to the full load.
+    let arc: WireArcLength = serde_json::from_value(serde_json::json!({})).expect("bare arc");
+    assert_eq!(arc, WireArcLength { spherical: false, max_load_factor: 1.0 });
+    let mut job = base.job.clone();
+    job.analysis = WireAnalysisType::NonlinearStatic {
+        nonlinear_geometry: true,
+        initial_increment: 0.1,
+        max_increments: 50,
+        line_search: false,
+        arc_length: Some(WireArcLength { spherical: true, max_load_factor: 2.5 }),
+        preload_loads: vec!["Bolt".into()],
+    };
+    let text = serde_json::to_string_pretty(&job).expect("job");
+    let parsed: WireJob = serde_json::from_str(&text).expect("job parses");
+    assert_eq!(parsed, job);
+    assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(v["analysis"]["arc_length"]["spherical"], true);
+    assert_eq!(v["analysis"]["preload_loads"][0], "Bolt");
+
+    // Drop test defaults.
+    let drop: WireAnalysisType = serde_json::from_value(serde_json::json!({ "kind": "drop_test" })).expect("bare drop test");
+    assert_eq!(
+        drop,
+        WireAnalysisType::DropTest {
+            drop_height_m: 1.0,
+            initial_velocity_m_s: [0.0; 3],
+            floor_normal: [0.0, 0.0, 1.0],
+            floor_offset_m: 0.0005,
+            floor_friction: 0.2,
+            duration_s: 0.002,
+            frames: 20,
+            dt_scale: 0.85,
+            nonlinear_geometry: true,
+        }
+    );
+    assert!(drop.is_drop_test() && !drop.is_random_vibration() && drop.uses_structural());
+
+    // Random vibration defaults.
+    let psd: WireAnalysisType = serde_json::from_value(serde_json::json!({ "kind": "random_vibration" })).expect("bare psd");
+    assert_eq!(
+        psd,
+        WireAnalysisType::RandomVibration {
+            direction: [0.0, 0.0, 1.0],
+            damping_ratio: 0.02,
+            psd_table: Vec::new(),
+            log_log: true,
+            max_modes: 15,
+        }
+    );
+    assert!(psd.is_random_vibration() && !psd.is_drop_test());
+
+    let mut summary = base.summary;
+    summary.drop_test = Some(WireDropSummary {
+        impact_velocity_m_s: 4.43,
+        duration_s: 0.002,
+        increments: 12_000,
+        min_dt_s: 1.6e-7,
+        peak_von_mises_pa: 3.1e8,
+        peak_displacement_m: 2.0e-3,
+        peak_contact_force_n: 8.0e4,
+        peak_deceleration_g: 1.3e5,
+        energy_balance_rel: 4.6e-4,
+        history: vec![WireDropHistoryPoint {
+            time_s: 0.0,
+            max_displacement_m: 0.0,
+            max_von_mises_pa: 0.0,
+            kinetic_energy_j: 0.125,
+            internal_energy_j: 0.0,
+            contact_force_n: 0.0,
+        }],
+    });
+    summary.psd = Some(WirePsdSummary {
+        direction: [0.0, 1.0, 0.0],
+        modes_used: 10,
+        input_rms_g: 3.1305,
+        max_disp_1sigma_m: 8.3e-5,
+        max_disp_3sigma_m: 2.5e-4,
+        max_von_mises_1sigma_pa: 7.4e6,
+        max_von_mises_3sigma_pa: 2.2e7,
+        modal_frequencies_hz: vec![204.0, 1270.0],
+        modal_rms: vec![8.3e-5, 1.0e-6],
+    });
+    let text = serde_json::to_string_pretty(&summary).expect("summary");
+    let parsed: WireResultSummary = serde_json::from_str(&text).expect("summary parses");
+    assert_eq!(parsed, summary);
+    assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(v["drop_test"]["increments"], 12_000);
+    assert_eq!(v["psd"]["modes_used"], 10);
+
+    // Empty histories and lists are left out and come back empty.
+    let bare = WireDropSummary { history: Vec::new(), ..summary.drop_test.clone().expect("drop") };
+    let v = serde_json::to_value(&bare).expect("bare drop");
+    assert!(!v.as_object().expect("object").contains_key("history"));
+    assert_eq!(serde_json::from_value::<WireDropSummary>(v).expect("parses"), bare);
+    let bare = WirePsdSummary { modal_frequencies_hz: Vec::new(), modal_rms: Vec::new(), ..summary.psd.clone().expect("psd") };
+    let v = serde_json::to_value(&bare).expect("bare psd");
+    let obj = v.as_object().expect("object");
+    assert!(!obj.contains_key("modal_frequencies_hz") && !obj.contains_key("modal_rms"));
+    assert_eq!(serde_json::from_value::<WirePsdSummary>(v).expect("parses"), bare);
 }

@@ -126,6 +126,13 @@ pub enum WireAnalysisType {
         /// Backtracking line search on each Newton step.
         #[serde(default)]
         line_search: bool,
+        /// Riks–Crisfield arc-length control instead of load control (Phase 5B).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arc_length: Option<WireArcLength>,
+        /// Names of loads applied first as a preload over the first half of the step and then
+        /// held, while every other load waits and rises over the second half (Phase 5B).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preload_loads: Vec<String>,
     },
     /// Transient heat conduction from a uniform initial temperature, integrated by the
     /// generalized trapezoidal (θ) method with fixed time increments (Phase 4C).
@@ -172,6 +179,116 @@ pub enum WireAnalysisType {
         #[serde(default = "default_topo_max_iterations")]
         max_iterations: u32,
     },
+    /// Explicit dynamics drop test / impact onto a rigid floor plane (Phase 5B).
+    DropTest {
+        /// Drop height in metres (used when `initial_velocity_m_s` is all zeros; default `1.0`).
+        #[serde(default = "default_drop_height_m")]
+        drop_height_m: f64,
+        /// Optional explicit initial velocity vector [vx, vy, vz] m/s (overrides `drop_height_m` when non-zero).
+        #[serde(default)]
+        initial_velocity_m_s: [f64; 3],
+        /// Outward unit normal of the rigid floor pointing toward the dropped body (default `[0.0, 0.0, 1.0]`).
+        #[serde(default = "default_floor_normal")]
+        floor_normal: [f64; 3],
+        /// Clearance in metres between the lowest node and the floor at `t = 0` (default `0.0005`).
+        #[serde(default = "default_floor_offset_m")]
+        floor_offset_m: f64,
+        /// Coulomb friction coefficient against the rigid floor in `[0.0, 2.0]` (default `0.2`).
+        #[serde(default = "default_floor_friction")]
+        floor_friction: f64,
+        /// Total simulated duration in seconds (default `0.002`).
+        #[serde(default = "default_drop_duration_s")]
+        duration_s: f64,
+        /// Output frames written to `FXSF` v2 in `2..=60` (default `20`).
+        #[serde(default = "default_drop_frames")]
+        frames: u32,
+        /// Fraction of stable CFL time step in `(0.1, 1.0]` (default `0.85`).
+        #[serde(default = "default_drop_dt_scale")]
+        dt_scale: f64,
+        /// Large-deformation updated Lagrangian formulation (default `true`).
+        #[serde(default = "default_true")]
+        nonlinear_geometry: bool,
+    },
+    /// Base-excited random vibration (PSD) modal superposition (Phase 5B).
+    RandomVibration {
+        /// Base-excitation direction vector (normalized internally; default `[0.0, 0.0, 1.0]`).
+        #[serde(default = "default_floor_normal")]
+        direction: [f64; 3],
+        /// Uniform critical modal damping ratio `ζ ∈ (0, 1)` (default `0.02`).
+        #[serde(default = "default_psd_damping")]
+        damping_ratio: f64,
+        /// One-sided base acceleration PSD breakpoints `[frequency_hz, psd_g2_per_hz]`, ascending in Hz.
+        #[serde(default)]
+        psd_table: Vec<[f64; 2]>,
+        /// `true` = power-law log-log interpolation (default), `false` = linear.
+        #[serde(default = "default_true")]
+        log_log: bool,
+        /// Number of elastic modes to extract and superpose in `1..=60` (default `15`).
+        #[serde(default = "default_psd_max_modes")]
+        max_modes: u32,
+    },
+}
+
+/// Riks–Crisfield arc-length control for snap-through / limit points (Phase 5B).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireArcLength {
+    /// `false` = Crisfield cylindrical arc (default), `true` = spherical arc.
+    #[serde(default)]
+    pub spherical: bool,
+    /// Stop once load factor reaches this positive cap (default `1.0`).
+    #[serde(default = "default_arc_max_load_factor")]
+    pub max_load_factor: f64,
+}
+
+/// Default load-factor cap of an arc-length step (Phase 5B).
+pub fn default_arc_max_load_factor() -> f64 {
+    1.0
+}
+
+/// Default drop height of a drop test in metres (Phase 5B).
+pub fn default_drop_height_m() -> f64 {
+    1.0
+}
+
+/// Default floor normal of a drop test, and base-excitation direction of a random vibration
+/// study (`+Z`, Phase 5B).
+pub fn default_floor_normal() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+
+/// Default clearance between the lowest node and the floor at `t = 0` in metres (Phase 5B).
+pub fn default_floor_offset_m() -> f64 {
+    0.0005
+}
+
+/// Default Coulomb friction coefficient against the rigid floor (Phase 5B).
+pub fn default_floor_friction() -> f64 {
+    0.2
+}
+
+/// Default simulated duration of a drop test in seconds (Phase 5B).
+pub fn default_drop_duration_s() -> f64 {
+    0.002
+}
+
+/// Default number of output frames of a drop test (Phase 5B).
+pub fn default_drop_frames() -> u32 {
+    20
+}
+
+/// Default fraction of the stable time step of a drop test (Phase 5B).
+pub fn default_drop_dt_scale() -> f64 {
+    0.85
+}
+
+/// Default uniform modal damping ratio of a random vibration study (Phase 5B).
+pub fn default_psd_damping() -> f64 {
+    0.02
+}
+
+/// Default number of modes a random vibration study superposes (Phase 5B).
+pub fn default_psd_max_modes() -> u32 {
+    15
 }
 
 /// Default target kept volume fraction of a topology optimization (Phase 5D).
@@ -285,7 +402,19 @@ impl WireAnalysisType {
             initial_increment: default_initial_increment(),
             max_increments: default_max_increments(),
             line_search: false,
+            arc_length: None,
+            preload_loads: Vec::new(),
         }
+    }
+
+    /// `true` for [`WireAnalysisType::DropTest`] (Phase 5B).
+    pub fn is_drop_test(&self) -> bool {
+        matches!(self, Self::DropTest { .. })
+    }
+
+    /// `true` for [`WireAnalysisType::RandomVibration`] (Phase 5B).
+    pub fn is_random_vibration(&self) -> bool {
+        matches!(self, Self::RandomVibration { .. })
     }
 
     /// `true` when the study solves displacements (every kind but steady and transient thermal).
@@ -952,6 +1081,55 @@ pub struct WireResultSummary {
     /// SIMP topology optimization summary (Phase 5D).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<WireTopologySummary>,
+    /// Explicit dynamics drop test summary (Phase 5B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_test: Option<WireDropSummary>,
+    /// Random vibration (PSD) summary (Phase 5B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psd: Option<WirePsdSummary>,
+}
+
+/// One sample of a drop test's time history (Phase 5B).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireDropHistoryPoint {
+    pub time_s: f64,
+    pub max_displacement_m: f64,
+    pub max_von_mises_pa: f64,
+    pub kinetic_energy_j: f64,
+    pub internal_energy_j: f64,
+    pub contact_force_n: f64,
+}
+
+/// Results of an explicit dynamics drop test (Phase 5B).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireDropSummary {
+    pub impact_velocity_m_s: f64,
+    pub duration_s: f64,
+    pub increments: u64,
+    pub min_dt_s: f64,
+    pub peak_von_mises_pa: f64,
+    pub peak_displacement_m: f64,
+    pub peak_contact_force_n: f64,
+    pub peak_deceleration_g: f64,
+    pub energy_balance_rel: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<WireDropHistoryPoint>,
+}
+
+/// Results of a base-excited random vibration (PSD) study (Phase 5B).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WirePsdSummary {
+    pub direction: [f64; 3],
+    pub modes_used: usize,
+    pub input_rms_g: f64,
+    pub max_disp_1sigma_m: f64,
+    pub max_disp_3sigma_m: f64,
+    pub max_von_mises_1sigma_pa: f64,
+    pub max_von_mises_3sigma_pa: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modal_frequencies_hz: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modal_rms: Vec<f64>,
 }
 
 /// Results of a SIMP topology optimization (Phase 5D).

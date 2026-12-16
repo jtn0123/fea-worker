@@ -14,6 +14,7 @@ fieldcraft-mesh = { workspace = true }
 fieldcraft-fem = { workspace = true }
 fieldcraft-solver = { workspace = true }
 fieldcraft-decks = { workspace = true }
+fieldcraft-explicit = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

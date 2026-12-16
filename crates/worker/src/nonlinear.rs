@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use fieldcraft_model::contact::PENALTY_SCALE_RANGE;
 use fieldcraft_model::{
-    Contact, ContactSurfaces, Direction, Friction, Hardening, InitialPenetration, MAX_NONLINEAR_INCREMENTS, Model,
+    ArcConstraint, ArcLength, Contact, ContactSurfaces, Direction, Friction, Hardening, InitialPenetration, MAX_NONLINEAR_INCREMENTS, Model,
     NonlinearStatic, Plastic, Procedure, Set, Spring, Target,
 };
 use fieldcraft_solver::StaticResult;
@@ -32,14 +32,14 @@ use fieldcraft_solver::nonlinear::Frame;
 use fx_sim_wire::{
     FIELD_CONTACT_PRESSURE, FIELD_PLASTIC_STRAIN, FieldLocation, SurfaceFrame, WireAnalysisType, WireConstraint,
     WireContact, WireContactSummary, WireErrorCode, WireFaceRef, WireIncrementPoint, WireJob, WireLoad, WireMaterial,
-    WireNonlinearSummary, WireStage, WireSurfaceField, default_initial_increment,
+    WireArcLength, WireNonlinearSummary, WireStage, WireSurfaceField, default_initial_increment,
 };
 
 use crate::assembly::Assembly;
 use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult, face_vertices, mean};
 use crate::{
-    Prepared, ProgressSink, SolveOutput, SurfaceMesh, Timing, build_box_geometry_mm, held_motions, label_index,
+    Prepared, ProgressSink, active_loads, SolveOutput, SurfaceMesh, Timing, build_box_geometry_mm, held_motions, label_index,
     scalar_field, solver_limits, static_results, steel_no_poisson, tied, unheld_groups, validate_job, vec3_norm, volume_field, vtu,
 };
 
@@ -114,7 +114,7 @@ pub fn validate_nonlinear_job(
 
 /// A material's hardening modulus: finite, `>= 0`, below Young's modulus, and only with a
 /// positive yield stress.
-fn validate_hardening(m: &WireMaterial) -> Result<(), WorkerError> {
+pub fn validate_hardening(m: &WireMaterial) -> Result<(), WorkerError> {
     let Some(h) = m.hardening_modulus_pa else {
         return Ok(());
     };
@@ -153,9 +153,10 @@ pub fn warn_elastic_materials(asm: &Assembly<'_>, warnings: &mut Vec<String>) {
 }
 
 /// FieldCraft's plasticity of `m`: bilinear with isotropic hardening when the study is nonlinear
-/// and the material has both a yield stress and a hardening modulus (validated beforehand).
+/// (a nonlinear static study or an explicit drop test) and the material has both a yield stress
+/// and a hardening modulus (validated beforehand).
 pub fn fieldcraft_plastic(analysis: &WireAnalysisType, m: &WireMaterial) -> Option<Plastic> {
-    if !analysis.is_nonlinear() {
+    if !(analysis.is_nonlinear() || analysis.is_drop_test()) {
         return None;
     }
     match (m.yield_pa, m.hardening_modulus_pa) {
@@ -178,6 +179,96 @@ pub fn procedure(nonlinear_geometry: bool, initial_increment: f64, max_increment
         line_search,
         ..NonlinearStatic::default()
     })
+}
+
+/// Largest load factor an arc-length step may stop at.
+pub const MAX_ARC_LOAD_FACTOR: f64 = 1e3;
+
+/// The step fraction at which the preload is complete and the service loads start (Phase 5B).
+pub const PRELOAD_FRACTION: f64 = 0.5;
+
+/// Load path of a preload: up to full value over the first half of the step, then held.
+pub const PRELOAD_PATH: [[f64; 2]; 3] = [[0.0, 0.0], [PRELOAD_FRACTION, 1.0], [1.0, 1.0]];
+
+/// Load path of a service load in a preloaded step: zero over the first half, then up to full.
+pub const SERVICE_PATH: [[f64; 2]; 3] = [[0.0, 0.0], [PRELOAD_FRACTION, 0.0], [1.0, 1.0]];
+
+/// The checks of a nonlinear study's load control (Phase 5B): an arc-length cap that is a positive
+/// number up to [`MAX_ARC_LOAD_FACTOR`], no arc length together with preloads or contact pairs
+/// (FieldCraft's arc-length steps find their own load factor and take neither), and preload names
+/// that name active mechanical loads of the study.
+pub fn validate_control(job: &WireJob, arc: Option<&WireArcLength>, preload_loads: &[String]) -> Result<(), WorkerError> {
+    if let Some(arc) = arc {
+        if !(arc.max_load_factor.is_finite() && arc.max_load_factor > 0.0 && arc.max_load_factor <= MAX_ARC_LOAD_FACTOR) {
+            return Err(WorkerError::invalid_hint(
+                Some("analysis"),
+                format!("the arc-length maximum load factor must be a positive number up to {MAX_ARC_LOAD_FACTOR}, got {}", arc.max_load_factor),
+                "Use 1 to stop at the full load.",
+            ));
+        }
+        if !preload_loads.is_empty() {
+            return Err(WorkerError::invalid_hint(
+                Some("analysis"),
+                "arc-length control finds its own load factor, so it cannot also apply preloads",
+                "Use load control (no arc length) for a preloaded study, or remove the preloads.",
+            ));
+        }
+        if let Some(first) = job.contacts.first() {
+            return Err(WorkerError::invalid_hint(
+                Some(&first.name),
+                "arc-length control does not support contact pairs yet",
+                "Use load control for a study with contact pairs, or bond the faces with a tie.",
+            ));
+        }
+        if job.loads.iter().all(|l| l.is_thermal()) {
+            return Err(WorkerError::invalid_hint(
+                Some("analysis"),
+                "arc-length control scales the loads, but the study has no mechanical load",
+                "Add a force, pressure or other mechanical load to follow its equilibrium path.",
+            ));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for name in preload_loads {
+        if !seen.insert(name.as_str()) {
+            return Err(WorkerError::invalid(Some(name), format!("load '{name}' is listed twice as a preload")));
+        }
+        match job.loads.iter().find(|l| l.name() == name) {
+            None => {
+                return Err(WorkerError::invalid_hint(
+                    Some(name),
+                    format!("the preload '{name}' is not a load of the study"),
+                    "List the names of the study's loads that act as preloads.",
+                ));
+            }
+            Some(l) if l.is_thermal() => {
+                return Err(WorkerError::invalid(Some(name), format!("the heat load '{name}' cannot be a preload of a nonlinear static study")));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Sets the arc-length control or the preload load paths of a validated nonlinear `procedure`;
+/// `named` holds every active load's FieldCraft name and user name.
+pub fn apply_control(procedure: &mut Procedure, arc: Option<&WireArcLength>, preload_loads: &[String], named: &[(String, &str)]) {
+    let Procedure::NonlinearStatic(nl) = procedure else {
+        return;
+    };
+    if let Some(arc) = arc {
+        nl.arc_length = Some(ArcLength {
+            constraint: if arc.spherical { ArcConstraint::Spherical } else { ArcConstraint::Cylindrical },
+            max_load_factor: arc.max_load_factor,
+            displacement_limit: None,
+        });
+    }
+    if !preload_loads.is_empty() {
+        for (fc_name, user) in named {
+            let path = if preload_loads.iter().any(|p| p == user) { PRELOAD_PATH } else { SERVICE_PATH };
+            nl.load_paths.insert(fc_name.clone(), path.to_vec());
+        }
+    }
 }
 
 /// The checks of the contact pairs (any study): only in a nonlinear static study, unique
@@ -335,10 +426,20 @@ fn solver_error(e: fieldcraft_solver::Error) -> WorkerError {
 
 /// Solve a prepared nonlinear static study and recover its frames, history and contact results.
 pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, contacts } = prepared;
-    let WireAnalysisType::NonlinearStatic { nonlinear_geometry, .. } = job.analysis else {
+    let Prepared { qmesh, mut model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, contacts } = prepared;
+    let WireAnalysisType::NonlinearStatic { nonlinear_geometry, ref arc_length, ref preload_loads, .. } = job.analysis else {
         return Err(WorkerError::Internal("a nonlinear solve of a study that is not nonlinear".into()));
     };
+    // Load control: FieldCraft checks the load paths against the step's active loads, so they
+    // are set once the loads exist.
+    if arc_length.is_some() || !preload_loads.is_empty() {
+        let named: Vec<(String, &str)> =
+            active_loads(job).into_iter().enumerate().map(|(idx, l)| (crate::fc_load_name(idx, l.name()), l.name())).collect();
+        let mut step =
+            model.step(NONLINEAR_STEP).cloned().ok_or_else(|| WorkerError::Internal("the nonlinear study has no nonlinear step".into()))?;
+        apply_control(&mut step.procedure, arc_length.as_ref(), preload_loads, &named);
+        model.replace_step(step)?;
+    }
     progress(WireStage::Solving, "Solving load increments", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
@@ -405,11 +506,18 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
         history: points,
         contacts: contact_summaries,
     });
-    if final_load_factor < 1.0 {
+    let target = arc_length.as_ref().map_or(1.0, |a| a.max_load_factor);
+    if final_load_factor < target {
         summary.warnings.push(format!(
             "The nonlinear solve reached only {:.1}% of the load; the results are at that load",
             final_load_factor * 100.0
         ));
+    }
+    if let Some(points) = res.nonlinear.as_ref().map(|h| &h.critical_points)
+        && !points.is_empty()
+    {
+        let list: Vec<String> = points.iter().map(|p| format!("{:?} at λ = {:.4}", p.kind, p.load_factor)).collect();
+        summary.warnings.push(format!("The equilibrium path passed critical points: {}", list.join(", ")));
     }
 
     // Frames: the thinned converged increments, then the final state with every field.
@@ -646,6 +754,8 @@ pub fn plastic_bar_job() -> WireJob {
         initial_increment: default_initial_increment(),
         max_increments: 40,
         line_search: false,
+        arc_length: None,
+        preload_loads: Vec::new(),
     };
     job
 }
@@ -706,6 +816,8 @@ pub fn large_deflection_job(nonlinear: bool) -> WireJob {
             initial_increment: 0.1,
             max_increments: 40,
             line_search: false,
+            arc_length: None,
+            preload_loads: Vec::new(),
         };
     }
     job
@@ -840,6 +952,99 @@ pub fn contact_linear_refused_oracle() -> OracleResult<Vec<Check>> {
     ])
 }
 
+/// Service force pulling block B away from A after the preload (N).
+const SERVICE_N: f64 = 100.0;
+
+/// The pressed contact blocks with the `1000 N` press as the preload `"Preload"` and a `100 N`
+/// service load `"Service"` pulling B's `+x` face away from A: the preload ramps in over the first
+/// half of the step and holds, the service load ramps in over the second half.
+pub fn preload_blocks_job() -> WireJob {
+    let mut job = contact_blocks_job("oracle-preload-blocks", Some(PRESS_N), None);
+    let preload = job.loads.first_mut();
+    if let Some(WireLoad::ForceOnFaces { name, .. }) = preload {
+        *name = "Preload".into();
+    }
+    job.loads.push(WireLoad::ForceOnFaces {
+        name: "Service".into(),
+        face_refs: refs(1, "X_MAX"),
+        face_names: Vec::new(),
+        force_n: [SERVICE_N, 0.0, 0.0],
+    });
+    if let WireAnalysisType::NonlinearStatic { preload_loads, .. } = &mut job.analysis {
+        *preload_loads = vec!["Preload".into()];
+    }
+    job
+}
+
+/// Mean value of node field `name` over CAD face `face` in the frame labelled `label`.
+fn frame_face_mean(field: &WireSurfaceField, label: &str, name: &str, face: &str) -> OracleResult<f64> {
+    let k = field.frames.iter().position(|f| f.label == label).ok_or_else(|| format!("no frame labelled '{label}'"))?;
+    let f = field.field(k, name).ok_or_else(|| format!("frame '{label}' has no '{name}'"))?;
+    Ok(mean(face_vertices(field, face)?.into_iter().filter_map(|v| f.values.get(v).map(|x| f64::from(*x)))))
+}
+
+/// Gate 14 (3): bolt-style preload sequencing. At `t = 0.5` the preload alone has closed the
+/// contact (reaction `F_p`, pressure `F_p / A`); at `t = 1` the service load acts on top of it
+/// (reaction `F_p − F_s`, the contact still closed).
+pub fn preload_oracle() -> OracleResult<Vec<Check>> {
+    let out = solve(&preload_blocks_job())?;
+    let nl = nonlinear_of(&out)?;
+    let at = |lf: f64| nl.history.iter().find(|p| (p.load_factor - lf).abs() < 1e-9).map(|p| p.reaction_force_mag_n);
+    let half = at(PRELOAD_FRACTION).ok_or("no increment ends at t = 0.5")?;
+    let full = at(1.0).ok_or("no increment ends at t = 1")?;
+    let c = contact_of(nl)?;
+    let half_pressure = frame_face_mean(&out.surface_field, &load_label(PRELOAD_FRACTION), FIELD_CONTACT_PRESSURE, "B::X_MIN")?;
+    let full_pressure = final_face_mean(&out.surface_field, FIELD_CONTACT_PRESSURE, "B::X_MIN")?;
+    let area = BLOCK_MM * BLOCK_MM * 1e-6;
+    Ok(vec![
+        Check::new("preload: reaction at t = 0.5 (preload only, N)", half, PRESS_N, 0.02),
+        Check::new("preload: contact pressure at t = 0.5 (F_p / A, Pa)", half_pressure, PRESS_N / area, 0.02),
+        Check::new("preload: reaction at t = 1 (preload − service, N)", full, PRESS_N - SERVICE_N, 0.02),
+        Check::new("preload: contact pressure at t = 1 ((F_p − F_s) / A, Pa)", full_pressure, (PRESS_N - SERVICE_N) / area, 0.02),
+        Check::new("preload: contact closed at t = 1", f64::from(u8::from(c.closed_nodes > 0)), 1.0, 0.0),
+        Check::new("preload: final load factor", nl.final_load_factor, 1.0, 1e-12),
+    ])
+}
+
+/// The large-deflection cantilever under Riks–Crisfield cylindrical arc-length control up to the
+/// full tip load.
+pub fn riks_cantilever_job() -> WireJob {
+    let mut job = large_deflection_job(true);
+    job.job_id = "oracle-riks-cantilever".into();
+    if let WireAnalysisType::NonlinearStatic { arc_length, .. } = &mut job.analysis {
+        *arc_length = Some(WireArcLength { spherical: false, max_load_factor: 1.0 });
+    }
+    job
+}
+
+/// Largest load factor the arc-length step may overshoot its cap by in the oracle.
+const RIKS_OVERSHOOT: f64 = 1.25;
+
+/// Gate 14 (4): Riks arc-length control follows the cantilever's equilibrium path to its cap: it
+/// converges, reaches `λ ≥ 1`, stays in equilibrium, and its tip deflection matches a
+/// load-controlled solve at the same final load factor within 1%.
+pub fn riks_oracle() -> OracleResult<Vec<Check>> {
+    let out = solve(&riks_cantilever_job())?;
+    let nl = nonlinear_of(&out)?;
+    let lambda = nl.final_load_factor;
+    let tip = final_face_mean(&out.surface_field, "disp_z", "X_MAX")?;
+    let mut reference = large_deflection_job(true);
+    for load in &mut reference.loads {
+        if let WireLoad::ForceOnFaces { force_n, .. } = load {
+            *force_n = force_n.map(|f| f * lambda);
+        }
+    }
+    let load_controlled = solve(&reference)?;
+    let reference_tip = final_face_mean(&load_controlled.surface_field, "disp_z", "X_MAX")?;
+    Ok(vec![
+        Check::at_least("Riks: final load factor ≥ 1", lambda, 1.0 - 1e-9),
+        Check::at_most("Riks: final load factor ≤ 1.25 (overshoot)", lambda, RIKS_OVERSHOOT),
+        Check::at_least("Riks: converged increments ≥ 2", nl.converged_increments as f64, 2.0),
+        Check::new("Riks: tip deflection vs load control at the same λ", tip, reference_tip, 0.01),
+        Check::at_most("Riks: equilibrium error (relative)", out.summary.equilibrium_error_rel, 1e-4),
+    ])
+}
+
 /// The nonlinear oracles `fea-worker self-test` runs (Gate 10).
 pub fn all_nonlinear_oracles() -> Vec<(&'static str, oracles::Oracle)> {
     vec![
@@ -964,6 +1169,51 @@ mod tests {
         assert_eq!(wire_error(&job).code, WireErrorCode::UnknownFace);
     }
 
+    fn set_control(j: &mut WireJob, arc: Option<WireArcLength>, preloads: &[&str]) {
+        if let WireAnalysisType::NonlinearStatic { arc_length, preload_loads, .. } = &mut j.analysis {
+            *arc_length = arc;
+            *preload_loads = preloads.iter().map(|p| (*p).to_string()).collect();
+        }
+    }
+
+    #[test]
+    fn bad_arc_length_and_preloads_are_refused() {
+        let arc = |max_load_factor: f64| Some(WireArcLength { spherical: false, max_load_factor });
+        let cases: Vec<(&str, WireJob, Edit)> = vec![
+            ("maximum load factor", large_deflection_job(true), Box::new(move |j| set_control(j, arc(0.0), &[]))),
+            ("maximum load factor", large_deflection_job(true), Box::new(move |j| set_control(j, arc(f64::NAN), &[]))),
+            ("maximum load factor", large_deflection_job(true), Box::new(move |j| set_control(j, arc(1e4), &[]))),
+            ("cannot also apply preloads", large_deflection_job(true), Box::new(move |j| set_control(j, arc(1.0), &["Tip"]))),
+            ("does not support contact pairs", preload_blocks_job(), Box::new(move |j| set_control(j, arc(1.0), &[]))),
+            ("is not a load of the study", preload_blocks_job(), Box::new(|j| set_control(j, None, &["Bolt"]))),
+            ("listed twice", preload_blocks_job(), Box::new(|j| set_control(j, None, &["Preload", "Preload"]))),
+        ];
+        for (want, base, edit) in cases {
+            let mut job = base;
+            edit(&mut job);
+            let wire = wire_error(&job);
+            assert_eq!(wire.code, WireErrorCode::InvalidInput, "{want}: {}", wire.message);
+            assert!(wire.message.contains(want), "{want}: {}", wire.message);
+        }
+    }
+
+    #[test]
+    fn preload_paths_hold_the_preload_and_ramp_the_rest() {
+        let mut p = procedure(true, 0.1, 30, false);
+        let named = vec![("LD_0_Preload".to_string(), "Preload"), ("LD_1_Service".to_string(), "Service")];
+        apply_control(&mut p, None, &["Preload".into()], &named);
+        let Procedure::NonlinearStatic(nl) = &p else { panic!("not nonlinear") };
+        assert!(nl.arc_length.is_none());
+        assert_eq!(nl.load_paths.get("LD_0_Preload"), Some(&PRELOAD_PATH.to_vec()));
+        assert_eq!(nl.load_paths.get("LD_1_Service"), Some(&SERVICE_PATH.to_vec()));
+        let mut p = procedure(true, 0.1, 30, false);
+        apply_control(&mut p, Some(&WireArcLength { spherical: true, max_load_factor: 2.0 }), &[], &named);
+        let Procedure::NonlinearStatic(nl) = &p else { panic!("not nonlinear") };
+        let arc = nl.arc_length.as_ref().expect("arc length");
+        assert!(matches!(arc.constraint, ArcConstraint::Spherical) && arc.max_load_factor == 2.0);
+        assert!(nl.load_paths.is_empty());
+    }
+
     #[test]
     fn bad_hardening_and_increments_are_refused() {
         let base = plastic_bar_job();
@@ -998,7 +1248,7 @@ mod tests {
     }
 
     fn nonlinear(initial_increment: f64, max_increments: u32) -> WireAnalysisType {
-        WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, initial_increment, max_increments, line_search: false }
+        WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, initial_increment, max_increments, line_search: false, arc_length: None, preload_loads: Vec::new() }
     }
 
     #[test]

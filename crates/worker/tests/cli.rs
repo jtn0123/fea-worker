@@ -263,6 +263,8 @@ fn nonlinear_plastic_bar_writes_history_frames_and_peeq() {
         initial_increment: 0.25,
         max_increments: 40,
         line_search: false,
+        arc_length: None,
+        preload_loads: Vec::new(),
     };
     job.export_volume_vtu = true;
     let request = serde_json::to_value(&job).expect("job");

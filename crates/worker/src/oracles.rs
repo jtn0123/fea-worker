@@ -757,6 +757,17 @@ pub fn topology_cantilever_simp_gate() -> OracleResult<Vec<Check>> {
     ])
 }
 
+/// Gate 14 (Phase 5B): explicit drop test, random vibration PSD, bolt-style preload sequencing and
+/// Riks arc-length control, by name.
+pub fn phase5b_drop_psd_preload_riks_gates() -> Vec<(&'static str, Oracle)> {
+    vec![
+        ("Drop test: 20 mm steel block onto a rigid floor at 2 m/s (explicit, Tet4)", crate::drop_test::drop_block_oracle),
+        ("Random vibration: 200×10×10 mm cantilever, 0.01 g²/Hz 20–1000 Hz (Miles)", crate::psd::psd_cantilever_oracle),
+        ("Bolt-style preload: 1000 N preload then 100 N service on contact blocks", crate::nonlinear::preload_oracle),
+        ("Riks arc length: large-deflection cantilever to λ = 1 vs load control", crate::nonlinear::riks_oracle),
+    ]
+}
+
 /// Every Phase 2C oracle, by name.
 pub fn all_oracles() -> Vec<(&'static str, Oracle)> {
     vec![
@@ -822,5 +833,13 @@ mod tests {
     #[test]
     fn simp_cantilever_passes_gate_13() {
         assert_all(topology_cantilever_simp_gate());
+    }
+
+    #[test]
+    fn drop_psd_preload_and_riks_pass_gate_14() {
+        for (title, oracle) in phase5b_drop_psd_preload_riks_gates() {
+            println!("{title}");
+            assert_all(oracle());
+        }
     }
 }

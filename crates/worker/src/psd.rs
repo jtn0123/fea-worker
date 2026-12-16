@@ -1,0 +1,539 @@
+//! Phase 5B base-excited random vibration (power spectral density, PSD).
+//!
+//! A random vibration study shares the modal pipeline (validation, meshing, supports), extracts
+//! up to `max_modes` natural modes of the supported structure with
+//! [`fieldcraft_solver::solve_frequency`] and superposes them under a one-sided base-acceleration
+//! PSD with [`fieldcraft_solver::solve_psd`] (full cross-modal correlation, Segalman–Preumont RMS
+//! von Mises stress).
+//!
+//! The wire PSD table is in `[Hz, g²/Hz]`; FieldCraft takes SI `[Hz, (m/s²)²/Hz]`, so each
+//! density is multiplied by `g₀² = 9.80665²`.
+//!
+//! Results:
+//! - `surface_field.bin` (`FXSF` v2) has two frames: `1σ RMS` and `3σ Peak`, each with the RMS
+//!   relative displacement vector, `von_mises_avg` (Pa), `disp_mag`, `disp_x/y/z` (m).
+//! - `volume_field.bin` (`FXVF` v1) holds the `3σ Peak` field for section cuts.
+//! - [`WirePsdSummary`] carries the input RMS acceleration (g), the 1σ / 3σ peaks, the modal
+//!   frequencies and the modal RMS amplitudes; the summary's maxima and safety factor are the
+//!   3σ values.
+//!
+//! Analytical oracle (J. W. Miles, J. Aeronaut. Sci. 21(11):753, 1954): a lightly damped mode
+//! under white base noise `S₀` responds with `x_rms = √(π f S₀ / (4 ζ (2π f)⁴))`; a uniform
+//! cantilever's first mode puts `Γ₁ φ₁(L) = 1.566` of it at the tip (Chopra, *Dynamics of
+//! Structures*, 5th ed., §16.3).
+
+use std::f64::consts::PI;
+use std::time::Instant;
+
+use fieldcraft_solver::{FrequencyOptions, PsdDamping, PsdInput, PsdInterpolation, solve_frequency, solve_psd};
+use fx_sim_wire::{
+    FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireJob, WirePsdSummary, WireResultSummary, WireStage,
+    WireSurfaceField, WireVolumeField,
+};
+
+use crate::assembly::{Assembly, BodyLayout};
+use crate::errors::WorkerError;
+use crate::oracles::{self, Check, OracleResult};
+use crate::{
+    Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_constraints, build_box_geometry_mm, count_body_summaries, diagnostics,
+    label_index, modal, scalar_field, solver_limits, surface_tie_warnings, validate_common, vec3_norm, volume_field, vtu, worker_info,
+};
+
+/// Name of the FieldCraft frequency step of a random vibration study.
+pub const PSD_STEP: &str = "psd_modes";
+/// Warning added when a random vibration job carries static loads.
+pub const LOADS_IGNORED_WARNING: &str = "Static loads are ignored during random vibration analysis";
+/// Most modes one random vibration study may superpose.
+pub const MAX_PSD_MODES: u32 = 60;
+/// Standard gravity `g₀` (m/s²): converts `g²/Hz` to `(m/s²)²/Hz` and `m/s²` to `g`.
+pub const G0: f64 = 9.806_65;
+/// Most breakpoints a PSD table may have (FieldCraft's own cap).
+pub const MAX_PSD_POINTS: usize = fieldcraft_solver::psd::MAX_PSD_POINTS;
+/// Label of the 1σ surface frame.
+pub const FRAME_1SIGMA: &str = "1σ RMS";
+/// Label of the 3σ surface frame.
+pub const FRAME_3SIGMA: &str = "3σ Peak";
+
+/// The settings of a random vibration study.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PsdSettings {
+    pub direction: [f64; 3],
+    pub damping_ratio: f64,
+    /// `[Hz, g²/Hz]`, as on the wire.
+    pub psd_table: Vec<[f64; 2]>,
+    pub log_log: bool,
+    pub max_modes: u32,
+}
+
+impl PsdSettings {
+    /// The settings of a [`WireAnalysisType::RandomVibration`] study.
+    pub fn of(analysis: &WireAnalysisType) -> Result<Self, WorkerError> {
+        match analysis {
+            WireAnalysisType::RandomVibration { direction, damping_ratio, psd_table, log_log, max_modes } => Ok(PsdSettings {
+                direction: *direction,
+                damping_ratio: *damping_ratio,
+                psd_table: psd_table.clone(),
+                log_log: *log_log,
+                max_modes: *max_modes,
+            }),
+            _ => Err(WorkerError::Internal("random vibration settings of a study that is not a random vibration".into())),
+        }
+    }
+
+    /// The PSD table in SI `[Hz, (m/s²)²/Hz]`.
+    pub fn si_table(&self) -> Vec<[f64; 2]> {
+        self.psd_table.iter().map(|&[f, s]| [f, s * G0 * G0]).collect()
+    }
+
+    /// FieldCraft's PSD input.
+    pub fn input(&self) -> PsdInput {
+        PsdInput {
+            direction: self.direction,
+            damping: PsdDamping::Uniform(self.damping_ratio),
+            table: self.si_table(),
+            interpolation: if self.log_log { PsdInterpolation::LogLog } else { PsdInterpolation::Linear },
+            max_modes: usize::try_from(self.max_modes).ok(),
+        }
+    }
+}
+
+/// The checks of a random vibration study before meshing: the common checks, the PSD settings,
+/// every body's density and at least one (mechanical) support for the base to shake.
+pub fn validate_psd_job(job: &WireJob, asm: &Assembly<'_>, s: &PsdSettings) -> Result<(), WorkerError> {
+    validate_common(job, asm)?;
+    let owner = Some("analysis");
+    if !(1..=MAX_PSD_MODES).contains(&s.max_modes) {
+        return Err(WorkerError::invalid_hint(
+            owner,
+            format!("a random vibration study superposes 1 to {MAX_PSD_MODES} modes, but {} were asked for", s.max_modes),
+            format!("Ask for between 1 and {MAX_PSD_MODES} modes."),
+        ));
+    }
+    if !(s.damping_ratio.is_finite() && s.damping_ratio > 0.0 && s.damping_ratio < 1.0) {
+        return Err(WorkerError::invalid_hint(
+            owner,
+            format!("the modal damping ratio must lie strictly between 0 and 1, got {}", s.damping_ratio),
+            "Use a damping ratio such as 0.02 (2% of critical).",
+        ));
+    }
+    if !s.direction.iter().all(|c| c.is_finite()) || vec3_norm(s.direction) == 0.0 {
+        return Err(WorkerError::invalid_hint(
+            owner,
+            "the base-excitation direction must be a finite, non-zero vector",
+            "Give the direction the base shakes in, such as [0, 0, 1].",
+        ));
+    }
+    validate_table(&s.psd_table)?;
+    for body in &asm.bodies {
+        let m = body.material;
+        if !m.density_kg_m3.is_some_and(|d| d.is_finite() && d > 0.0) {
+            return Err(WorkerError::invalid_hint(
+                Some(&m.name),
+                format!("a random vibration study needs the material's mass, but material '{}' has no positive density", m.name),
+                format!("Give material '{}' a positive density (kg/m³).", m.name),
+            ));
+        }
+    }
+    if active_constraints(job).is_empty() {
+        return Err(WorkerError::invalid_hint(
+            owner,
+            "a random vibration study shakes the structure through its supports, but it has none",
+            "Fix the faces that are mounted on the shaking base.",
+        ));
+    }
+    Ok(())
+}
+
+/// A PSD table: 2 to [`MAX_PSD_POINTS`] breakpoints with finite frequencies `>= 0` that strictly
+/// increase, finite densities `>= 0` and some density above zero.
+pub fn validate_table(table: &[[f64; 2]]) -> Result<(), WorkerError> {
+    let owner = Some("analysis");
+    let hint = "Give the base PSD as [frequency Hz, density g²/Hz] pairs in increasing frequency, such as [[20, 0.01], [2000, 0.01]].";
+    if !(2..=MAX_PSD_POINTS).contains(&table.len()) {
+        return Err(WorkerError::invalid_hint(
+            owner,
+            format!("the PSD table needs 2 to {MAX_PSD_POINTS} breakpoints, got {}", table.len()),
+            hint,
+        ));
+    }
+    let mut previous: Option<f64> = None;
+    for (k, &[f, psd]) in table.iter().enumerate() {
+        if !(f.is_finite() && f >= 0.0) {
+            return Err(WorkerError::invalid_hint(owner, format!("PSD breakpoint {} has frequency {f}; it must be a finite number >= 0 Hz", k + 1), hint));
+        }
+        if !(psd.is_finite() && psd >= 0.0) {
+            return Err(WorkerError::invalid_hint(owner, format!("PSD breakpoint {} has density {psd}; it must be a finite number >= 0 g²/Hz", k + 1), hint));
+        }
+        if previous.is_some_and(|p| f <= p) {
+            return Err(WorkerError::invalid_hint(owner, format!("the PSD frequencies must strictly increase (breakpoint {} at {f} Hz)", k + 1), hint));
+        }
+        previous = Some(f);
+    }
+    if table.iter().all(|p| p[1] == 0.0) {
+        return Err(WorkerError::invalid_hint(owner, "every density of the PSD table is zero, so nothing shakes", hint));
+    }
+    Ok(())
+}
+
+/// Per mesh node (0-based; mesh node `i` is solver label `i + 1`): the values of `per_label`
+/// (in `labels` order), zero where the solve has none.
+fn per_mesh_node<T: Copy + Default>(n: usize, labels: &[u32], per_label: &[T]) -> Vec<T> {
+    let index = label_index(labels);
+    (0..n)
+        .map(|i| {
+            u32::try_from(i + 1).ok().and_then(|l| index.get(&l)).and_then(|&k| per_label.get(k)).copied().unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The smallest `yield / σ` over the bodies with a yield stress, `σ` the largest of `von_mises`
+/// (per mesh node) over that body's nodes.
+pub fn min_safety_factor(layout: &BodyLayout, von_mises: &[f64]) -> Option<f64> {
+    layout
+        .materials
+        .iter()
+        .zip(&layout.node_ranges)
+        .filter_map(|(m, nodes)| {
+            let sy = m.yield_pa.filter(|y| y.is_finite() && *y > 0.0)?;
+            let peak = von_mises.get(nodes.clone()).unwrap_or_default().iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
+            (peak > 0.0).then(|| sy / peak)
+        })
+        .reduce(f64::min)
+}
+
+/// A surface frame from per-mesh-node displacement vectors and von Mises stress.
+pub fn nodal_frame(surface: &SurfaceMesh, label: &str, displacement: &[[f64; 3]], von_mises: &[f64]) -> SurfaceFrame {
+    let at = |n: u32| n as usize;
+    let u: Vec<[f64; 3]> = surface.mesh_node.iter().map(|&n| displacement.get(at(n)).copied().unwrap_or_default()).collect();
+    let mag: Vec<f32> = u.iter().map(|v| vec3_norm(*v) as f32).collect();
+    let vm: Vec<f32> = surface.mesh_node.iter().map(|&n| von_mises.get(at(n)).copied().unwrap_or(0.0) as f32).collect();
+    let comp = |c: usize| u.iter().map(|v| v[c] as f32).collect::<Vec<f32>>();
+    let max_displacement_m = mag.iter().copied().filter(|v| v.is_finite()).fold(0.0, f32::max);
+    SurfaceFrame {
+        label: label.to_string(),
+        displacements_m: u.iter().map(|v| v.map(|c| c as f32)).collect(),
+        max_displacement_m,
+        fields: vec![
+            scalar_field(volume_field::VON_MISES, "Pa", FieldLocation::Node, vm),
+            scalar_field(volume_field::DISP_MAG, "m", FieldLocation::Node, mag),
+            scalar_field("disp_x", "m", FieldLocation::Node, comp(0)),
+            scalar_field("disp_y", "m", FieldLocation::Node, comp(1)),
+            scalar_field("disp_z", "m", FieldLocation::Node, comp(2)),
+        ],
+    }
+}
+
+fn finite_max(values: &[f64]) -> f64 {
+    values.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max)
+}
+
+/// Solve a prepared random vibration study: the modes, their PSD superposition, the 1σ / 3σ
+/// fields and the summary.
+pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
+    let settings = PsdSettings::of(&job.analysis)?;
+    progress(WireStage::Solving, "Extracting natural frequencies", 0.5);
+    let solve_start = Instant::now();
+    let (limits, threads) = solver_limits(job);
+    let freq = fieldcraft_parallel::with_threads(threads, || {
+        solve_frequency(&model, Some(PSD_STEP), &FrequencyOptions::default(), &limits)
+    })?;
+    warnings.extend(freq.warnings.iter().cloned());
+    surface_tie_warnings(&mut warnings, &tie_names);
+    progress(WireStage::Solving, "Superposing the modes under the base PSD", 0.7);
+    let input = settings.input();
+    let res = fieldcraft_parallel::with_threads(threads, || solve_psd(&model, &freq, &input, &limits))?;
+    let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
+    warnings.extend(res.warnings.iter().cloned());
+
+    progress(WireStage::RecoveringStress, "Recovering 1σ and 3σ fields", 0.85);
+    let n = qmesh.points.len();
+    let disp_1 = per_mesh_node(n, &res.nodes, &res.displacement_1sigma);
+    let disp_3 = per_mesh_node(n, &res.nodes, &res.displacement_3sigma);
+    let vm_1 = per_mesh_node(n, &res.nodes, &res.von_mises_1sigma);
+    let vm_3 = per_mesh_node(n, &res.nodes, &res.von_mises_3sigma);
+    let mag_3 = per_mesh_node(n, &res.nodes, &res.displacement_mag_3sigma);
+
+    let surface = SurfaceMesh::new(&qmesh);
+    let frames = vec![nodal_frame(&surface, FRAME_1SIGMA, &disp_1, &vm_1), nodal_frame(&surface, FRAME_3SIGMA, &disp_3, &vm_3)];
+    let surface_max_von_mises_pa = frames
+        .last()
+        .and_then(|f| f.fields.first())
+        .map_or(0.0, |f| f.values.iter().copied().filter(|v| v.is_finite()).fold(0.0f32, f32::max) as f64);
+    let surface_field: WireSurfaceField = surface.into_field(&layout.faces, frames);
+    let volume_field: Option<WireVolumeField> = volume_field::or_warn(
+        volume_field::build(&qmesh, &disp_3, &[(volume_field::VON_MISES, &vm_3), (volume_field::DISP_MAG, &mag_3)]),
+        &mut warnings,
+    );
+    let volume_vtu = if job.export_volume_vtu {
+        let mag_1 = per_mesh_node(n, &res.nodes, &res.displacement_mag_1sigma);
+        Some(vtu::fields_volume_vtu(
+            &qmesh,
+            &disp_3,
+            &[("von_mises_3sigma_pa", &vm_3), ("disp_mag_3sigma_m", &mag_3), ("von_mises_1sigma_pa", &vm_1), ("disp_mag_1sigma_m", &mag_1)],
+            &layout.cell_body_ids(),
+        )?)
+    } else {
+        None
+    };
+
+    let modal_frequencies_hz: Vec<f64> =
+        freq.modes.iter().take(settings.max_modes as usize).map(|m| m.frequency).filter(|f| *f >= modal::RIGID_BODY_HZ).collect();
+    let psd = WirePsdSummary {
+        direction: res.direction,
+        modes_used: res.modes_used,
+        input_rms_g: res.input_rms_acceleration / G0,
+        max_disp_1sigma_m: finite_max(&res.displacement_mag_1sigma),
+        max_disp_3sigma_m: finite_max(&res.displacement_mag_3sigma),
+        max_von_mises_1sigma_pa: finite_max(&res.von_mises_1sigma),
+        max_von_mises_3sigma_pa: finite_max(&res.von_mises_3sigma),
+        modal_frequencies_hz,
+        modal_rms: res.modal_rms.clone(),
+    };
+    let summary = WireResultSummary {
+        protocol_version: PROTOCOL_VERSION,
+        job_id: job.job_id.clone(),
+        study_id: job.study_id.clone(),
+        node_count: n,
+        element_count: qmesh.elements.len(),
+        dof_count: freq.stats.dofs,
+        equation_count: freq.stats.equations,
+        factor_entries: freq.stats.factor_entries,
+        mesh_volume_m3: qmesh.report.volume,
+        cad_volume_error_rel,
+        min_scaled_jacobian: qmesh.report.output.min_scaled_jacobian,
+        straightened_edges: qmesh.report.straightened,
+        unsnapped_vertices: qmesh.report.unsnapped,
+        max_displacement_m: psd.max_disp_3sigma_m,
+        max_von_mises_pa: psd.max_von_mises_3sigma_pa,
+        min_safety_factor: min_safety_factor(&layout, &vm_3),
+        applied_force_n: [0.0; 3],
+        reaction_force_n: [0.0; 3],
+        equilibrium_error_rel: 0.0,
+        strain_energy_j: 0.0,
+        mesh_elapsed_ms,
+        solve_elapsed_ms,
+        warnings,
+        surface_field_file: Some("surface_field.bin".into()),
+        surface_max_von_mises_pa,
+        stress_is_nodal_averaged: true,
+        worker_fingerprint: worker_info().cache_fingerprint(),
+        mesh_quality: Some(diagnostics::mesh_quality(&qmesh)),
+        stress_jump: None,
+        volume_vtu_file: None,
+        modal: Some(modal::modal_summary(&freq)),
+        buckling: None,
+        body_summaries: count_body_summaries(&layout),
+        thermal: None,
+        nonlinear: None,
+        transient_thermal: None,
+        harmonic: None,
+        fatigue: None,
+        volume_field_file: None,
+        topology: None,
+        drop_test: None,
+        psd: Some(psd),
+    };
+    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
+}
+
+// ---------------------------------------------------------------- analytical oracle
+
+/// White-noise base PSD of the oracle (g²/Hz) and its band (Hz).
+pub const ORACLE_S0_G2_HZ: f64 = 0.01;
+pub const ORACLE_BAND_HZ: (f64, f64) = (20.0, 1000.0);
+/// Damping ratio of the oracle.
+pub const ORACLE_ZETA: f64 = 0.02;
+/// `Γ₁ φ₁(L)` of a uniform clamped–free beam's first mode (mass-normalized).
+pub const CANTILEVER_TIP_PARTICIPATION: f64 = 1.566;
+
+/// Miles' RMS relative displacement `√(π f S₀ / (4 ζ ω⁴))` (m) of a mode at `f_hz` under white
+/// base noise `s0_si` ((m/s²)²/Hz).
+pub fn miles_rms_m(f_hz: f64, s0_si: f64, zeta: f64) -> f64 {
+    let omega = 2.0 * PI * f_hz;
+    (PI * f_hz * s0_si / (4.0 * zeta * omega.powi(4))).sqrt()
+}
+
+/// The `200 × 10 × 10 mm` steel cantilever (clamped at `X_MIN`) shaken along `y` by white base
+/// noise of `0.01 g²/Hz` from 20 to 1000 Hz, 2% damping, 10 modes.
+pub fn psd_cantilever_job() -> WireJob {
+    let mut job = oracles::job(
+        "oracle-psd-cantilever",
+        build_box_geometry_mm(modal::BAR_L_M * 1e3, modal::BAR_B_M * 1e3, modal::BAR_H_M * 1e3),
+        oracles::mesh(0.004),
+        vec![oracles::fixed("Clamp", &["X_MIN"])],
+        Vec::new(),
+    );
+    job.analysis = WireAnalysisType::RandomVibration {
+        direction: [0.0, 1.0, 0.0],
+        damping_ratio: ORACLE_ZETA,
+        psd_table: vec![[ORACLE_BAND_HZ.0, ORACLE_S0_G2_HZ], [ORACLE_BAND_HZ.1, ORACLE_S0_G2_HZ]],
+        log_log: true,
+        max_modes: 10,
+    };
+    job
+}
+
+/// Gate 14 (2): the PSD cantilever's input RMS, its 3σ = 3 × 1σ fields, the tip's 1σ RMS
+/// displacement against Miles' first-mode estimate and the `FXSF` / `FXVF` round trips.
+pub fn psd_cantilever_oracle() -> OracleResult<Vec<Check>> {
+    let job = psd_cantilever_job();
+    let out = crate::SimBackend::solve(&crate::FieldCraftBackend, &job, &mut crate::no_progress())?;
+    psd_cantilever_checks(&out)
+}
+
+pub fn psd_cantilever_checks(out: &SolveOutput) -> OracleResult<Vec<Check>> {
+    let p = out.summary.psd.as_ref().ok_or("the random vibration study wrote no PSD summary")?;
+    let f1 = p.modal_frequencies_hz.first().copied().ok_or("no elastic mode was extracted")?;
+    let (lo, hi) = ORACLE_BAND_HZ;
+    let input_rms_g = (ORACLE_S0_G2_HZ * (hi - lo)).sqrt();
+    let s0_si = ORACLE_S0_G2_HZ * G0 * G0;
+    let miles_tip = CANTILEVER_TIP_PARTICIPATION * miles_rms_m(f1, s0_si, ORACLE_ZETA);
+    let surface = WireSurfaceField::from_bytes(&out.surface_field.to_bytes()?)?;
+    let frames_ok = surface.frames.len() == 2
+        && surface.frames.first().is_some_and(|f| f.label == FRAME_1SIGMA)
+        && surface.frames.get(1).is_some_and(|f| f.label == FRAME_3SIGMA)
+        && surface.frames.iter().all(|f| f.fields.iter().any(|x| x.name == volume_field::VON_MISES));
+    let volume = WireVolumeField::from_bytes(&out.volume_field.as_ref().ok_or("no volume field")?.to_bytes()?)?;
+    let volume_ok = volume.field(volume_field::VON_MISES).is_some() && volume.field(volume_field::DISP_MAG).is_some();
+    let rel = |a: f64, b: f64| ((a - b) / b.abs().max(f64::MIN_POSITIVE)).abs();
+    Ok(vec![
+        Check::new("input RMS acceleration (g) vs √(S₀ Δf) = 3.1305", p.input_rms_g, input_rms_g, 0.005),
+        Check::at_most("|max disp 3σ / (3 × 1σ) − 1|", rel(p.max_disp_3sigma_m, 3.0 * p.max_disp_1sigma_m), 1e-6),
+        Check::at_most("|max σ_vm 3σ / (3 × 1σ) − 1|", rel(p.max_von_mises_3sigma_pa, 3.0 * p.max_von_mises_1sigma_pa), 1e-6),
+        Check::new("1σ tip displacement (m) vs Miles 1.566·√(π f₁ S₀ / 4ζω₁⁴)", p.max_disp_1sigma_m, miles_tip, 0.10),
+        Check::at_least("modes superposed", p.modes_used as f64, 2.0),
+        Check::at_least("1σ peak von Mises (Pa) > 0", p.max_von_mises_1sigma_pa, 1.0),
+        Check::new("FXSF v2 frames '1σ RMS' and '3σ Peak' decode", f64::from(u8::from(frames_ok)), 1.0, 0.0),
+        Check::new("FXVF v1 3σ field decodes", f64::from(u8::from(volume_ok)), 1.0, 0.0),
+    ])
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::{FieldCraftBackend, SimBackend, no_progress};
+    use fx_sim_wire::{WireErrorCode, WireLoad};
+
+    fn assert_checks(checks: &[Check]) {
+        for c in checks {
+            println!("{}", c.line());
+        }
+        for c in checks {
+            assert!(c.passes(), "{}", c.line());
+        }
+    }
+
+    fn refused(job: &WireJob) -> fx_sim_wire::WireError {
+        match FieldCraftBackend.solve(job, &mut no_progress()) {
+            Ok(_) => panic!("the job solved"),
+            Err(e) => e.to_wire(),
+        }
+    }
+
+    fn with(mut job: WireJob, edit: impl FnOnce(&mut WireAnalysisType)) -> WireJob {
+        edit(&mut job.analysis);
+        job
+    }
+
+    #[test]
+    fn psd_cantilever_matches_miles() {
+        let out = FieldCraftBackend.solve(&psd_cantilever_job(), &mut no_progress()).expect("psd solves");
+        let p = out.summary.psd.clone().expect("psd summary");
+        println!("{p:?}");
+        assert_checks(&psd_cantilever_checks(&out).expect("checks"));
+        assert_eq!(out.summary.max_displacement_m, p.max_disp_3sigma_m);
+        assert_eq!(out.summary.max_von_mises_pa, p.max_von_mises_3sigma_pa);
+        let sf = out.summary.min_safety_factor.expect("steel has a yield stress");
+        assert!((sf - 250e6 / p.max_von_mises_3sigma_pa).abs() < 1e-9 * sf);
+        assert!(out.summary.modal.is_some());
+    }
+
+    #[test]
+    fn hostile_psd_settings_are_refused() {
+        let cases: Vec<WireJob> = vec![
+            with(psd_cantilever_job(), |a| {
+                if let WireAnalysisType::RandomVibration { psd_table, .. } = a {
+                    *psd_table = vec![[20.0, 0.01]];
+                }
+            }),
+            with(psd_cantilever_job(), |a| {
+                if let WireAnalysisType::RandomVibration { psd_table, .. } = a {
+                    *psd_table = vec![[100.0, 0.01], [20.0, 0.01]];
+                }
+            }),
+            with(psd_cantilever_job(), |a| {
+                if let WireAnalysisType::RandomVibration { psd_table, .. } = a {
+                    *psd_table = vec![[20.0, -0.01], [200.0, 0.01]];
+                }
+            }),
+            with(psd_cantilever_job(), |a| {
+                if let WireAnalysisType::RandomVibration { psd_table, .. } = a {
+                    *psd_table = vec![[f64::NAN, 0.01], [200.0, 0.01]];
+                }
+            }),
+            with(psd_cantilever_job(), |a| {
+                if let WireAnalysisType::RandomVibration { psd_table, .. } = a {
+                    *psd_table = vec![[20.0, 0.0], [200.0, 0.0]];
+                }
+            }),
+            with(psd_cantilever_job(), |a| {
+                if let WireAnalysisType::RandomVibration { damping_ratio, .. } = a {
+                    *damping_ratio = 0.0;
+                }
+            }),
+            with(psd_cantilever_job(), |a| {
+                if let WireAnalysisType::RandomVibration { damping_ratio, .. } = a {
+                    *damping_ratio = 1.0;
+                }
+            }),
+            with(psd_cantilever_job(), |a| {
+                if let WireAnalysisType::RandomVibration { max_modes, .. } = a {
+                    *max_modes = 0;
+                }
+            }),
+            with(psd_cantilever_job(), |a| {
+                if let WireAnalysisType::RandomVibration { max_modes, .. } = a {
+                    *max_modes = 61;
+                }
+            }),
+            with(psd_cantilever_job(), |a| {
+                if let WireAnalysisType::RandomVibration { direction, .. } = a {
+                    *direction = [0.0; 3];
+                }
+            }),
+            {
+                let mut j = psd_cantilever_job();
+                j.material.density_kg_m3 = None;
+                j
+            },
+            {
+                let mut j = psd_cantilever_job();
+                j.constraints.clear();
+                j
+            },
+        ];
+        for job in &cases {
+            let err = refused(job);
+            assert_eq!(err.code, WireErrorCode::InvalidInput, "{err:?}");
+        }
+    }
+
+    #[test]
+    fn loads_are_ignored_with_one_warning() {
+        let mut job = psd_cantilever_job();
+        job.mesh = oracles::mesh(0.01);
+        job.loads.push(WireLoad::Gravity { name: "g".into(), acceleration_m_s2: [0.0, 0.0, -9.81] });
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("solves");
+        assert!(out.summary.warnings.iter().any(|w| w == LOADS_IGNORED_WARNING), "{:?}", out.summary.warnings);
+    }
+
+    #[test]
+    fn wire_table_converts_to_si() {
+        let s = PsdSettings::of(&psd_cantilever_job().analysis).expect("settings");
+        let si = s.si_table();
+        assert!((si[0][1] - 0.01 * G0 * G0).abs() < 1e-12);
+        assert_eq!(si[1][0], 1000.0);
+    }
+}

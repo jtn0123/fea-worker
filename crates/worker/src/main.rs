@@ -1,6 +1,7 @@
 mod assembly;
 mod buckle;
 mod diagnostics;
+mod drop_test;
 mod errors;
 mod face_area;
 mod fatigue;
@@ -8,6 +9,7 @@ mod harmonic;
 mod modal;
 mod nonlinear;
 mod oracles;
+mod psd;
 mod rigid;
 mod shell;
 mod suggest_ties;
@@ -141,7 +143,9 @@ fn active_loads(job: &WireJob) -> Vec<&WireLoad> {
             | WireAnalysisType::Buckle { .. }
             | WireAnalysisType::NonlinearStatic { .. }
             | WireAnalysisType::TopologyOpt { .. } => !l.is_thermal(),
-            WireAnalysisType::Modal { .. } => false,
+            WireAnalysisType::Modal { .. } | WireAnalysisType::RandomVibration { .. } => false,
+            // Constant mechanical loads act on the falling body throughout the impact.
+            WireAnalysisType::DropTest { .. } => !l.is_thermal(),
             WireAnalysisType::Thermal | WireAnalysisType::TransientThermal { .. } => l.is_thermal(),
             WireAnalysisType::ThermalStress { .. } => true,
             // A spin speed does not vary harmonically: only the mechanical loads that can.
@@ -163,7 +167,10 @@ fn active_constraints(job: &WireJob) -> Vec<&WireConstraint> {
             | WireAnalysisType::Buckle { .. }
             | WireAnalysisType::NonlinearStatic { .. }
             | WireAnalysisType::Harmonic { .. }
-            | WireAnalysisType::TopologyOpt { .. } => !c.is_thermal(),
+            | WireAnalysisType::TopologyOpt { .. }
+            | WireAnalysisType::RandomVibration { .. } => !c.is_thermal(),
+            // A dropped body is free: it is held only by the rigid floor.
+            WireAnalysisType::DropTest { .. } => false,
         })
         .collect()
 }
@@ -180,6 +187,8 @@ fn analysis_name(analysis: &WireAnalysisType) -> &'static str {
         WireAnalysisType::TransientThermal { .. } => "transient thermal",
         WireAnalysisType::Harmonic { .. } => "harmonic",
         WireAnalysisType::TopologyOpt { .. } => "topology optimization",
+        WireAnalysisType::DropTest { .. } => "drop test",
+        WireAnalysisType::RandomVibration { .. } => "random vibration",
     }
 }
 
@@ -634,6 +643,13 @@ const TRANSIENT_THERMAL_STEP: &str = "transient_thermal";
 /// Name of the FieldCraft harmonic step of a harmonic (frequency response) study.
 const HARMONIC_STEP: &str = "harmonic";
 
+/// The FieldCraft name of the `idx`-th active load (see [`active_loads`]) called `name`.
+pub(crate) fn fc_load_name(idx: usize, name: &str) -> String {
+    let mut out = format!("LD_{idx}_{}", sanitize_fc_name("L", name));
+    out.truncate(64);
+    out
+}
+
 /// A validated job's volume mesh and its supported (and, for a static or buckling study, loaded) model.
 struct Prepared {
     /// Every body's mesh, merged with disjoint node and element ranges.
@@ -675,6 +691,12 @@ impl SimBackend for FieldCraftBackend {
 impl FieldCraftBackend {
     /// Solve a solid (volume mesh) study.
     fn solve_solid(&self, job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
+        // FieldCraft's explicit solver integrates linear (nodal-pressure) tetrahedra only.
+        if let WireAnalysisType::DropTest { .. } = job.analysis {
+            let (linear, warning) = drop_test::linear_job(job);
+            let prepared = prepare_model(&linear, progress)?;
+            return drop_test::solve_drop_test_job(&linear, prepared, warning, progress);
+        }
         let prepared = prepare_model(job, progress)?;
         match job.analysis {
             WireAnalysisType::Static => solve_static_job(job, prepared, progress),
@@ -697,6 +719,8 @@ impl FieldCraftBackend {
                 let settings = topology::TopologySettings { volume_fraction, penalty, filter_radius_m, max_iterations };
                 topology::solve_topology_job(job, prepared, &settings, progress)
             }
+            WireAnalysisType::DropTest { .. } => drop_test::solve_drop_test_job(job, prepared, None, progress),
+            WireAnalysisType::RandomVibration { .. } => psd::solve_psd_job(job, prepared, progress),
         }
     }
 }
@@ -786,14 +810,21 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                 (THERMAL_STRESS_STEP, Procedure::CoupledTemperatureDisplacement {}),
             ]
         }
-        WireAnalysisType::NonlinearStatic { nonlinear_geometry, initial_increment, max_increments, line_search } => {
+        WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry,
+            initial_increment,
+            max_increments,
+            line_search,
+            ref arc_length,
+            ref preload_loads,
+        } => {
             // Contact pairs count as connections in the six-motion check (see `nonlinear`).
             nonlinear::validate_nonlinear_job(job, &asm, initial_increment, max_increments)?;
+            nonlinear::validate_control(job, arc_length.as_ref(), preload_loads)?;
             nonlinear::warn_elastic_materials(&asm, &mut warnings);
-            vec![(
-                nonlinear::NONLINEAR_STEP,
-                nonlinear::procedure(nonlinear_geometry, initial_increment, max_increments, line_search),
-            )]
+            // The arc length and preload paths go on the step once its loads exist (see
+            // `nonlinear::solve_nonlinear_job`).
+            vec![(nonlinear::NONLINEAR_STEP, nonlinear::procedure(nonlinear_geometry, initial_increment, max_increments, line_search))]
         }
         WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c, theta } => {
             // Like a steady study, but heat storage replaces the need for a temperature level.
@@ -813,9 +844,24 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
             topology::validate_topology_job(job, &asm, &settings)?;
             vec![(STATIC_STEP, Procedure::Static {})]
         }
+        WireAnalysisType::DropTest { .. } => {
+            // A free body: the floor is added once the mesh is known (`drop_test`).
+            let settings = drop_test::DropSettings::of(&job.analysis)?;
+            drop_test::validate_drop_test_job(job, &asm, &settings)?;
+            vec![(drop_test::DROP_STEP, settings.placeholder_procedure())]
+        }
+        WireAnalysisType::RandomVibration { max_modes, .. } => {
+            // The modes of the supported structure, superposed under the base PSD (`psd`).
+            let settings = psd::PsdSettings::of(&job.analysis)?;
+            psd::validate_psd_job(job, &asm, &settings)?;
+            if !job.loads.is_empty() {
+                warnings.push(psd::LOADS_IGNORED_WARNING.to_string());
+            }
+            vec![(psd::PSD_STEP, Procedure::Frequency { modes: max_modes, min_hz: None, max_hz: None })]
+        }
     };
     // Supports and loads a study does not apply (a modal study says so once, above).
-    if !matches!(job.analysis, WireAnalysisType::Modal { .. }) {
+    if !matches!(job.analysis, WireAnalysisType::Modal { .. } | WireAnalysisType::RandomVibration { .. }) {
         let study = analysis_name(&job.analysis);
         let (constraints, loads) = (active_constraints(job), active_loads(job));
         for c in job.constraints.iter().filter(|c| !constraints.iter().any(|a| std::ptr::eq(*a, *c))) {
@@ -1097,8 +1143,8 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         let name = load.name();
         let refs = load.resolved_face_refs();
         let set_name = format!("LOAD_SET_{idx}");
-        let load_name = format!("LD_{idx}_{}", sanitize_fc_name("L", name));
-        let load_name = &load_name[..load_name.len().min(64)];
+        let load_name = fc_load_name(idx, name);
+        let load_name = load_name.as_str();
         let mut add_set = |set: Set| model.add_set(&set_name, set);
         let face_set = |group: &BoundGroup| Set { faces: group.faces.clone(), ..Set::default() };
         let fc_load = match load {
@@ -1381,6 +1427,8 @@ fn static_results(
         fatigue: None,
         volume_field_file: None,
         topology: None,
+        drop_test: None,
+        psd: None,
     };
 
     (summary, surface_field)
@@ -2358,6 +2406,20 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
         oracles::topology_cantilever_simp_gate,
     )];
     for (title, oracle) in gate_13 {
+        let t0 = Instant::now();
+        let checks = oracle()?;
+        println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
+        for c in &checks {
+            println!("{}", c.line());
+        }
+        if let Some(bad) = checks.iter().find(|c| !c.passes()) {
+            return Err(format!("self-test failed: {title}: {}", bad.line().trim()).into());
+        }
+    }
+
+    // --- Gate 14: Phase 5B drop test, random vibration, preload and arc length ---
+    println!("=== Gate 14: Phase 5B Drop Test, Random Vibration (PSD), Preload & Riks Arc Length ===");
+    for (title, oracle) in oracles::phase5b_drop_psd_preload_riks_gates() {
         let t0 = Instant::now();
         let checks = oracle()?;
         println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);

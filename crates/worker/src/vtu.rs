@@ -371,6 +371,46 @@ pub fn harmonic_volume_vtu(
     })
 }
 
+/// A volume mesh with one displacement vector and named nodal scalars as a VTK XML
+/// UnstructuredGrid document (SI units; Phase 5B random vibration and drop test).
+///
+/// Point data: `Displacement` (vector, the default) and each of `scalars` by name (the first is
+/// the default scalar). A multi-body assembly (`body_ids` not empty) also has the cell data
+/// `body_id`.
+pub fn fields_volume_vtu(
+    qmesh: &QualityMesh,
+    displacement: &[[f64; 3]],
+    scalars: &[(&str, &[f64])],
+    body_ids: &[i32],
+) -> Result<String, WorkerError> {
+    check_body_ids(qmesh, body_ids)?;
+    let n = qmesh.points.len();
+    if displacement.len() != n {
+        return Err(WorkerError::Internal(format!("{} displacements for {n} nodes in mesh.vtu", displacement.len())));
+    }
+    if let Some((name, values)) = scalars.iter().find(|(_, v)| v.len() != n) {
+        return Err(WorkerError::Internal(format!("{} values of '{name}' for {n} nodes in mesh.vtu", values.len())));
+    }
+    document(qmesh, |out| {
+        match scalars.first() {
+            Some((first, _)) => writeln!(out, "      <PointData Vectors=\"Displacement\" Scalars=\"{first}\">")?,
+            None => out.write_str("      <PointData Vectors=\"Displacement\">\n")?,
+        }
+        float_array(out, Some("Displacement"), displacement)?;
+        for (name, values) in scalars {
+            let column: Vec<[f64; 1]> = values.iter().map(|&v| [v]).collect();
+            float_array(out, Some(name), &column)?;
+        }
+        out.write_str("      </PointData>\n")?;
+        if !body_ids.is_empty() {
+            out.write_str("      <CellData Scalars=\"body_id\">\n")?;
+            body_id_array(out, body_ids)?;
+            out.write_str("      </CellData>\n")?;
+        }
+        Ok(())
+    })
+}
+
 /// A whole `.vtu` document of `qmesh`; `data` writes its `<PointData>` / `<CellData>` sections.
 fn document(qmesh: &QualityMesh, data: impl FnOnce(&mut String) -> std::fmt::Result) -> Result<String, WorkerError> {
     let (cell_type, map) = cell_layout(qmesh.kind)?;
