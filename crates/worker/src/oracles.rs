@@ -621,13 +621,25 @@ pub fn bearing_job() -> WireJob {
     )
 }
 
+/// Largest axial leak of a bearing load's resultant, relative to |F| (see [`bearing_oracle`]).
+pub const BEARING_AXIAL_LEAK_TOL: f64 = 1e-4;
+
+/// The bearing load's pressure `p = cos φ (a + b sin φ)` is solved so that its resultant in the
+/// plane normal to the bore axis (Z for `ring_mm`) equals F exactly: that part is held to
+/// round-off (1e-6). Nothing constrains the resultant along the axis: it is the integral of
+/// `-p n_z dA` over the loaded faces, zero on an exact cylinder and non-zero only through the
+/// curved Tet10 faces' geometric error, which depends on the mesh and so on the platform's libm
+/// (2.6e-5 |F| on Linux x86-64, 4e-8 on macOS arm64). It is checked against
+/// `BEARING_AXIAL_LEAK_TOL`, about 4× the largest leak seen.
 pub fn bearing_oracle() -> OracleResult<Vec<Check>> {
     let (summary, _) = solve(&bearing_job())?;
     let f = BEARING_FORCE_N;
     let applied = summary.applied_force_n;
-    let err = vec3_norm([applied[0] - f[0], applied[1] - f[1], applied[2] - f[2]]) / vec3_norm(f);
+    let in_plane_err = vec3_norm([applied[0] - f[0], applied[1] - f[1], 0.0]) / vec3_norm(f);
+    let axial_leak = (applied[2] - f[2]).abs() / vec3_norm(f);
     Ok(vec![
-        Check::new("bearing applied force (1 + rel err)", 1.0 + err, 1.0, 1e-6),
+        Check::new("bearing applied force normal to the axis (1 + rel err)", 1.0 + in_plane_err, 1.0, 1e-6),
+        Check::at_most("bearing axial leak of the resultant (rel |F|)", axial_leak, BEARING_AXIAL_LEAK_TOL),
         Check::new("bearing equilibrium (1 + err)", 1.0 + summary.equilibrium_error_rel, 1.0, 1e-6),
     ])
 }
