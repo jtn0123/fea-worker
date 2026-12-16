@@ -46,6 +46,7 @@ dependencies = [
  "fieldcraft-decks",
  "fieldcraft-explicit",
  "fieldcraft-fem",
+ "fieldcraft-lbm",
  "fieldcraft-mesh",
  "fieldcraft-model",
  "fieldcraft-parallel",
@@ -87,6 +88,19 @@ dependencies = [
  "fieldcraft-model",
  "libm",
  "num-complex",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "fieldcraft-lbm"
+version = "0.10.1"
+source = "git+https://github.com/tangency-labs/fieldcraft?rev=cd61ee7077ff6554d1c80d130f92c19815473381#cd61ee7077ff6554d1c80d130f92c19815473381"
+dependencies = [
+ "fieldcraft-mesh",
+ "fieldcraft-model",
+ "fieldcraft-parallel",
+ "libm",
  "serde",
  "thiserror",
 ]

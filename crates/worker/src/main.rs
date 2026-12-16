@@ -1,5 +1,6 @@
 mod assembly;
 mod buckle;
+mod cfd;
 mod diagnostics;
 mod drop_test;
 mod errors;
@@ -143,7 +144,8 @@ fn active_loads(job: &WireJob) -> Vec<&WireLoad> {
             | WireAnalysisType::Buckle { .. }
             | WireAnalysisType::NonlinearStatic { .. }
             | WireAnalysisType::TopologyOpt { .. } => !l.is_thermal(),
-            WireAnalysisType::Modal { .. } | WireAnalysisType::RandomVibration { .. } => false,
+            // A CFD study's flow is set by its own settings, not by structural or heat loads.
+            WireAnalysisType::Modal { .. } | WireAnalysisType::RandomVibration { .. } | WireAnalysisType::CfdFlow { .. } => false,
             // Constant mechanical loads act on the falling body throughout the impact.
             WireAnalysisType::DropTest { .. } => !l.is_thermal(),
             WireAnalysisType::Thermal | WireAnalysisType::TransientThermal { .. } => l.is_thermal(),
@@ -169,8 +171,9 @@ fn active_constraints(job: &WireJob) -> Vec<&WireConstraint> {
             | WireAnalysisType::Harmonic { .. }
             | WireAnalysisType::TopologyOpt { .. }
             | WireAnalysisType::RandomVibration { .. } => !c.is_thermal(),
-            // A dropped body is free: it is held only by the rigid floor.
-            WireAnalysisType::DropTest { .. } => false,
+            // A dropped body is free: it is held only by the rigid floor; a CFD study's part
+            // stands in the flow and needs no supports.
+            WireAnalysisType::DropTest { .. } | WireAnalysisType::CfdFlow { .. } => false,
         })
         .collect()
 }
@@ -189,6 +192,7 @@ fn analysis_name(analysis: &WireAnalysisType) -> &'static str {
         WireAnalysisType::TopologyOpt { .. } => "topology optimization",
         WireAnalysisType::DropTest { .. } => "drop test",
         WireAnalysisType::RandomVibration { .. } => "random vibration",
+        WireAnalysisType::CfdFlow { .. } => "CFD flow",
     }
 }
 
@@ -673,7 +677,14 @@ impl SimBackend for FieldCraftBackend {
         if let Some(cfg) = &job.fatigue {
             fatigue::validate(cfg)?;
         }
-        let mut out = if shell::is_shell_job(job) { shell::solve_shell_job(job, progress)? } else { self.solve_solid(job, progress)? };
+        let mut out = if job.analysis.is_cfd() {
+            // Phase 5A: a lattice Boltzmann flow study takes its own (voxel) pipeline.
+            cfd::solve_cfd_job(job, progress)?
+        } else if shell::is_shell_job(job) {
+            shell::solve_shell_job(job, progress)?
+        } else {
+            self.solve_solid(job, progress)?
+        };
         if let Some(cfg) = &job.fatigue {
             if fatigue::applies(&job.analysis) {
                 fatigue::apply(job, cfg, &mut out)?;
@@ -721,6 +732,7 @@ impl FieldCraftBackend {
             }
             WireAnalysisType::DropTest { .. } => drop_test::solve_drop_test_job(job, prepared, None, progress),
             WireAnalysisType::RandomVibration { .. } => psd::solve_psd_job(job, prepared, progress),
+            WireAnalysisType::CfdFlow { .. } => cfd::solve_cfd_job(job, progress),
         }
     }
 }
@@ -858,6 +870,9 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
                 warnings.push(psd::LOADS_IGNORED_WARNING.to_string());
             }
             vec![(psd::PSD_STEP, Procedure::Frequency { modes: max_modes, min_hz: None, max_hz: None })]
+        }
+        WireAnalysisType::CfdFlow { .. } => {
+            return Err(WorkerError::Internal("a CFD study is solved on a lattice, not on a volume mesh".into()));
         }
     };
     // Supports and loads a study does not apply (a modal study says so once, above).
@@ -1429,6 +1444,7 @@ fn static_results(
         topology: None,
         drop_test: None,
         psd: None,
+        cfd: None,
     };
 
     (summary, surface_field)
@@ -2420,6 +2436,20 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     // --- Gate 14: Phase 5B drop test, random vibration, preload and arc length ---
     println!("=== Gate 14: Phase 5B Drop Test, Random Vibration (PSD), Preload & Riks Arc Length ===");
     for (title, oracle) in oracles::phase5b_drop_psd_preload_riks_gates() {
+        let t0 = Instant::now();
+        let checks = oracle()?;
+        println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);
+        for c in &checks {
+            println!("{}", c.line());
+        }
+        if let Some(bad) = checks.iter().find(|c| !c.passes()) {
+            return Err(format!("self-test failed: {title}: {}", bad.line().trim()).into());
+        }
+    }
+
+    // --- Gate 15: Phase 5A CFD internal duct, external drag and conjugate heat transfer ---
+    println!("=== Gate 15: Phase 5A CFD Duct Flow, External Drag & Conjugate Heat Transfer ===");
+    for (title, oracle) in oracles::phase5a_cfd_poiseuille_drag_and_cht_gates() {
         let t0 = Instant::now();
         let checks = oracle()?;
         println!(" {title} ({:.0} ms)", t0.elapsed().as_secs_f64() * 1e3);

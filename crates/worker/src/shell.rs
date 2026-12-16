@@ -852,6 +852,7 @@ fn base_summary(job: &WireJob, sh: &WireShellSection, mesh: &ShellMesh, stats: &
         topology: None,
         drop_test: None,
         psd: None,
+        cfd: None,
     }
 }
 

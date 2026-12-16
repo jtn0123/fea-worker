@@ -142,6 +142,7 @@ fn golden_bundle() -> GoldenBundle {
         topology: None,
         drop_test: None,
         psd: None,
+        cfd: None,
     };
     let error = WireError {
         protocol_version: PROTOCOL_VERSION,
@@ -1093,4 +1094,93 @@ fn phase_5b_drop_psd_preload_and_arc_length_round_trip() {
     let obj = v.as_object().expect("object");
     assert!(!obj.contains_key("modal_frequencies_hz") && !obj.contains_key("modal_rms"));
     assert_eq!(serde_json::from_value::<WirePsdSummary>(v).expect("parses"), bare);
+}
+
+#[test]
+fn phase_5a_cfd_flow_and_summary_round_trip() {
+    // A bare CFD study takes air at 20 °C flowing at 1 m/s along +X past the part.
+    let cfd: WireAnalysisType = serde_json::from_value(serde_json::json!({ "kind": "cfd_flow" })).expect("bare cfd");
+    assert_eq!(
+        cfd,
+        WireAnalysisType::CfdFlow {
+            mode: WireFlowMode::External,
+            flow_axis: WireFlowAxis::PlusX,
+            inlet_velocity_m_s: 1.0,
+            outlet_pressure_pa: 0.0,
+            fluid_density_kg_m3: 1.204,
+            fluid_viscosity_pa_s: 1.825e-5,
+            fluid_conductivity_w_m_k: 0.0257,
+            fluid_specific_heat_j_kg_k: 1007.0,
+            cell_size_m: 0.0,
+            max_steps: 1500,
+            thermal_coupling: false,
+            inlet_temp_c: 20.0,
+            solid_heat_power_w: 0.0,
+            turbulence: false,
+        }
+    );
+    assert!(cfd.is_cfd() && !cfd.uses_structural() && !cfd.is_thermal());
+    let internal: WireAnalysisType =
+        serde_json::from_value(serde_json::json!({ "kind": "cfd_flow", "mode": "internal", "flow_axis": "minus_z", "thermal_coupling": true }))
+            .expect("internal cfd");
+    let text = serde_json::to_string(&internal).expect("serializes");
+    assert!(text.contains("\"mode\":\"internal\"") && text.contains("\"flow_axis\":\"minus_z\""), "{text}");
+    assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).expect("parses"), internal);
+    for (axis, index, sign) in [
+        (WireFlowAxis::PlusX, 0, 1.0),
+        (WireFlowAxis::MinusX, 0, -1.0),
+        (WireFlowAxis::PlusY, 1, 1.0),
+        (WireFlowAxis::MinusY, 1, -1.0),
+        (WireFlowAxis::PlusZ, 2, 1.0),
+        (WireFlowAxis::MinusZ, 2, -1.0),
+    ] {
+        assert_eq!((axis.axis(), axis.sign()), (index, sign));
+        assert_eq!(axis.unit()[index], sign);
+    }
+    assert_eq!((FIELD_VELOCITY_MAG, FIELD_PRESSURE), ("velocity_mag", "pressure"));
+
+    let mut summary = golden_bundle().summary;
+    assert!(!serde_json::to_string(&summary).expect("summary").contains("\"cfd\""), "absent CFD results are left out");
+    summary.cfd = Some(WireCfdSummary {
+        mode: WireFlowMode::External,
+        grid_dims: [66, 48, 48],
+        cell_size_m: 0.02 / 12.0,
+        fluid_cells: 150_336,
+        steps_run: 1500,
+        steady_converged: false,
+        max_velocity_m_s: 2.73,
+        mean_inlet_pressure_pa: 2.46,
+        mean_outlet_pressure_pa: 0.0,
+        pressure_drop_pa: 2.46,
+        drag_force_n: 1.04e-3,
+        lift_force_n: 1.0e-7,
+        total_force_n: [1.04e-3, 1.0e-7, 0.0],
+        reynolds_number: 2638.9,
+        min_temperature_c: Some(18.0),
+        max_temperature_c: Some(24.2),
+        max_solid_temperature_c: Some(23.55),
+        streamlines: vec![WireStreamline { points_m: vec![[-0.0275, 0.0, 0.0], [-0.026, 0.0, 0.0]], speed_m_s: vec![2.0, 2.0] }],
+    });
+    let text = serde_json::to_string_pretty(&summary).expect("summary");
+    let parsed: WireResultSummary = serde_json::from_str(&text).expect("summary parses");
+    assert_eq!(parsed, summary);
+    assert_eq!(serde_json::to_string_pretty(&parsed).expect("re-serializes"), text);
+    let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(v["cfd"]["grid_dims"][0], 66);
+    assert_eq!(v["cfd"]["mode"], "external");
+
+    // A flow without heat leaves its temperatures and an empty streamline list out.
+    let bare = WireCfdSummary {
+        min_temperature_c: None,
+        max_temperature_c: None,
+        max_solid_temperature_c: None,
+        streamlines: Vec::new(),
+        ..summary.cfd.clone().expect("cfd")
+    };
+    let v = serde_json::to_value(&bare).expect("bare cfd");
+    let obj = v.as_object().expect("object");
+    for key in ["min_temperature_c", "max_temperature_c", "max_solid_temperature_c", "streamlines"] {
+        assert!(!obj.contains_key(key), "{key}");
+    }
+    assert_eq!(serde_json::from_value::<WireCfdSummary>(v).expect("parses"), bare);
 }

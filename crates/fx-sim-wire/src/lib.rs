@@ -227,6 +227,141 @@ pub enum WireAnalysisType {
         #[serde(default = "default_psd_max_modes")]
         max_modes: u32,
     },
+    /// Lattice Boltzmann airflow around (external) or through (internal) the part, optionally
+    /// with conjugate heat transfer between the fluid and the solid (Phase 5A).
+    CfdFlow {
+        /// Wind tunnel around the part, or flow through a duct (default external).
+        #[serde(default)]
+        mode: WireFlowMode,
+        /// Direction the flow enters and travels along (default `+X`).
+        #[serde(default)]
+        flow_axis: WireFlowAxis,
+        /// Uniform inlet speed in m/s (`(0, 200]`, default `1.0`).
+        #[serde(default = "default_cfd_inlet_velocity")]
+        inlet_velocity_m_s: f64,
+        /// Gauge pressure held on the outlet face in Pa (default `0.0`).
+        #[serde(default)]
+        outlet_pressure_pa: f64,
+        /// Fluid density in kg/m³ (default air at 20 °C, `1.204`).
+        #[serde(default = "default_cfd_density")]
+        fluid_density_kg_m3: f64,
+        /// Fluid dynamic viscosity in Pa·s (default air at 20 °C, `1.825e-5`).
+        #[serde(default = "default_cfd_viscosity")]
+        fluid_viscosity_pa_s: f64,
+        /// Fluid thermal conductivity in W/(m·K) (default air, `0.0257`; heat transfer only).
+        #[serde(default = "default_cfd_conductivity")]
+        fluid_conductivity_w_m_k: f64,
+        /// Fluid specific heat in J/(kg·K) (default air, `1007.0`; heat transfer only).
+        #[serde(default = "default_cfd_specific_heat")]
+        fluid_specific_heat_j_kg_k: f64,
+        /// Lattice cell size in metres (`<= 0.0` picks one automatically; default `0.0`).
+        #[serde(default)]
+        cell_size_m: f64,
+        /// Most lattice time steps in `50..=50_000`; a steady flow stops sooner (default `1500`).
+        #[serde(default = "default_cfd_max_steps")]
+        max_steps: u32,
+        /// Solve the fluid's temperature and conduction through the part (conjugate heat
+        /// transfer; default `false`).
+        #[serde(default)]
+        thermal_coupling: bool,
+        /// Temperature of the incoming fluid in °C (default `20.0`).
+        #[serde(default = "default_cfd_inlet_temp_c")]
+        inlet_temp_c: f64,
+        /// Heat the part generates in W, spread over its volume (default `0.0`).
+        #[serde(default)]
+        solid_heat_power_w: f64,
+        /// Add a subgrid (large-eddy) turbulence model (default `false`).
+        #[serde(default)]
+        turbulence: bool,
+    },
+}
+
+/// Whether a CFD study blows air around the part or through it (Phase 5A).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireFlowMode {
+    /// A wind tunnel around the part: the part is an obstacle in the stream.
+    #[default]
+    External,
+    /// Flow through a duct: the part is the fluid volume itself, or a hollow part whose bore
+    /// carries the flow.
+    Internal,
+}
+
+/// The direction a CFD study's flow enters and travels along (Phase 5A).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireFlowAxis {
+    #[default]
+    PlusX,
+    MinusX,
+    PlusY,
+    MinusY,
+    PlusZ,
+    MinusZ,
+}
+
+impl WireFlowAxis {
+    /// The axis index (`0` x, `1` y, `2` z) the flow travels along.
+    pub fn axis(self) -> usize {
+        match self {
+            Self::PlusX | Self::MinusX => 0,
+            Self::PlusY | Self::MinusY => 1,
+            Self::PlusZ | Self::MinusZ => 2,
+        }
+    }
+
+    /// `+1.0` when the flow travels towards increasing coordinates, `-1.0` otherwise.
+    pub fn sign(self) -> f64 {
+        match self {
+            Self::PlusX | Self::PlusY | Self::PlusZ => 1.0,
+            Self::MinusX | Self::MinusY | Self::MinusZ => -1.0,
+        }
+    }
+
+    /// The unit vector of the flow direction.
+    pub fn unit(self) -> [f64; 3] {
+        let mut u = [0.0; 3];
+        if let Some(c) = u.get_mut(self.axis()) {
+            *c = self.sign();
+        }
+        u
+    }
+}
+
+/// Default inlet speed of a CFD study in m/s (Phase 5A).
+pub fn default_cfd_inlet_velocity() -> f64 {
+    1.0
+}
+
+/// Default fluid density of a CFD study: air at 20 °C, in kg/m³ (Phase 5A).
+pub fn default_cfd_density() -> f64 {
+    1.204
+}
+
+/// Default fluid dynamic viscosity of a CFD study: air at 20 °C, in Pa·s (Phase 5A).
+pub fn default_cfd_viscosity() -> f64 {
+    1.825e-5
+}
+
+/// Default fluid thermal conductivity of a CFD study: air at 20 °C, in W/(m·K) (Phase 5A).
+pub fn default_cfd_conductivity() -> f64 {
+    0.0257
+}
+
+/// Default fluid specific heat of a CFD study: air at 20 °C, in J/(kg·K) (Phase 5A).
+pub fn default_cfd_specific_heat() -> f64 {
+    1007.0
+}
+
+/// Default most lattice time steps of a CFD study (Phase 5A).
+pub fn default_cfd_max_steps() -> u32 {
+    1500
+}
+
+/// Default inlet temperature of a CFD study in °C (Phase 5A).
+pub fn default_cfd_inlet_temp_c() -> f64 {
+    20.0
 }
 
 /// Riks–Crisfield arc-length control for snap-through / limit points (Phase 5B).
@@ -417,9 +552,15 @@ impl WireAnalysisType {
         matches!(self, Self::RandomVibration { .. })
     }
 
-    /// `true` when the study solves displacements (every kind but steady and transient thermal).
+    /// `true` for [`WireAnalysisType::CfdFlow`] (Phase 5A).
+    pub fn is_cfd(&self) -> bool {
+        matches!(self, Self::CfdFlow { .. })
+    }
+
+    /// `true` when the study solves displacements (every kind but steady and transient thermal
+    /// and CFD).
     pub fn uses_structural(&self) -> bool {
-        !(self.is_thermal() || self.is_transient_thermal())
+        !(self.is_thermal() || self.is_transient_thermal() || self.is_cfd())
     }
 }
 
@@ -1087,6 +1228,61 @@ pub struct WireResultSummary {
     /// Random vibration (PSD) summary (Phase 5B).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psd: Option<WirePsdSummary>,
+    /// CFD airflow and conjugate heat transfer summary (Phase 5A).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfd: Option<WireCfdSummary>,
+}
+
+/// One streamline of a CFD study, traced through the final velocity field (Phase 5A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireStreamline {
+    /// Points along the line in metres, upstream first.
+    pub points_m: Vec<[f64; 3]>,
+    /// Flow speed at each point in m/s.
+    pub speed_m_s: Vec<f64>,
+}
+
+/// Results of a CFD airflow study (Phase 5A).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireCfdSummary {
+    pub mode: WireFlowMode,
+    /// Lattice cells along x, y and z.
+    pub grid_dims: [usize; 3],
+    /// Lattice cell size in metres.
+    pub cell_size_m: f64,
+    /// Cells the fluid fills.
+    pub fluid_cells: usize,
+    /// Lattice time steps run.
+    pub steps_run: u64,
+    /// `true` when the flow stopped changing before the step cap.
+    pub steady_converged: bool,
+    /// Largest flow speed in the fluid in m/s.
+    pub max_velocity_m_s: f64,
+    /// Mean gauge pressure over the inlet face in Pa.
+    pub mean_inlet_pressure_pa: f64,
+    /// Mean gauge pressure over the outlet face in Pa.
+    pub mean_outlet_pressure_pa: f64,
+    /// `mean_inlet_pressure_pa - mean_outlet_pressure_pa` in Pa.
+    pub pressure_drop_pa: f64,
+    /// Force the fluid exerts on the part (or the duct walls) along the flow, in N.
+    pub drag_force_n: f64,
+    /// Magnitude of the force across the flow, in N.
+    pub lift_force_n: f64,
+    /// Total force the fluid exerts on the part (or the duct walls), in N.
+    pub total_force_n: [f64; 3],
+    /// `ρ U L / μ` with the inlet speed and the characteristic length.
+    pub reynolds_number: f64,
+    /// Lowest fluid or solid temperature in °C (heat transfer only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_temperature_c: Option<f64>,
+    /// Highest fluid or solid temperature in °C (heat transfer only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_temperature_c: Option<f64>,
+    /// Highest temperature in the part in °C (heat transfer through a conducting part only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_solid_temperature_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streamlines: Vec<WireStreamline>,
 }
 
 /// One sample of a drop test's time history (Phase 5B).
@@ -1477,6 +1673,10 @@ pub const FIELD_FATIGUE_DAMAGE: &str = "fatigue_damage";
 pub const FIELD_FATIGUE_SF: &str = "fatigue_sf";
 /// Node-averaged SIMP pseudo-density (`0.0` void .. `1.0` solid), Phase 5D topology optimization.
 pub const FIELD_DENSITY: &str = "density";
+/// Fluid speed magnitude in m/s (Phase 5A CFD).
+pub const FIELD_VELOCITY_MAG: &str = "velocity_mag";
+/// Fluid gauge pressure in Pa (Phase 5A CFD).
+pub const FIELD_PRESSURE: &str = "pressure";
 
 /// Byte length of the fixed `FXSF` header.
 const SURFACE_HEADER_BYTES: usize = 28;

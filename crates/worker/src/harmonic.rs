@@ -408,6 +408,7 @@ pub fn solve_harmonic_job(
         topology: None,
         drop_test: None,
         psd: None,
+        cfd: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field: None })
 }

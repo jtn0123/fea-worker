@@ -768,6 +768,15 @@ pub fn phase5b_drop_psd_preload_riks_gates() -> Vec<(&'static str, Oracle)> {
     ]
 }
 
+/// Gate 15 (Phase 5A): internal duct flow (pressure drop, developing peak speed) and external
+/// flow past a heated aluminium cube (drag, conjugate heat transfer).
+pub fn phase5a_cfd_poiseuille_drag_and_cht_gates() -> Vec<(&'static str, Oracle)> {
+    vec![
+        ("CFD internal duct: 100×20×20 mm, air at 0.1 m/s (pressure drop, peak speed)", crate::cfd::cfd_duct_oracle),
+        ("CFD external heated cube: 20 mm aluminium, air at 2 m/s, 5 W (drag, CHT)", crate::cfd::cfd_heated_block_oracle),
+    ]
+}
+
 /// Every Phase 2C oracle, by name.
 pub fn all_oracles() -> Vec<(&'static str, Oracle)> {
     vec![
@@ -833,6 +842,14 @@ mod tests {
     #[test]
     fn simp_cantilever_passes_gate_13() {
         assert_all(topology_cantilever_simp_gate());
+    }
+
+    #[test]
+    fn cfd_duct_and_heated_block_pass_gate_15() {
+        for (title, oracle) in phase5a_cfd_poiseuille_drag_and_cht_gates() {
+            println!("{title}");
+            assert_all(oracle());
+        }
     }
 
     #[test]

@@ -516,6 +516,7 @@ fn finish(
         topology: None,
         drop_test: Some(drop),
         psd: None,
+        cfd: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
 }

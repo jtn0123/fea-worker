@@ -333,6 +333,7 @@ pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'
         topology: None,
         drop_test: None,
         psd: Some(psd),
+        cfd: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
 }
