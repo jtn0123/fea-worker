@@ -1,0 +1,65 @@
+# fea-worker
+
+An out-of-process, pure-Rust simulation solver. A CAD app writes a job folder, starts
+`fea-worker run <job_dir>`, and reads back the results. The worker never links the CAD app or
+its geometry kernel. Everything in it goes through a small, versioned wire protocol.
+
+It's the solver behind the FEA workspace in the
+[`sim` branch of this SolidCraft fork](https://github.com/jtn0123/solidcraft/tree/sim). The
+numerics come from [FieldCraft](https://github.com/tangency-labs/fieldcraft), pinned to an exact
+commit.
+
+## What it solves
+
+| Area | Analyses |
+|---|---|
+| Structural | Linear static, modal, linear buckling, nonlinear static (large displacement, plasticity, contact, bolt preload, Riks arc-length), fatigue, shells, multi-body ties |
+| Dynamics | Harmonic response, random vibration (PSD), explicit drop test |
+| Thermal | Steady and transient conduction, thermal stress |
+| Fluids | Lattice-Boltzmann airflow (external and internal), conjugate heat transfer |
+| Optimisation | SIMP topology optimisation with Heaviside projection, symmetry and preserved regions |
+
+Meshes are curved Tet10 (or Tet4) built from exact analytic surfaces. CFD runs on a Cartesian grid
+and stops once the flow settles; a run that hits its step limit first is flagged as not converged.
+
+## Layout
+
+- `crates/fx-sim-wire`: the wire protocol (serde types, `PROTOCOL_VERSION`). Canonical SI units
+  (metres, Pa, N, kg/m³). It has no kernel dependencies and builds for `wasm32-unknown-unknown`.
+- `crates/worker`: the `fea-worker` binary.
+
+## Build and run
+
+The toolchain is pinned in `rust-toolchain.toml`; rustup picks it up automatically.
+
+```bash
+cargo build --release
+./target/release/fea-worker self-test      # textbook oracle gates, about 2 minutes in release
+./target/release/fea-worker version --json
+./target/release/fea-worker run <job_dir> [--max-threads N] [--watch-stdin]
+```
+
+`--watch-stdin` makes the worker exit when its parent closes stdin, so a crashed or closed app
+never leaves a solver running.
+
+## Tests
+
+```bash
+cargo test --release                    # the debug suite works too but takes ~20 minutes
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+The self-test gates compare results with closed-form answers: axial bar, Lamé cylinder, Euler
+buckling, cantilever modes, Miles' equation, energy balance in drop tests, duct pressure drop and
+more. Every gate must pass in CI.
+
+## Ground rules
+
+- Clean-room only: no GPL, LGPL or AGPL code, and no output of GPL tools used as test oracles.
+- Library code never panics on bad input. Errors are `Result`s with a plain-language hint.
+
+## Licence
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT licence](LICENSE-MIT) at your option. Contributions are accepted under the same terms.
