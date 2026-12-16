@@ -22,8 +22,10 @@
 //!   obstacle body with a density, a conductivity and a specific heat conducts heat and
 //!   generates its volume's share of `solid_heat_power_w`.
 //!
-//! The time step keeps the inlet's lattice Mach number at 0.069 (at most 0.139 when the grid's
-//! viscosity needs it, with a warning) and the relaxation times above their stability floors: a
+//! The time step keeps the inlet's lattice Mach number at 0.069 for external flow and 0.038 for
+//! internal flow, whose centreline and bend corners run at up to about 2.4× the inlet speed (at
+//! most 0.139 when the grid's viscosity needs it, with a warning above 0.069), and the
+//! relaxation times above their stability floors (the regularised collision close to ½): a
 //! flow too fast for the grid to resolve laminarly gets Smagorinsky's subgrid model (with the
 //! regularised collision), reported in a warning. The fluid starts at rest and its inlet rises
 //! over 2.5 of the box's acoustic periods `4 L / c_s` (FieldCraft's `inlet_ramp`; that length
@@ -60,10 +62,12 @@
 //!   differ), with `velocity_mag` (m/s), `pressure` (Pa) and, with heat, `temperature` (°C) at
 //!   every node, and zero displacements.
 //! - `volume_field.bin` (`FXVF` v1), for SolidCraft's live section-cut plane: a regular grid of
-//!   at most 22 × 18 × 18 vertices over the whole box (fluid and solids), each grid cube split
-//!   into five tetrahedra (alternating with the parity of `i + j + k`, so neighbouring cubes
-//!   share their face diagonals and the mesh has no cracks), with the same fields sampled
-//!   trilinearly from the lattice.
+//!   at most 22 × 18 × 18 vertices over the box, each grid cube split into five tetrahedra
+//!   (alternating with the parity of `i + j + k`, so neighbouring cubes share their face
+//!   diagonals and the mesh has no cracks), with the same fields sampled trilinearly from the
+//!   lattice. A wind tunnel keeps the whole box, its bodies included; internal flow keeps only
+//!   the cubes that reach into the fluid (or, with heat, a conducting wall), so a cut through a
+//!   bend shows the duct and not the empty corner of its box.
 
 #![deny(
     clippy::unwrap_used,
@@ -112,6 +116,12 @@ const MAX_CELLS: usize = 4_000_000;
 /// diameter (internal flow) when the cell size is automatic.
 const EXTERNAL_CELLS_ACROSS: f64 = 12.0;
 const INTERNAL_CELLS_ACROSS: f64 = 10.0;
+/// The least τ − ½ an automatically sized internal grid keeps at [`INTERNAL_LATTICE_SPEED`],
+/// budget permitting, and the largest cell Reynolds number `U Δx / ν` that gives it
+/// (τ − ½ = 3 u_lat / Re_cell). A 60 × 20 × 20 mm leg with a 20 × 40 × 20 mm riser at 0.2 m/s
+/// diverged on the 2.3 mm cells that ten across the duct would give (Re_cell 30, τ − ½ = 0.006).
+const INTERNAL_AUTO_TAU_EXCESS: f64 = 0.01;
+const INTERNAL_AUTO_CELL_RE: f64 = 3.0 * INTERNAL_LATTICE_SPEED / INTERNAL_AUTO_TAU_EXCESS;
 /// The wind tunnel's padding in body lengths.
 const PAD_UPSTREAM: f64 = 1.5;
 const PAD_DOWNSTREAM: f64 = 3.0;
@@ -124,6 +134,12 @@ const MIN_CELLS_ACROSS: usize = 3;
 /// edges by about 1.4×, which keeps the largest local Mach number below FieldCraft's
 /// compressibility warning at 0.1 (Gate 15's cube: 0.096).
 const LATTICE_SPEED: f64 = 0.04;
+/// The preferred inlet lattice speed of internal flow (Mach 0.038). A duct's flow runs up to
+/// about 2.4× its mean speed on its centreline and round a bend's inner corner, which at 0.04
+/// reached a local Mach number of 0.13 and a 2 % density spread (Gate 15's duct and the L-bend
+/// test); at 0.022 the peak stays below Mach 0.1 and the spread below 1 %. A grid whose
+/// viscosity needs it (τ − ½ at least [`TAU_MARGIN`]) runs faster.
+const INTERNAL_LATTICE_SPEED: f64 = 0.022;
 const MAX_LATTICE_SPEED: f64 = 0.08;
 const MIN_LATTICE_SPEED: f64 = 0.01;
 /// The largest lattice cell Péclet number `u_lat / α_lat` of the fluid's heat: the thermal
@@ -147,6 +163,10 @@ const MAX_RAMP_SHARE: f64 = 0.5;
 /// The least τ − ½ kept for a laminar flow and for the fluid's heat (FieldCraft refuses below
 /// 0.005).
 const TAU_MARGIN: f64 = 0.006;
+/// Below this τ − ½ a laminar flow uses the regularized collision, which damps the non-hydrodynamic
+/// modes that grow from a sharp corner at a relaxation time this close to ½ (the bend above on
+/// 1.5 mm cells, τ − ½ = 0.006: BGK diverges, regularized runs).
+const TAU_REGULARIZED: f64 = 0.008;
 /// The least τ − ½ with the subgrid model (FieldCraft refuses below 0.0001).
 const TAU_MARGIN_TURBULENT: f64 = 0.0002;
 /// Smagorinsky's constant (Lilly's value) and the turbulent Prandtl number.
@@ -516,6 +536,9 @@ fn plan_grid(p: &CfdParams, lo: [f64; 3], hi: [f64; 3], inlet_diameter: Option<f
         plan
     } else {
         let mut h = length / cells_across;
+        if p.mode == WireFlowMode::Internal && p.velocity > 0.0 {
+            h = h.min(INTERNAL_AUTO_CELL_RE * p.kinematic_viscosity() / p.velocity);
+        }
         let mut plan = plan_box(lo, hi, h, pad);
         for _ in 0..32 {
             if plan.total() <= AUTO_MAX_CELLS {
@@ -543,6 +566,8 @@ struct Lattice {
     /// The inlet's lattice speed u Δt / Δx.
     speed: f64,
     les: bool,
+    /// Whether the collision is the regularized one (with the subgrid model, or at a τ close to ½).
+    regularized: bool,
     conductivity: f64,
 }
 
@@ -553,7 +578,15 @@ fn choose_lattice(p: &CfdParams, h: f64, warnings: &mut Vec<String>) -> Result<L
     // τ⁺ − ½ = 3 ν Δt / Δx² = 3 u_lat / Re_cell.
     let laminar_need = TAU_MARGIN * cell_re / 3.0;
     let turbulent_need = TAU_MARGIN_TURBULENT * cell_re / 3.0;
-    let preferred = (cell_re / 6.0).clamp(MIN_LATTICE_SPEED, LATTICE_SPEED);
+    // Internal flow slows to its preferred speed only as far as τ − ½ stays at the
+    // regularized collision's threshold: closer to ½ its pressure waves ring harder than the
+    // lower Mach number saves (Gate 15's duct on 2 mm cells at τ − ½ = 0.006: a 1.3 % density
+    // spread, against under 1 % at 0.009).
+    let target = match p.mode {
+        WireFlowMode::External => LATTICE_SPEED,
+        WireFlowMode::Internal => INTERNAL_LATTICE_SPEED.max(TAU_REGULARIZED * cell_re / 3.0 * (1.0 + 1e-9)).min(LATTICE_SPEED),
+    };
+    let preferred = (cell_re / 6.0).clamp(MIN_LATTICE_SPEED, target);
     let (speed, les) = if laminar_need <= MAX_LATTICE_SPEED {
         (preferred.max(laminar_need).min(MAX_LATTICE_SPEED), p.turbulence)
     } else if turbulent_need <= MAX_LATTICE_SPEED {
@@ -571,6 +604,7 @@ fn choose_lattice(p: &CfdParams, h: f64, warnings: &mut Vec<String>) -> Result<L
         ));
     };
     let time_step = speed * h / p.velocity;
+    let regularized = les || 3.0 * speed / cell_re < TAU_REGULARIZED;
     let mut conductivity = p.conductivity;
     if p.thermal {
         let rho_c = p.density * p.specific_heat;
@@ -588,7 +622,7 @@ fn choose_lattice(p: &CfdParams, h: f64, warnings: &mut Vec<String>) -> Result<L
             conductivity = floor;
         }
     }
-    Ok(Lattice { time_step, speed, les, conductivity })
+    Ok(Lattice { time_step, speed, les, regularized, conductivity })
 }
 
 /// How the bodies sit in the flow.
@@ -1099,14 +1133,10 @@ fn build_model(
         refinement: Vec::new(),
     };
     model.add_fluid_domain(DOMAIN, domain)?;
-    let (collision, turbulence) = if lattice.les {
-        (
-            Some(Collision::Regularized),
-            Some(Turbulence::Smagorinsky { constant: SMAGORINSKY, prandtl: TURBULENT_PRANDTL, van_driest: None, wall_model: None }),
-        )
-    } else {
-        (None, None)
-    };
+    let collision = lattice.regularized.then_some(Collision::Regularized);
+    let turbulence = lattice
+        .les
+        .then_some(Turbulence::Smagorinsky { constant: SMAGORINSKY, prandtl: TURBULENT_PRANDTL, van_driest: None, wall_model: None });
     let procedure = Procedure::Fluid {
         domain: DOMAIN.into(),
         end_time: None,
@@ -1606,7 +1636,8 @@ fn volume_vertices(plan: &Plan) -> [usize; 3] {
 const EVEN_TETS: [[usize; 4]; 5] = [[1, 2, 4, 7], [0, 1, 2, 4], [3, 1, 2, 7], [5, 1, 4, 7], [6, 2, 4, 7]];
 const ODD_TETS: [[usize; 4]; 5] = [[0, 3, 5, 6], [1, 0, 3, 5], [2, 0, 3, 6], [4, 0, 5, 6], [7, 3, 5, 6]];
 
-/// The `FXVF` v1 field for section cuts through the whole box: a regular grid of tetrahedra
+/// The `FXVF` v1 field for section cuts: a regular grid of tetrahedra over the box (internal
+/// flow: only the cubes that reach into a fluid or conducting cell, with no unused vertices)
 /// with the final frame's speed, pressure and (with heat) temperature, sampled trilinearly from
 /// the lattice (fluid cells for the flow, fluid and conducting cells for the heat), and zero
 /// displacements.
@@ -1650,10 +1681,33 @@ fn volume_field(p: &CfdParams, plan: &Plan, result: &FluidResult, post: &Post) -
         }
     }
     let at = |v: usize| positions.get(v).copied().unwrap_or([0.0; 3]);
+    // Internal flow keeps only the cubes that reach into a cell the results describe (fluid,
+    // and with heat a conducting wall), so a section cut shows the duct and not the empty box
+    // round a bend; a wind tunnel keeps the whole box, its bodies included.
+    let described = if p.thermal { &heat_cells } else { &post.fluid };
+    let keep_cube = |i: usize, j: usize, k: usize| {
+        p.mode == WireFlowMode::External || {
+            let lo = [i, j, k].map(|v| v as f64);
+            let range = |a: usize| {
+                let x0 = plan.min[a] + (plan.max[a] - plan.min[a]) * lo[a] / (counts[a] - 1) as f64;
+                let x1 = plan.min[a] + (plan.max[a] - plan.min[a]) * (lo[a] + 1.0) / (counts[a] - 1) as f64;
+                let first = ((x0 - grid.origin[a]) / grid.spacing + 1e-9).floor().max(0.0) as usize;
+                let end = ((x1 - grid.origin[a]) / grid.spacing - 1e-9).ceil().max(0.0) as usize;
+                first.min(grid.cells[a])..end.min(grid.cells[a])
+            };
+            let (ri, rj, rk) = (range(0), range(1), range(2));
+            rk.clone().any(|ck| {
+                rj.clone().any(|cj| ri.clone().any(|ci| described.get(grid.index([ci, cj, ck])).copied().unwrap_or(false)))
+            })
+        }
+    };
     let mut tets = Vec::with_capacity(5 * (nx - 1) * (ny - 1) * (nz - 1));
     for k in 0..nz - 1 {
         for j in 0..ny - 1 {
             for i in 0..nx - 1 {
+                if !keep_cube(i, j, k) {
+                    continue;
+                }
                 let corner = |m: usize| vertex(i + (m & 1), j + (m >> 1 & 1), k + (m >> 2 & 1));
                 let split = if (i + j + k).is_multiple_of(2) { &EVEN_TETS } else { &ODD_TETS };
                 for t in split {
@@ -1674,6 +1728,29 @@ fn volume_field(p: &CfdParams, plan: &Plan, result: &FluidResult, post: &Post) -
     if p.thermal {
         fields.push(WireVolumeScalar { name: FIELD_TEMPERATURE.into(), values: temperature });
     }
+    // Drop the vertices no kept tetrahedron uses and number the rest from zero, in grid order.
+    let mut used = vec![false; positions.len()];
+    for v in tets.iter().flatten() {
+        if let Some(u) = used.get_mut(*v as usize) {
+            *u = true;
+        }
+    }
+    if used.iter().any(|u| !u) {
+        let kept: Vec<usize> = (0..positions.len()).filter(|v| used.get(*v).copied().unwrap_or(false)).collect();
+        let mut renumber = vec![0u32; positions.len()];
+        for (new, old) in kept.iter().enumerate() {
+            if let Some(r) = renumber.get_mut(*old) {
+                *r = new as u32;
+            }
+        }
+        for v in tets.iter_mut().flatten() {
+            *v = renumber.get(*v as usize).copied().unwrap_or(0);
+        }
+        for f in &mut fields {
+            f.values = kept.iter().map(|v| f.values.get(*v).copied().unwrap_or(0.0)).collect();
+        }
+        positions = kept.iter().map(|v| at(*v)).collect();
+    }
     Ok(WireVolumeField {
         displacements_m: vec![[0.0; 3]; positions.len()],
         positions_m: positions.iter().map(|x| x.map(|v| v as f32)).collect(),
@@ -1684,11 +1761,14 @@ fn volume_field(p: &CfdParams, plan: &Plan, result: &FluidResult, post: &Post) -
 
 // ---------------------------------------------------------------- Gate 15 oracles
 
-/// Gate 15 (1): the duct, 100 × 20 × 20 mm along +X, its block taken as the air.
+/// Gate 15 (1): the duct, 100 × 20 × 20 mm along +X, its block taken as the air, on 1.25 mm
+/// cells: fine enough (cell Reynolds number 8.2) for internal flow's preferred lattice speed
+/// with BGK, so the centreline's peak stays below Mach 0.1. 2 mm cells need a lattice speed of
+/// at least 0.035 and peak at Mach 0.115.
 pub const DUCT_MM: [f64; 3] = [100.0, 20.0, 20.0];
 pub const DUCT_VELOCITY: f64 = 0.1;
-pub const DUCT_CELL_M: f64 = 0.002;
-pub const DUCT_STEPS: u32 = 2000;
+pub const DUCT_CELL_M: f64 = 0.00125;
+pub const DUCT_STEPS: u32 = 3000;
 /// Gate 15 (2): a 20 mm aluminium cube in a 2 m/s stream at 20 °C, generating 5 W.
 pub const BLOCK_MM: f64 = 20.0;
 pub const BLOCK_VELOCITY: f64 = 2.0;
@@ -1788,19 +1868,22 @@ fn fxsf_has(out: &SolveOutput, names: &[&str]) -> OracleResult<bool> {
 }
 
 /// Gate 15 (1): the duct's pressure drop, its peak speed against the developing square-duct
-/// profile (the fully developed peak is 2.096 U), the Reynolds number on the hydraulic diameter
-/// and the streamlines and `FXSF` round trip.
+/// profile (the fully developed peak is 2.096 U), the Reynolds number on the hydraulic diameter,
+/// a flow free of compressibility warnings (Mach, density spread, low-Mach envelope) and the
+/// streamlines and `FXSF` and `FXVF` round trips.
 pub fn cfd_duct_oracle() -> OracleResult<Vec<Check>> {
     let out = crate::SimBackend::solve(&crate::FieldCraftBackend, &duct_job(), &mut crate::no_progress())?;
     let c = out.summary.cfd.as_ref().ok_or("the CFD study wrote no CFD summary")?;
     let re = 1.204 * DUCT_VELOCITY * 0.02 / 1.825e-5;
     let fxsf = fxsf_has(&out, &[FIELD_VELOCITY_MAG, FIELD_PRESSURE])?;
     let fxvf = fxvf_has(&out, &[FIELD_VELOCITY_MAG, FIELD_PRESSURE])?;
+    let compressible = out.summary.warnings.iter().filter(|w| ["Mach", "density varies", "envelope"].iter().any(|k| w.contains(k))).count();
     Ok(vec![
         Check::at_least("pressure drop inlet → outlet (Pa) > 0", c.pressure_drop_pa, 1e-6),
         Check::at_least("peak speed / U ≥ 1.4 (developing duct flow)", c.max_velocity_m_s / DUCT_VELOCITY, 1.4),
         Check::at_most("peak speed / U ≤ 2.3 (fully developed 2.096)", c.max_velocity_m_s / DUCT_VELOCITY, 2.3),
         Check::new("Reynolds number ρ U D_h / μ = 131.9", c.reynolds_number, re, 1e-9),
+        Check::at_most("compressibility warnings (Mach, density spread)", compressible as f64, 0.0),
         Check::at_least("streamlines traced", c.streamlines.len() as f64, 1.0),
         Check::new("FXSF v2 velocity_mag + pressure decode", f64::from(u8::from(fxsf)), 1.0, 0.0),
         Check::new("FXVF v1 velocity_mag + pressure decode", f64::from(u8::from(fxvf)), 1.0, 0.0),
@@ -2195,6 +2278,7 @@ mod tests {
 
     /// An L-bend from two blocks: a leg 40 × 10 × 10 mm along X and a riser 10 × 30 × 10 mm up
     /// Y from its far end; the air enters the leg's X_MIN end and leaves the riser's Y_MAX end.
+    /// 1 mm cells (cell Reynolds number 6.6) run at internal flow's preferred lattice speed.
     fn l_bend_job() -> WireJob {
         let block = |id: &str, size: [f64; 3], at_mm: [f64; 3]| WireBody {
             id: id.into(),
@@ -2208,8 +2292,8 @@ mod tests {
         if let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, cell_size_m, max_steps, .. } = &mut job.analysis {
             *inlet_faces = vec!["Leg::X_MIN".into()];
             *outlet_faces = vec!["Riser::Y_MAX".into()];
-            *cell_size_m = 0.002;
-            *max_steps = 1500;
+            *cell_size_m = 0.001;
+            *max_steps = 3000;
         }
         job
     }
@@ -2230,10 +2314,18 @@ mod tests {
         let out = solve(&job).unwrap();
         let c = out.summary.cfd.as_ref().unwrap();
         assert!(out.summary.warnings.iter().any(|w| w.contains("solid volume is taken as the fluid")), "{:?}", out.summary.warnings);
-        assert_eq!(c.grid_dims, [20, 20, 5]);
-        assert_eq!(c.fluid_cells, 20 * 5 * 5 + 5 * 15 * 5);
+        assert_eq!(c.grid_dims, [40, 40, 10]);
+        assert_eq!(c.fluid_cells, 40 * 10 * 10 + 10 * 30 * 10);
         assert!(c.pressure_drop_pa > 0.0, "{c:?}");
         assert!(c.max_velocity_m_s > 0.1 && c.max_velocity_m_s < 0.4, "{c:?}");
+        // The bend's centreline and inner corner run at about 2× the inlet speed, still below
+        // FieldCraft's Mach 0.1 and 1 % density warnings at internal flow's lattice speed.
+        let compressible = ["Mach", "density varies", "envelope"];
+        assert!(
+            !out.summary.warnings.iter().any(|w| compressible.iter().any(|k| w.contains(k))),
+            "{:?}",
+            out.summary.warnings
+        );
         // The flow turns: the lines start in the leg and end up the riser.
         assert!(!c.streamlines.is_empty());
         for line in &c.streamlines {
@@ -2244,7 +2336,84 @@ mod tests {
         // The slice spans the bend (X by Y).
         let field = WireSurfaceField::from_bytes(&out.surface_field.to_bytes().unwrap()).unwrap();
         assert_eq!(field.face_names.last().map(String::as_str), Some(SLICE_FACE));
-        assert!(out.volume_field.is_some());
+
+        // The section-cut volume keeps the duct and drops the empty corner its box leaves
+        // beside the bend (x < 30 mm, y > 10 mm), with every vertex used.
+        let volume = WireVolumeField::from_bytes(&out.volume_field.as_ref().unwrap().to_bytes().unwrap()).unwrap();
+        let nodes = volume.positions_m.len();
+        assert!(nodes > 0 && !volume.tet_corners.is_empty());
+        assert_eq!(volume.displacements_m.len(), nodes);
+        for name in [FIELD_VELOCITY_MAG, FIELD_PRESSURE] {
+            let f = volume.field(name).unwrap();
+            assert_eq!(f.values.len(), nodes);
+            assert!(f.values.iter().all(|v| v.is_finite()));
+        }
+        let mut used = vec![false; nodes];
+        for v in volume.tet_corners.iter().flatten() {
+            used[*v as usize] = true;
+        }
+        assert!(used.iter().all(|u| *u), "{} of {nodes} vertices unused", used.iter().filter(|u| !**u).count());
+        let plan = Plan { min: [0.0; 3], max: [0.04, 0.04, 0.01], spacing: c.cell_size_m, cells: c.grid_dims };
+        let counts = volume_vertices(&plan);
+        let cube = [0, 1, 2].map(|a| (plan.max[a] - plan.min[a]) / (counts[a] - 1) as f64);
+        assert!(volume.tet_corners.len() < 5 * counts.iter().map(|n| n - 1).product::<usize>(), "{counts:?}");
+        // A cube that reaches into the duct is kept whole so the cut meets the wall; none lies
+        // wholly in the dead corner, so no centroid sits more than one cube inside it.
+        let at = |v: u32| volume.positions_m[v as usize].map(f64::from);
+        let mut total = 0.0;
+        for t in &volume.tet_corners {
+            let [a, b, cc, d] = t.map(at);
+            let six_v = dot(cross(sub(b, a), sub(cc, a)), sub(d, a));
+            assert!(six_v > 0.0, "{t:?}");
+            total += six_v / 6.0;
+            let centroid = [0, 1].map(|k| (a[k] + b[k] + cc[k] + d[k]) / 4.0);
+            assert!(!(centroid[0] < 0.03 - cube[0] && centroid[1] > 0.01 + cube[1]), "a tetrahedron in the dead corner at {centroid:?}");
+        }
+        // The kept cubes cover the duct's 7 cm³ and leave out most of the corner's 9 cm³.
+        let (duct, corner) = (7e-6, 9e-6);
+        assert!(total >= duct * (1.0 - 1e-6) && total < duct + 0.5 * corner, "{total}");
+    }
+
+    #[test]
+    fn an_automatic_duct_grid_keeps_tau_clear_of_a_half_round_a_bend() {
+        // The bend at 0.2 m/s: ten cells across its duct would give a cell Reynolds number of
+        // 15, too close to ½ at internal flow's lattice speed.
+        let mut job = l_bend_job();
+        if let WireAnalysisType::CfdFlow { cell_size_m, inlet_velocity_m_s, .. } = &mut job.analysis {
+            *cell_size_m = 0.0;
+            *inlet_velocity_m_s = 0.2;
+        }
+        let asm = Assembly::new(&job);
+        let mut p = CfdParams::of(&job).unwrap();
+        let mut warnings = Vec::new();
+        let bounds = [[0.0; 3], [0.04, 0.04, 0.01]];
+        let d = ports(&job, &asm, &mut p, bounds, &mut warnings).unwrap();
+        let (plan, _) = plan_grid(&p, bounds[0], bounds[1], d).unwrap();
+        let nu = p.kinematic_viscosity();
+        let cell_re = p.velocity * plan.spacing / nu;
+        assert!(plan.spacing < d.unwrap() / INTERNAL_CELLS_ACROSS, "{plan:?}");
+        assert!(cell_re <= INTERNAL_AUTO_CELL_RE * (1.0 + 1e-9), "{cell_re}");
+        assert!(plan.total() <= AUTO_MAX_CELLS, "{plan:?}");
+        let l = choose_lattice(&p, plan.spacing, &mut warnings).unwrap();
+        let tau_excess = 3.0 * nu * l.time_step / (plan.spacing * plan.spacing);
+        assert!(tau_excess >= INTERNAL_AUTO_TAU_EXCESS - 1e-12, "{tau_excess}");
+        assert!((l.speed - INTERNAL_LATTICE_SPEED).abs() < 1e-12, "{l:?}");
+        assert!(!l.les && !l.regularized && warnings.is_empty(), "{l:?} {warnings:?}");
+
+        // A chosen cell too coarse for the preferred speed slows only to τ − ½ = 0.008 (BGK's
+        // threshold); one that leaves τ − ½ at the floor gets the regularized collision, still
+        // laminar.
+        let l = choose_lattice(&p, 0.001, &mut warnings).unwrap();
+        let tau_excess = 3.0 * nu * l.time_step / (0.001 * 0.001);
+        assert!(l.speed > INTERNAL_LATTICE_SPEED && (tau_excess - TAU_REGULARIZED).abs() < 1e-6 && !l.regularized, "{tau_excess} {l:?}");
+        let l = choose_lattice(&p, 0.0015, &mut warnings).unwrap();
+        let tau_excess = 3.0 * nu * l.time_step / (0.0015 * 0.0015);
+        assert!(tau_excess < TAU_REGULARIZED && l.regularized && !l.les, "{tau_excess} {l:?}");
+        // The duct gate's cells run at the preferred speed with BGK; the wind tunnel keeps its own.
+        let duct = CfdParams::of(&duct_job()).unwrap();
+        let l = choose_lattice(&duct, DUCT_CELL_M, &mut warnings).unwrap();
+        assert!(!l.regularized && (l.speed - INTERNAL_LATTICE_SPEED).abs() < 1e-12, "{l:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
