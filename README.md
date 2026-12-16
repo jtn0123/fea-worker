@@ -5,7 +5,7 @@ An out-of-process, pure-Rust simulation solver. A CAD app writes a job folder, s
 its geometry kernel. Everything in it goes through a small, versioned wire protocol.
 
 It's the solver behind the FEA workspace in the
-[`sim` branch of this SolidCraft fork](https://github.com/jtn0123/solidcraft/tree/sim). The
+[`main` branch of this SolidCraft fork](https://github.com/jtn0123/solidcraft). The
 numerics come from [FieldCraft](https://github.com/tangency-labs/fieldcraft), pinned to an exact
 commit.
 
