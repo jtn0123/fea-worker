@@ -403,6 +403,14 @@ fn solver_error(e: fieldcraft_solver::Error) -> WorkerError {
     }
 }
 
+/// How a load-controlled solve's progress snapshot reads: `Load factor 0.420 of 1 reached`.
+fn load_factor_label(st: &fieldcraft_model::progress::State) -> String {
+    match st.total {
+        Some(total) if st.stage == "Load factor" => format!("Load factor {:.3} of {} reached", st.done, crate::progress::count_text(total)),
+        _ => st.line(),
+    }
+}
+
 /// Solve a prepared nonlinear static study and recover its frames, history and contact results.
 pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
     let Prepared { qmesh, mut model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, contacts } = prepared;
@@ -419,10 +427,15 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
         apply_control(&mut step.procedure, arc_length.as_ref(), preload_loads, &named);
         model.replace_step(step)?;
     }
-    progress(WireStage::Solving, "Solving load increments", 0.55);
+    // Riks reports no load factor while it runs (its end is not known), so the bar shows the
+    // elapsed-time heartbeat instead.
+    let label = if arc_length.is_some() { "Solving Riks arc-length increments" } else { "Solving load increments" };
+    progress(WireStage::Solving, label, 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
-    let res = fieldcraft_parallel::with_threads(threads, || fieldcraft_solver::solve_nonlinear(&model, Some(NONLINEAR_STEP), &limits))
+    let res = crate::progress::Relay::new(WireStage::Solving, label, 0.55, 0.84)
+        .label(&load_factor_label)
+        .run(progress, || crate::progress::with_threads(threads, || fieldcraft_solver::solve_nonlinear(&model, Some(NONLINEAR_STEP), &limits)))?
         .map_err(solver_error)?;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
     let history = res.nonlinear.as_ref().ok_or_else(|| WorkerError::Internal("the nonlinear solve returned no history".into()))?;
@@ -485,11 +498,9 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
         history: points,
         contacts: contact_summaries,
     });
-    let target = arc_length.as_ref().map_or(1.0, |a| a.max_load_factor);
-    if final_load_factor < target {
-        summary
-            .warnings
-            .push(format!("The nonlinear solve reached only {:.1}% of the load; the results are at that load", final_load_factor * 100.0));
+    let peak_lambda = converged.iter().map(|i| i.load_factor).filter(|v| v.is_finite()).fold(final_load_factor, f64::max);
+    if let Some(warning) = load_factor_warning(arc_length.as_ref(), final_load_factor, peak_lambda) {
+        summary.warnings.push(warning);
     }
     if let Some(points) = res.nonlinear.as_ref().map(|h| &h.critical_points)
         && !points.is_empty()
@@ -531,6 +542,42 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
     let plastic_field: Vec<(&str, &[f64])> = if plastic { vec![(FIELD_PLASTIC_STRAIN, &peeq)] } else { Vec::new() };
     let volume_field = volume_field::from_static(&qmesh, &res, &plastic_field, &mut summary.warnings);
     Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
+}
+
+/// Warning when the final converged load factor falls short of or overshoots the target load factor.
+fn load_factor_warning(arc_length: Option<&WireArcLength>, final_load_factor: f64, peak_lambda: f64) -> Option<String> {
+    let target = arc_length.map_or(1.0, |a| a.max_load_factor);
+    let scale = target.abs().max(1.0);
+    let tol = 1e-4 * scale;
+    let over_tol = 1e-3 * scale;
+    let pct = if target.abs() > 0.0 { 100.0 * final_load_factor / target } else { 0.0 };
+
+    if final_load_factor < target - tol {
+        let unload = if peak_lambda > final_load_factor + tol {
+            format!(" (peak λ = {peak_lambda:.4} before unloading/snap-through)")
+        } else {
+            String::new()
+        };
+        let msg = if arc_length.is_some() {
+            format!(
+                "The arc-length solve ended at load factor λ = {final_load_factor:.4} ({pct:.1}% of target λ = {target:.4}){unload}; the displayed results are at λ = {final_load_factor:.4}"
+            )
+        } else {
+            format!(
+                "The nonlinear solve reached load factor λ = {final_load_factor:.4} of target λ = {target:.4} ({pct:.1}% of the load){unload}; the displayed results are at that load"
+            )
+        };
+        return Some(msg);
+    }
+
+    if final_load_factor > target + over_tol {
+        let kind = if arc_length.is_some() { "arc-length" } else { "nonlinear" };
+        return Some(format!(
+            "The {kind} solve overshot the target load factor λ = {target:.4} and finished at λ = {final_load_factor:.4} ({pct:.1}% of target); the displayed results are at the overshot load — use a smaller initial load step to land closer to the target"
+        ));
+    }
+
+    None
 }
 
 /// `λ = 0.25`: the label of a frame at load factor `lf`.
@@ -1266,5 +1313,81 @@ mod tests {
         }
         assert_eq!(thin_indices(10, 1), vec![9]);
         assert_eq!(load_label(0.25), "λ = 0.25");
+    }
+
+    #[test]
+    fn load_factor_warning_handles_shortfall_exact_hit_and_overshoot() {
+        let arc_one = WireArcLength { spherical: false, max_load_factor: 1.0 };
+        let arc_two = WireArcLength { spherical: true, max_load_factor: 2.0 };
+
+        // Exact hit within 1e-9 (e.g. float rounding 0.9999999999999999) emits NO warning.
+        assert_eq!(load_factor_warning(None, 1.0 - 1e-9, 1.0 - 1e-9), None);
+        assert_eq!(load_factor_warning(None, 0.999_999_999_999_999_9, 0.999_999_999_999_999_9), None);
+        assert_eq!(load_factor_warning(Some(&arc_one), 1.0 + 5e-4, 1.0 + 5e-4), None);
+
+        // Load-controlled shortfall names final λ and target λ.
+        let lc_short = load_factor_warning(None, 0.65, 0.65).expect("load-controlled shortfall warns");
+        assert!(
+            lc_short.contains("nonlinear solve") && lc_short.contains("0.6500") && lc_short.contains("1.0000") && lc_short.contains("65.0%"),
+            "{lc_short}"
+        );
+        assert!(!lc_short.contains("unloading"), "{lc_short}");
+
+        // Arc-length shortfall after unloading/snap-through reports final λ, target λ, and peak λ.
+        let arc_short = load_factor_warning(Some(&arc_two), 1.2, 1.85).expect("arc-length shortfall warns");
+        assert!(
+            arc_short.contains("arc-length")
+                && arc_short.contains("1.2000")
+                && arc_short.contains("2.0000")
+                && arc_short.contains("60.0%")
+                && arc_short.contains("1.8500")
+                && arc_short.contains("unloading/snap-through"),
+            "{arc_short}"
+        );
+
+        // Riks overshoot reports target, actual final λ, percentage of target, overshot results, and smaller initial step.
+        let over = load_factor_warning(Some(&arc_one), 1.12, 1.12).expect("riks overshoot warns");
+        assert!(
+            over.contains("arc-length")
+                && over.contains("1.0000")
+                && over.contains("1.1200")
+                && over.contains("112.0%")
+                && over.contains("overshot load")
+                && over.contains("smaller initial"),
+            "{over}"
+        );
+    }
+
+    #[test]
+    fn riks_cantilever_warns_when_overshooting_target_load_factor() {
+        let out = solve(&riks_cantilever_job()).expect("riks cantilever solves");
+        let nl = out.summary.nonlinear.as_ref().expect("nonlinear summary");
+        if nl.final_load_factor > 1.001 {
+            let warn =
+                out.summary.warnings.iter().find(|w| w.contains("overshot the target load factor")).unwrap_or_else(|| {
+                    panic!("Riks finished at λ = {}, expected overshoot warning in {:?}", nl.final_load_factor, out.summary.warnings)
+                });
+            assert!(warn.contains("smaller initial"), "{warn}");
+        } else {
+            assert!(
+                !out.summary.warnings.iter().any(|w| w.contains("overshot") || w.contains("reached load factor")),
+                "exact target hit should not warn: {:?}",
+                out.summary.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn load_increments_report_the_load_factor_inside_their_band() {
+        let (_, events) = crate::progress::capture::solve(&plastic_bar_job());
+        crate::progress::capture::band(&events, "Load factor ", 0.55, 0.84, 2);
+        assert!(events.iter().any(|e| e.1.starts_with("Load factor ") && e.1.ends_with(" of 1 reached")), "{events:?}");
+    }
+
+    #[test]
+    fn riks_progress_stays_inside_its_band() {
+        let (_, events) = crate::progress::capture::solve(&riks_cantilever_job());
+        // Riks reports no load factor while it runs: its checkpoint, then elapsed-time heartbeats.
+        crate::progress::capture::band(&events, "Solving Riks arc-length increments", 0.55, 0.84, 1);
     }
 }

@@ -32,18 +32,18 @@
 //! cancels the start-up pressure wave's fundamental), so no start-up wave rings through the box
 //! and the air's density stays within 2 % of its rest value while it is set moving.
 //!
-//! Heat (CHT) is tuned for a steady answer free of numerical over- and undershoot:
-//! - The fluid's temperature lattice counts from the inlet temperature, so the weakly
-//!   compressible scheme's density ripples cannot move the free stream's temperature.
-//! - The thermal relaxation time keeps the lattice cell Péclet number `u_lat / α_lat` at most
-//!   [`MAX_THERMAL_PECLET`]: an advection–diffusion lattice relaxed close to ½ over-relaxes and
-//!   rings below the inlet temperature (and above the heated solid) behind a body. A grid too
-//!   coarse for the fluid's own diffusivity gets a raised effective conductivity, reported in a
-//!   warning.
-//! - A conducting solid's heat capacity is scaled down (steady temperatures do not depend on it)
-//!   to about [`SOLID_SUBSTEPS`] conduction sub-steps per lattice step, well below FieldCraft's
-//!   own steady-state floor, so the part's own thermal time constant (minutes for aluminium in
-//!   air) shrinks to a few hundred lattice steps and the run lands on the steady temperatures.
+//! Heat (CHT) is solved by a monolithic cell-centered finite-volume advection–diffusion solver
+//! ([`cht::solve_cht`]) coupled to the isothermal LBM velocity field:
+//! - The LBM flow solve always runs isothermally (no artificial thermal diffusivity boost and no
+//!   solid heat-capacity scaling).
+//! - Steady (or second-half time-averaged, for LES) cell-centered fluid velocities are projected
+//!   onto staggered MAC faces via a D-ILU(0)-preconditioned CG Poisson solve so every fluid cell
+//!   satisfies discrete mass conservation `Σ F_f = 0` to `< 1e-10`.
+//! - Solid and fluid energy equations are assembled monolithically over `fluid ∪ conducting_solid`
+//!   using real fluid conductivity `k_f` (plus Smagorinsky eddy conductivity `k_t` when LES is
+//!   active), harmonic-mean face conductances across solid–fluid interfaces, and the Patankar
+//!   Power-Law scheme (strict M-matrix for all Péclet numbers -> zero numerical undershoot below
+//!   `T_inlet`), solved with row-equilibrated D-ILU(0) + BiCGSTAB.
 //!
 //! The run stops once the flow is steady or after `max_steps` time steps. Steady means the
 //! whole velocity field (and, with heat, the temperature of the fluid and the conducting solids)
@@ -77,6 +77,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod cht;
+
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -86,8 +88,8 @@ use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
 use fieldcraft_model::steps::MAX_MONITOR_FACES;
 use fieldcraft_model::units::CELSIUS_ZERO;
 use fieldcraft_model::{
-    Averaging, BoxFace, BoxFaces, Collision, ConductingSolid, Directional, FaceCondition, FlowMonitor, Fluid, FluidBoundary, FluidDomain,
-    FluidThermal, GeometryRef, Material, Model, Outflow, Procedure, Profile, Steady, Step, Thermal, ThermalCondition, Turbulence,
+    Averaging, BoxFace, BoxFaces, Collision, FaceCondition, FlowMonitor, Fluid, FluidBoundary, FluidDomain, GeometryRef, Material, Model, Outflow,
+    Procedure, Profile, Steady, Step, Turbulence,
 };
 use fx_sim_wire::{
     FIELD_PRESSURE, FIELD_TEMPERATURE, FIELD_VELOCITY_MAG, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireCfdConvergence,
@@ -141,17 +143,6 @@ const LATTICE_SPEED: f64 = 0.04;
 const INTERNAL_LATTICE_SPEED: f64 = 0.022;
 const MAX_LATTICE_SPEED: f64 = 0.08;
 const MIN_LATTICE_SPEED: f64 = 0.01;
-/// The largest lattice cell Péclet number `u_lat / α_lat` of the fluid's heat: the thermal
-/// relaxation time is kept at least `½ + 4 u_lat / MAX_THERMAL_PECLET`. Measured on Gate 15's
-/// heated cube (2000 steps at a lattice speed of 0.055): 6 leaves the coldest air 0.24 K below
-/// the inlet, 5 0.09 K and 4 0.05 K, at the cost of a cooler part (29.7, 28.8, 27.7 °C).
-const MAX_THERMAL_PECLET: f64 = 5.0;
-/// The conduction sub-steps per lattice step a conducting solid's scaled heat capacity aims at
-/// in its interior (a cell next to the held inlet needs at most 4/3 as many; FieldCraft allows
-/// 64).
-const SOLID_SUBSTEPS: f64 = 42.0;
-/// FieldCraft's share of the explicit limit one conduction sub-step uses.
-const SUBSTEP_MARGIN: f64 = 0.9;
 /// The inlet ramp in acoustic periods `4 L / c_s` of the box. FieldCraft's `inlet_ramp` leaves
 /// `|cos(π m)| / |4 m² − 1|` of a sudden start's pressure wave, zero at m = 1.5, 2.5, …; 2.5
 /// also keeps the pressure that accelerates the box's air, about `3 L du/dt ≈ 0.68 u / m` in
@@ -451,6 +442,8 @@ fn ports(
 struct Body<'a> {
     /// `Part{i}` in the FieldCraft model.
     name: String,
+    /// The user's body id in an assembly (`None` for a single part), for messages.
+    id: Option<String>,
     surface: BoundarySurface,
     faces: Vec<String>,
     exact: Vec<Option<fieldcraft_mesh::tet::geometry::AnalyticSurface>>,
@@ -574,7 +567,7 @@ fn plan_grid(p: &CfdParams, lo: [f64; 3], hi: [f64; 3], inlet_diameter: Option<f
     Ok((plan, length))
 }
 
-/// The lattice's time step, its subgrid model and the fluid's effective conductivity.
+/// The lattice's time step and its subgrid model.
 #[derive(Debug, Clone, Copy)]
 struct Lattice {
     time_step: f64,
@@ -583,7 +576,6 @@ struct Lattice {
     les: bool,
     /// Whether the collision is the regularized one (with the subgrid model, or at a τ close to ½).
     regularized: bool,
-    conductivity: f64,
 }
 
 /// The time step that keeps the flow stable on spacing `h`, with the warnings it implies.
@@ -620,33 +612,7 @@ fn choose_lattice(p: &CfdParams, h: f64, warnings: &mut Vec<String>) -> Result<L
     };
     let time_step = speed * h / p.velocity;
     let regularized = les || 3.0 * speed / cell_re < TAU_REGULARIZED;
-    let mut conductivity = p.conductivity;
-    if p.thermal {
-        let rho_c = p.density * p.specific_heat;
-        let alpha = p.conductivity / rho_c;
-        let tau_t = 4.0 * alpha * time_step / (h * h);
-        // τ_T − ½ = 4 α_lat; the lattice cell Péclet number u_lat / α_lat at most MAX_THERMAL_PECLET.
-        let margin = (4.0 * speed / MAX_THERMAL_PECLET).max(TAU_MARGIN);
-        if tau_t < margin {
-            let floor = margin * h * h / (4.0 * time_step) * rho_c * 1.001;
-            warnings.push(format!(
-                "The grid cannot resolve the fluid's heat transport at this speed (cell Péclet number {:.0}); the fluid's conductivity was raised {:.2}× to {floor:.4} W/(m·K) so the temperatures stay free of numerical over- and undershoot, which spreads heat more than the real fluid would, so the part temperatures are indicative only: the part runs cooler than in the real fluid, by a factor this run cannot measure",
-                p.velocity * h / alpha,
-                floor / p.conductivity
-            ));
-            conductivity = floor;
-        }
-    }
-    Ok(Lattice { time_step, speed, les, regularized, conductivity })
-}
-
-/// How many times the lattice raised the fluid's conductivity above the one given (the
-/// thermal Péclet floor of [`choose_lattice`]), or `None` when it ran on the real one. A raised
-/// conductivity thickens the thermal boundary layer and so overstates the heat transfer
-/// coefficient, which leaves the part temperatures indicative only; the result carries the
-/// factor so the panel and report can say so.
-fn conductivity_factor(p: &CfdParams, lattice: &Lattice) -> Option<f64> {
-    (p.thermal && p.conductivity > 0.0 && lattice.conductivity > p.conductivity).then(|| lattice.conductivity / p.conductivity)
+    Ok(Lattice { time_step, speed, les, regularized })
 }
 
 /// How the bodies sit in the flow.
@@ -851,6 +817,7 @@ fn bodies<'a>(asm: &Assembly<'a>) -> Result<BodiesInBox<'a>, WorkerError> {
         let volume = surface.volume();
         out.push(Body {
             name: format!("Part{i}"),
+            id: asm.is_multi().then(|| b.id.to_string()),
             faces: g.faces.iter().map(|f| f.persistent_name.clone()).collect(),
             exact: g.faces.iter().map(|f| f.analytic.map(crate::to_analytic)).collect(),
             surface,
@@ -877,18 +844,74 @@ struct Built {
     layout: Layout,
     /// The CAD bodies that conduct heat (`Part{i}`).
     conducting: Vec<String>,
+    /// Conducting solid bodies (voxel masks, conductivities, heat powers) for monolithic FVM CHT.
+    conducting_bodies: Vec<cht::ConductingBody>,
     /// The length of the Reynolds number.
     length: f64,
-    /// The steady rule's extra monitors (after `velocity` and, with heat, `temperature`).
+    /// The steady rule's extra monitors (after `velocity`).
     monitors: Vec<String>,
     /// Lattice steps per steady-state window.
     window_steps: u64,
     /// Whether the rule judges running means (a flow with the subgrid model).
     averaged: bool,
+    /// Whether Smagorinsky's subgrid turbulence model is enabled.
+    les: bool,
+}
+
+/// Extract the steady (or second-half time-averaged, when `averaged == true`) cell-centered
+/// velocity field from a converged or stopped LBM result.
+fn extract_steady_velocity(result: &FluidResult, averaged: bool) -> Result<Vec<[f64; 3]>, WorkerError> {
+    let last = result.frames.last().ok_or_else(|| WorkerError::Internal("the flow solve wrote no frame".into()))?;
+    let reason = result.steady.as_ref().map(|s| s.reason);
+    if reason == Some(StopReason::Diverged) || last.velocity.iter().any(|v| !v.iter().all(|x| x.is_finite())) {
+        return Err(WorkerError::NotConverged {
+            message: "the flow diverged before it became steady. Give a smaller cell size or a slower inlet velocity.".into(),
+        });
+    }
+    let n = result.grid.len();
+    if averaged {
+        let late: Vec<&fieldcraft_lbm::Frame> = result.frames.iter().filter(|f| f.time >= 0.5 * last.time).collect();
+        if !late.is_empty() {
+            let inv = 1.0 / late.len() as f64;
+            let mut mean = vec![[0.0; 3]; n];
+            for f in late {
+                for (m, v) in mean.iter_mut().zip(&f.velocity) {
+                    m[0] += f64::from(v[0]) * inv;
+                    m[1] += f64::from(v[1]) * inv;
+                    m[2] += f64::from(v[2]) * inv;
+                }
+            }
+            return Ok(mean);
+        }
+    }
+    Ok(last.velocity.iter().map(|v| v.map(f64::from)).collect())
+}
+
+/// Where the flow solve's live progress starts in the overall bar.
+const FLOW_PROGRESS_LO: f32 = 0.3;
+/// Where the heat-transfer solve starts (and the flow solve ends) with thermal coupling.
+const HEAT_PROGRESS_LO: f32 = 0.8;
+/// Where the solve phase ends, just below "Writing the flow results".
+const SOLVE_PROGRESS_HI: f32 = 0.88;
+
+/// How a flow-solve progress snapshot reads: `Flow step 1200 of 10000`.
+fn flow_label(st: &fieldcraft_model::progress::State) -> String {
+    match st.total {
+        Some(total) if st.stage == "Fluid steps" => {
+            format!("Flow step {} of {}", crate::progress::count_text(st.done), crate::progress::count_text(total))
+        }
+        _ => st.line(),
+    }
 }
 
 /// Solve a CFD study.
 pub fn solve_cfd_job(job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
+    Ok(solve_cfd_inner(job, progress)?.0)
+}
+
+/// Solve a CFD study, returning the wire output along with raw CHT diagnostics when thermal
+/// coupling is enabled.
+fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOutput, Option<cht::ChtOutput>), WorkerError> {
     progress(WireStage::Validating, "Checking the flow study", 0.05);
     let p = CfdParams::of(job)?;
     if crate::shell::is_shell_job(job) {
@@ -916,25 +939,59 @@ pub fn solve_cfd_job(job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveO
     let inlet_diameter = ports(job, &asm, &mut p, [lo, hi], &mut warnings)?;
     let (plan, length) = plan_grid(&p, lo, hi, inlet_diameter)?;
     let lattice = choose_lattice(&p, plan.spacing, &mut warnings)?;
-    let built = build_model(&p, &plan, bodies, length, &lattice, &mut warnings)?;
+    let built = build_model(&p, &plan, bodies, length, &lattice, crate::job_threads(job), &mut warnings)?;
     let mesh_elapsed_ms = mesh_start.elapsed().as_millis() as u64;
 
-    progress(WireStage::Solving, "Solving the flow (lattice Boltzmann)", 0.3);
+    progress(WireStage::Solving, "Solving the flow (lattice Boltzmann)", FLOW_PROGRESS_LO);
     let solve_start = Instant::now();
     // On the job's thread cap like every other analysis, not the default pool of every core.
-    let result = crate::with_job_threads(job, || solve_fluid(&built.model, Some(STEP), &built.obstacles, &Limits::default())).map_err(lbm_error)?;
+    let flow_hi = if p.thermal { HEAT_PROGRESS_LO } else { SOLVE_PROGRESS_HI };
+    let result = crate::progress::Relay::new(WireStage::Solving, "Solving the flow (lattice Boltzmann)", FLOW_PROGRESS_LO, flow_hi)
+        .label(&flow_label)
+        .run(progress, || crate::with_job_threads(job, || solve_fluid(&built.model, Some(STEP), &built.obstacles, &Limits::default())))?
+        .map_err(lbm_error)?;
+    let cht_out = if p.thermal {
+        progress(WireStage::Solving, "Solving conjugate heat transfer (FVM)", HEAT_PROGRESS_LO);
+        let velocity = extract_steady_velocity(&result, built.averaged)?;
+        let n = result.grid.len();
+        let fluid: Vec<bool> = (0..n).map(|c| !result.solid.get(c).copied().unwrap_or(true)).collect();
+        let inlet_velocity = p.inlet_dir().map(|d| d * p.velocity);
+        let input = cht::ChtInput {
+            grid: &result.grid,
+            fluid: &fluid,
+            velocity: &velocity,
+            bodies: &built.conducting_bodies,
+            inlet: p.inlet,
+            outlet: p.outlet,
+            inlet_velocity,
+            density: p.density,
+            viscosity: p.viscosity,
+            conductivity: p.conductivity,
+            specific_heat: p.specific_heat,
+            inlet_temp_c: p.inlet_temp_c,
+            les: built.les,
+            char_length: built.length,
+        };
+        let out = crate::progress::Relay::new(WireStage::Solving, "Solving conjugate heat transfer (FVM)", HEAT_PROGRESS_LO, SOLVE_PROGRESS_HI)
+            .label(&cht::heat_label)
+            .run(progress, || cht::solve_cht(&input))??;
+        warnings.extend(out.warnings.iter().cloned());
+        Some(out)
+    } else {
+        None
+    };
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
 
     progress(WireStage::WritingResults, "Writing the flow results", 0.9);
-    let post = post_process(&p, &plan, &built, &result)?;
+    let post = post_process(&p, &plan, &built, &result, cht_out.as_ref())?;
     warnings.extend(not_converged_warning(&post.summary, p.max_steps));
     for w in &result.warnings {
         if !warnings.contains(w) {
             warnings.push(w.clone());
         }
     }
-    let surface_field = surface_field(&p, &asm.geometry, &result, &post)?;
-    let volume_field = volume_field(&p, &plan, &result, &post)?;
+    let surface_field = surface_field(&p, &asm.geometry, &result, &post, cht_out.as_ref())?;
+    let volume_field = volume_field(&p, &plan, &result, &post, cht_out.as_ref())?;
     let fluid_volume = post.fluid_cells as f64 * plan.spacing.powi(3);
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
@@ -979,10 +1036,10 @@ pub fn solve_cfd_job(job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveO
         topology: None,
         drop_test: None,
         psd: None,
-        cfd: Some(WireCfdSummary { fluid_conductivity_factor: conductivity_factor(&p, &lattice), ..post.summary }),
+        cfd: Some(post.summary),
     };
     progress(WireStage::WritingResults, "Flow results ready", 1.0);
-    Ok(SolveOutput { summary, surface_field, volume_vtu: None, volume_field: Some(volume_field) })
+    Ok((SolveOutput { summary, surface_field, volume_vtu: None, volume_field: Some(volume_field) }, cht_out))
 }
 
 /// Voxelise the bodies, decide the layout and build the FieldCraft model and its obstacles.
@@ -992,12 +1049,14 @@ fn build_model(
     bodies: Vec<Body<'_>>,
     length: f64,
     lattice: &Lattice,
+    threads: usize,
     warnings: &mut Vec<String>,
 ) -> Result<Built, WorkerError> {
     let grid = plan.grid();
     let n = grid.len();
-    let mut inside = vec![false; n];
-    for b in &bodies {
+    // The bodies voxelise in parallel on the job's thread cap, in body order; the first failing
+    // body's error is the one reported.
+    let body_masks = crate::assembly::map_bodies_parallel(bodies.iter().collect(), threads, |b: &Body<'_>| {
         let mut mine = vec![false; n];
         let marked = voxelise(&b.surface, &grid, &mut mine).map_err(lbm_error)?;
         if marked == 0 {
@@ -1007,7 +1066,11 @@ fn build_model(
                 "Give a smaller cell size.",
             ));
         }
-        for (all, m) in inside.iter_mut().zip(&mine) {
+        Ok(mine)
+    })?;
+    let mut inside = vec![false; n];
+    for mine in &body_masks {
+        for (all, m) in inside.iter_mut().zip(mine) {
             *all |= *m;
         }
     }
@@ -1047,30 +1110,21 @@ fn build_model(
     let mut obstacles = Vec::new();
     let mut names = Vec::new();
     let mut conducting = Vec::new();
-    let mut solids = Vec::new();
+    let mut conducting_bodies = Vec::new();
     let mut model = Model::default();
     if layout != Layout::FluidVolume {
         let total_volume: f64 = bodies.iter().map(|b| b.volume.abs()).sum();
-        for (i, b) in bodies.into_iter().enumerate() {
+        for (b, mask) in bodies.into_iter().zip(body_masks) {
             if p.thermal {
                 match solid_properties(b.material) {
-                    Some((density, k, c)) => {
-                        let material = format!("Solid{i}");
-                        let density = steady_density(p, plan.spacing, lattice.time_step, density, k, c, &b.material.name, warnings);
-                        model.add_material(
-                            &material,
-                            Material {
-                                density: Some(density),
-                                thermal: Some(Thermal {
-                                    conductivity: Some(Directional::Isotropic(k)),
-                                    specific_heat: Some(c),
-                                    ..Thermal::default()
-                                }),
-                                ..Material::default()
-                            },
-                        )?;
+                    Some((_density, k, _c)) => {
                         let share = if total_volume > 0.0 { b.volume.abs() / total_volume } else { 0.0 };
-                        solids.push(ConductingSolid { body: b.name.clone(), material, power: p.power * share, limit: None, radiation: None });
+                        conducting_bodies.push(cht::ConductingBody {
+                            name: b.id.clone(),
+                            cells: mask,
+                            conductivity_w_m_k: k,
+                            power_w: p.power * share,
+                        });
                         conducting.push(b.name.clone());
                     }
                     None if p.power > 0.0 => {
@@ -1119,19 +1173,10 @@ fn build_model(
         });
     }
 
-    // The fluid and its box.
+    // The fluid and its box (always isothermal in LBM; CHT runs on the solved velocity field).
     model.add_material(
         FLUID_MATERIAL,
-        Material {
-            density: Some(p.density),
-            fluid: Some(Fluid::Newtonian { viscosity: p.viscosity }),
-            thermal: p.thermal.then(|| Thermal {
-                conductivity: Some(Directional::Isotropic(lattice.conductivity)),
-                specific_heat: Some(p.specific_heat),
-                ..Thermal::default()
-            }),
-            ..Material::default()
-        },
+        Material { density: Some(p.density), fluid: Some(Fluid::Newtonian { viscosity: p.viscosity }), thermal: None, ..Material::default() },
     )?;
     let velocity = p.inlet_dir().map(|d| d * p.velocity);
     let (inlet_face, outlet_face) = (p.inlet, p.outlet);
@@ -1139,14 +1184,6 @@ fn build_model(
     let mut faces = BoxFaces { x_min: side, x_max: side, y_min: side, y_max: side, z_min: side, z_max: side };
     *faces.get_mut(inlet_face) = FaceCondition::Velocity { velocity, profile: Profile::Uniform };
     *faces.get_mut(outlet_face) = FaceCondition::Pressure { pressure: p.outlet_pressure, outflow: Outflow::Convective, sigma: None };
-    let thermal = p.thermal.then(|| {
-        let inlet_k = p.inlet_temp_c + CELSIUS_ZERO;
-        // Counting the lattice's temperature from the inlet's keeps the weakly compressible
-        // scheme's density ripples off the free stream's temperature.
-        let mut t = FluidThermal { initial_temperature: inlet_k, temperature_zero: inlet_k, solids, ..FluidThermal::default() };
-        *t.faces.get_mut(inlet_face) = ThermalCondition::Temperature { value: inlet_k };
-        t
-    });
     let domain = FluidDomain {
         material: FLUID_MATERIAL.into(),
         min: plan.min,
@@ -1159,7 +1196,7 @@ fn build_model(
         initial_velocity: [0.0; 3],
         acceleration: [0.0; 3],
         tolerance: None,
-        thermal,
+        thermal: None,
         porous: Vec::new(),
         fans: Vec::new(),
         actuator_disks: Vec::new(),
@@ -1210,7 +1247,7 @@ fn build_model(
             lattice.speed / 3f64.sqrt().recip()
         ));
     }
-    Ok(Built { model, obstacles, layout, conducting, length, monitors, window_steps, averaged })
+    Ok(Built { model, obstacles, layout, conducting, conducting_bodies, length, monitors, window_steps, averaged, les: lattice.les })
 }
 
 /// The box's length along the flow: along the inlet's axis, plus along the outlet's when the
@@ -1262,28 +1299,6 @@ fn inlet_ramp(plan: &Plan, time_step: f64, max_steps: u32) -> f64 {
     (RAMP_PERIODS * period).min(MAX_RAMP_SHARE * f64::from(max_steps) * time_step)
 }
 
-/// The density a conducting solid is given so its heat capacity needs about
-/// [`SOLID_SUBSTEPS`] conduction sub-steps per lattice step (its real density when that already
-/// needs fewer), with a warning when it is scaled. Steady temperatures do not depend on a
-/// solid's heat capacity; the scaling only shortens the time the part takes to warm up.
-#[allow(clippy::too_many_arguments)]
-fn steady_density(p: &CfdParams, h: f64, time_step: f64, density: f64, k: f64, c: f64, name: &str, warnings: &mut Vec<String>) -> f64 {
-    let rho_c_f = p.density * p.specific_heat;
-    // The solid's lattice conductivity, and the lattice capacity whose interior cell (six
-    // neighbours) needs SOLID_SUBSTEPS explicit sub-steps.
-    let k_lat = k * time_step / (rho_c_f * h * h);
-    let target = 6.0 * k_lat / (SUBSTEP_MARGIN * SOLID_SUBSTEPS);
-    let real = density * c / rho_c_f;
-    if !(target.is_finite() && target > 0.0 && target < real) {
-        return density;
-    }
-    warnings.push(format!(
-        "Material '{name}': its heat capacity was scaled by {:.3e} so the part reaches its steady temperature within the run (steady temperatures do not depend on it)",
-        target / real
-    ));
-    target * rho_c_f / c
-}
-
 /// What the post-processing found.
 struct Post {
     summary: WireCfdSummary,
@@ -1296,7 +1311,7 @@ struct Post {
 }
 
 /// The summary of a solved flow.
-fn post_process(p: &CfdParams, plan: &Plan, built: &Built, result: &FluidResult) -> Result<Post, WorkerError> {
+fn post_process(p: &CfdParams, plan: &Plan, built: &Built, result: &FluidResult, cht_out: Option<&cht::ChtOutput>) -> Result<Post, WorkerError> {
     let frame_index = result.frames.len().checked_sub(1).ok_or_else(|| WorkerError::Internal("the flow solve wrote no frame".into()))?;
     let frame = result.frames.get(frame_index).ok_or_else(|| WorkerError::Internal("the flow solve wrote no frame".into()))?;
     let reason = result.steady.as_ref().map(|s| s.reason);
@@ -1308,14 +1323,7 @@ fn post_process(p: &CfdParams, plan: &Plan, built: &Built, result: &FluidResult)
     let n = grid.len();
     let fluid: Vec<bool> = (0..n).map(|c| !result.solid.get(c).copied().unwrap_or(true)).collect();
     let fluid_cells = fluid.iter().filter(|f| **f).count();
-    let mut conducting = vec![false; n];
-    for s in &result.solids {
-        for c in &s.cells {
-            if let Some(x) = conducting.get_mut(*c as usize) {
-                *x = true;
-            }
-        }
-    }
+    let conducting = cht_out.map_or_else(|| vec![false; n], |c| c.conducting.clone());
 
     // The peak speed, leaving out the inlet and outlet layers (a pressure outlet's layer).
     let speed = |c: usize| frame.velocity.get(c).map_or(0.0, |v| speed_of(*v));
@@ -1363,14 +1371,14 @@ fn post_process(p: &CfdParams, plan: &Plan, built: &Built, result: &FluidResult)
     let drag = dot(total, dir);
     let lift = norm(sub(total, dir.map(|d| d * drag)));
 
-    let (min_t, max_t, max_solid) = if p.thermal {
-        let kelvin = result.temperatures(frame);
-        let t = |c: usize| kelvin.get(c).map(|k| k - CELSIUS_ZERO);
+    let (min_t, max_t, max_solid) = if let Some(cht) = cht_out {
+        let t = |c: usize| cht.temperature_c.get(c).copied();
         let range = (0..n)
             .filter(|c| fluid[*c] || conducting[*c])
             .filter_map(t)
+            .filter(|v| v.is_finite())
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
-        let solid = (0..n).filter(|c| conducting[*c]).filter_map(t).fold(f64::NEG_INFINITY, f64::max);
+        let solid = (0..n).filter(|c| conducting[*c]).filter_map(t).filter(|v| v.is_finite()).fold(f64::NEG_INFINITY, f64::max);
         (
             range.0.is_finite().then_some(range.0),
             range.1.is_finite().then_some(range.1),
@@ -1629,11 +1637,16 @@ fn nearest_cell(grid: &Grid, p: [f64; 3], keep: impl Fn(usize) -> bool) -> Optio
 
 /// The `FXSF` v2 field: the CAD faces, then the mid-plane slice, with the final frame's speed,
 /// pressure and (with heat) temperature at every node.
-fn surface_field(p: &CfdParams, cad: &WireGeometry, result: &FluidResult, post: &Post) -> Result<WireSurfaceField, WorkerError> {
+fn surface_field(
+    p: &CfdParams,
+    cad: &WireGeometry,
+    result: &FluidResult,
+    post: &Post,
+    cht_out: Option<&cht::ChtOutput>,
+) -> Result<WireSurfaceField, WorkerError> {
     let frame = result.frames.get(post.frame).ok_or_else(|| WorkerError::Internal("the flow solve wrote no frame".into()))?;
     let grid = &result.grid;
-    let kelvin = if p.thermal { result.temperatures(frame) } else { Vec::new() };
-    let celsius = |c: usize| kelvin.get(c).map(|k| k - CELSIUS_ZERO);
+    let celsius = |c: usize| cht_out.and_then(|cht| cht.temperature_c.get(c).copied());
     let heat_cells: Vec<bool> = post.fluid.iter().zip(&post.conducting).map(|(f, s)| *f || *s).collect();
 
     let mut positions: Vec<[f64; 3]> = Vec::new();
@@ -1769,11 +1782,16 @@ const ODD_TETS: [[usize; 4]; 5] = [[0, 3, 5, 6], [1, 0, 3, 5], [2, 0, 3, 6], [4,
 /// with the final frame's speed, pressure and (with heat) temperature, sampled trilinearly from
 /// the lattice (fluid cells for the flow, fluid and conducting cells for the heat), and zero
 /// displacements.
-fn volume_field(p: &CfdParams, plan: &Plan, result: &FluidResult, post: &Post) -> Result<WireVolumeField, WorkerError> {
+fn volume_field(
+    p: &CfdParams,
+    plan: &Plan,
+    result: &FluidResult,
+    post: &Post,
+    cht_out: Option<&cht::ChtOutput>,
+) -> Result<WireVolumeField, WorkerError> {
     let frame = result.frames.get(post.frame).ok_or_else(|| WorkerError::Internal("the flow solve wrote no frame".into()))?;
     let grid = &result.grid;
-    let kelvin = if p.thermal { result.temperatures(frame) } else { Vec::new() };
-    let celsius = |c: usize| kelvin.get(c).map(|k| k - CELSIUS_ZERO);
+    let celsius = |c: usize| cht_out.and_then(|cht| cht.temperature_c.get(c).copied());
     let heat_cells: Vec<bool> = post.fluid.iter().zip(&post.conducting).map(|(f, s)| *f || *s).collect();
     let is_fluid = |c: usize| post.fluid.get(c).copied().unwrap_or(false);
 
@@ -2127,32 +2145,33 @@ fn cube_conduction_rise_ceiling(power: f64, side: f64, lattice_conductivity: f64
 }
 
 /// Gate 15 (2): the heated cube's drag coefficient against a sharp-edged cube's
-/// ([`CUBE_DRAG_BAND`]); its steady stop on running means ([`convergence_check`]); its steady
-/// heat (the cube is the hottest point, above the inlet by no more than the still-fluid
-/// conduction ceiling [`cube_conduction_rise_ceiling`], with the raised conductivity reported
-/// and its "indicative only" warning, and the air nowhere numerically colder than the inlet);
-/// a flow free of compressibility warnings with a local Mach number below 0.15; and the
-/// streamlines and the `FXSF` and `FXVF` round trips with temperature. A debug build stops at
-/// its cheap step limit, mid-way through the wake's development, so there the drag keeps the
-/// loose 0.3–3 plausibility band.
+/// ([`CUBE_DRAG_BAND`]); its steady stop on running means ([`convergence_check`]); its coupled
+/// FVM CHT temperatures (solved on real air conductivity with `fluid_conductivity_factor == None`,
+/// discrete global energy balance within 1%, zero numerical undershoot `coldest ≥ T_inlet − 1e-6`,
+/// the cube as the hottest point, and a physically realistic forced-convection temperature rise
+/// well below the real-air still-fluid conduction ceiling); a flow free of compressibility
+/// warnings with a local Mach number below 0.15; and the streamlines and the `FXSF` and `FXVF`
+/// round trips with temperature. A debug build stops at its cheap step limit, mid-way through the
+/// wake's development, so there the drag keeps the loose 0.3–3 plausibility band.
 pub fn cfd_heated_block_oracle() -> OracleResult<Vec<Check>> {
-    let out = crate::SimBackend::solve(&crate::FieldCraftBackend, &heated_block_job(), &mut crate::no_progress())?;
+    let (out, cht_out) = solve_cfd_inner(&heated_block_job(), &mut crate::no_progress())?;
     let c = out.summary.cfd.as_ref().ok_or("the CFD study wrote no CFD summary")?;
+    let cht = cht_out.as_ref().ok_or("the heated cube wrote no CHT output")?;
     let side = BLOCK_MM * 1e-3;
     let cd = c.drag_force_n / (0.5 * 1.204 * BLOCK_VELOCITY * BLOCK_VELOCITY * side * side);
     let solid = c.max_solid_temperature_c.ok_or("the heated cube has no solid temperature")?;
     let hottest = c.max_temperature_c.ok_or("the flow has no temperature")?;
     let coldest = c.min_temperature_c.ok_or("the flow has no temperature")?;
-    let factor = c.fluid_conductivity_factor.ok_or("the heated cube reports no raised fluid conductivity")?;
+    let real_conductivity = c.fluid_conductivity_factor.is_none();
     let solid_k = aluminium().conductivity_w_m_k.ok_or("aluminium has no conductivity")?;
-    let ceiling = cube_conduction_rise_ceiling(BLOCK_POWER_W, side, AIR_CONDUCTIVITY * factor, solid_k);
-    let indicative = out.summary.warnings.iter().any(|w| w.contains("conductivity was raised") && w.contains("indicative only"));
+    let ceiling = cube_conduction_rise_ceiling(BLOCK_POWER_W, side, AIR_CONDUCTIVITY, solid_k);
     let fields = [FIELD_VELOCITY_MAG, FIELD_PRESSURE, FIELD_TEMPERATURE];
     let fxsf = fxsf_has(&out, &fields)?;
     let fxvf = fxvf_has(&out, &fields)?;
     let mach_warnings = out.summary.warnings.iter().filter(|w| w.contains("Mach")).count();
     // The heated cube's grid runs the inlet at the preferred lattice speed (Mach = u_lat √3).
     let local_mach = c.max_velocity_m_s / BLOCK_VELOCITY * LATTICE_SPEED * 3f64.sqrt();
+    let solid_rise = solid - BLOCK_INLET_C;
     let mut checks = vec![Check::at_least("drag on the cube (N) > 0", c.drag_force_n, 1e-9), convergence_check(&out, c, BLOCK_STEPS)];
     if cfg!(debug_assertions) {
         checks.push(Check::at_least("drag coefficient ≥ 0.3 (a cube's is about 1.05)", cd, 0.3));
@@ -2162,12 +2181,14 @@ pub fn cfd_heated_block_oracle() -> OracleResult<Vec<Check>> {
         checks.push(Check::at_most("drag coefficient ≤ 1.296 (1.05 with Maskell's blockage, + 6 %)", cd, CUBE_DRAG_BAND.1));
     }
     checks.extend([
-        Check::at_least("peak solid temperature (°C) > 25", solid, 25.0),
-        Check::at_most("solid rise (K) ≤ still-fluid conduction ceiling at the lattice's conductivity", solid - BLOCK_INLET_C, ceiling),
-        Check::at_least("peak solid − peak temperature (K) ≥ −0.5 (the cube is the hottest)", solid - hottest, -0.5),
-        Check::at_least("lowest temperature (°C) ≥ 19.5 (no undershoot below the 20 °C inlet)", coldest, BLOCK_INLET_C - 0.5),
-        Check::at_least("raised fluid conductivity factor reported (> 1)", factor, 1.0 + 1e-9),
-        Check::new("raised conductivity warned as indicative only", f64::from(u8::from(indicative)), 1.0, 0.0),
+        Check::at_least("solid temperature rise (K) ≥ 25 (real-air forced convection, ~55 K)", solid_rise, 25.0),
+        Check::at_most("solid temperature rise (K) ≤ 120 (well below still-air ceiling)", solid_rise, 120.0_f64.min(ceiling)),
+        Check::at_least("peak solid − peak temperature (K) ≥ −1e-6 (the cube is the hottest)", solid - hottest, -1e-6),
+        Check::at_least("lowest temperature (°C) ≥ T_inlet − 1e-6 (M-matrix zero undershoot)", coldest, BLOCK_INLET_C - 1e-6),
+        Check::new("real fluid conductivity used (fluid_conductivity_factor is None)", f64::from(u8::from(real_conductivity)), 1.0, 0.0),
+        Check::at_most("CHT energy balance |Q_out − Q_in| / Q_in < 1%", cht.energy_balance_err, 1e-2),
+        Check::at_most("CHT linear solver relative residual < 1e-4", cht.residual, 1e-4),
+        Check::at_most("MAC velocity projection max divergence < 1e-9", cht.max_div, 1e-9),
         Check::at_most("peak local Mach number < 0.15", local_mach, 0.15),
         Check::at_most("compressibility (Mach) warnings", mach_warnings as f64, 0.0),
         Check::at_least("streamlines traced", c.streamlines.len() as f64, 1.0),
@@ -2331,7 +2352,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fast_flow_gets_a_subgrid_model_and_a_heat_floor() {
+    fn a_fast_flow_gets_a_subgrid_model_without_artificial_heat_boost() {
         let p = CfdParams::of(&heated_block_job()).unwrap();
         let mut warnings = Vec::new();
         let h = 0.02 / 12.0;
@@ -2340,10 +2361,10 @@ mod tests {
         assert!(l.speed <= MAX_LATTICE_SPEED && l.speed > 0.0);
         let nu = p.kinematic_viscosity();
         assert!(3.0 * nu * l.time_step / (h * h) >= TAU_MARGIN_TURBULENT);
-        let alpha = l.conductivity / (p.density * p.specific_heat);
-        assert!(4.0 * alpha * l.time_step / (h * h) >= TAU_MARGIN);
-        assert!(l.conductivity > p.conductivity);
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        // Only the LES subgrid turbulence warning is emitted; real fluid conductivity is kept
+        // untouched because CHT runs on the monolithic FVM solver instead of the LBM thermal lattice.
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Smagorinsky"), "{warnings:?}");
         // The slow duct stays laminar with τ⁺ − ½ ≥ 0.006 and no warning.
         let p = CfdParams::of(&duct_job()).unwrap();
         let mut warnings = Vec::new();
@@ -2755,29 +2776,36 @@ mod tests {
     }
 
     #[test]
-    fn a_heated_part_gets_a_scaled_capacity_and_the_inlet_ramps() {
-        let p = CfdParams::of(&heated_block_job()).unwrap();
-        let (h, dt) = (0.02 / 12.0, 4.6e-5);
+    fn a_heated_part_uses_monolithic_cht_and_the_inlet_ramps() {
+        let job = heated_block_job();
+        let p = CfdParams::of(&job).unwrap();
+        let asm = Assembly::new(&job);
+        let (b, lo, hi) = bodies(&asm).unwrap();
+        let (plan, length) = plan_grid(&p, lo, hi, None).unwrap();
         let mut warnings = Vec::new();
-        let rho = steady_density(&p, h, dt, 2700.0, 200.0, 900.0, "Al", &mut warnings);
-        assert!(rho < 2700.0 && warnings.len() == 1, "{rho} {warnings:?}");
-        // An interior cell needs SOLID_SUBSTEPS sub-steps.
-        let rho_c_f = p.density * p.specific_heat;
-        let (k_lat, c_lat) = (200.0 * dt / (rho_c_f * h * h), rho * 900.0 / rho_c_f);
-        assert!((6.0 * k_lat / (SUBSTEP_MARGIN * c_lat) - SOLID_SUBSTEPS).abs() < 1e-9);
-        // A poor conductor is scaled to the same sub-steps (any solid holds far more heat than
-        // air), and a capacity already that small is kept.
-        let mut warnings = Vec::new();
-        let rho = steady_density(&p, h, dt, 1200.0, 0.2, 1500.0, "Nylon", &mut warnings);
-        let (k_lat, c_lat) = (0.2 * dt / (rho_c_f * h * h), rho * 1500.0 / rho_c_f);
-        assert!((6.0 * k_lat / (SUBSTEP_MARGIN * c_lat) - SOLID_SUBSTEPS).abs() < 1e-9);
-        let mut warnings = Vec::new();
-        assert_eq!(steady_density(&p, h, dt, 1e-6, 0.2, 1500.0, "Foam", &mut warnings), 1e-6);
-        assert!(warnings.is_empty());
+        let lattice = choose_lattice(&p, plan.spacing, &mut warnings).unwrap();
+        let built = build_model(&p, &plan, b, length, &lattice, 1, &mut warnings).unwrap();
+        // LBM model runs isothermally while conducting solid body metadata is retained for FVM CHT.
+        assert_eq!(built.conducting.len(), 1);
+        assert_eq!(built.conducting_bodies.len(), 1);
+        assert!((built.conducting_bodies[0].conductivity_w_m_k - 200.0).abs() < 1e-12);
+        assert!((built.conducting_bodies[0].power_w - BLOCK_POWER_W).abs() < 1e-12);
+        assert!(built.conducting_bodies[0].cells.iter().any(|c| *c));
+        assert!(built.les);
+        assert!(!warnings.iter().any(|w| w.contains("heat capacity was scaled")), "{warnings:?}");
         // 2.5 periods of 4 L / c_s along the longest side, capped at half the run.
+        let dt = 4.6e-5;
         let plan = Plan { min: [0.0; 3], max: [0.08, 0.048, 0.048], spacing: 1e-3, cells: [66, 48, 48] };
         let ramp = inlet_ramp(&plan, dt, BLOCK_STEPS);
         assert!((ramp - 2.5 * 4.0 * 66.0 * 3f64.sqrt() * dt).abs() < 1e-12, "{ramp}");
         assert!((inlet_ramp(&plan, dt, 500) - 0.5 * 500.0 * dt).abs() < 1e-12);
+    }
+
+    #[test]
+    fn flow_and_heat_transfer_report_live_steps_inside_their_bands() {
+        let (_, events) = crate::progress::capture::solve(&heated_block_job());
+        crate::progress::capture::band(&events, "Flow step ", FLOW_PROGRESS_LO, HEAT_PROGRESS_LO, 3);
+        assert!(events.iter().any(|e| e.1.starts_with("Flow step ") && e.1.contains(" of ")), "{events:?}");
+        crate::progress::capture::band(&events, "Heat transfer: ", HEAT_PROGRESS_LO, SOLVE_PROGRESS_HI, 1);
     }
 }

@@ -25,8 +25,8 @@ use std::time::Instant;
 use fieldcraft_explicit::{ExplicitResult, Frame, Limits as ExplicitLimits, solve_explicit};
 use fieldcraft_model::{ExplicitDynamic, Friction, InitialVelocity, Load, Procedure, RigidWall, Set};
 use fx_sim_wire::{
-    FIELD_PLASTIC_STRAIN, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireDropHistoryPoint, WireDropSummary,
-    WireJob, WireLoad, WireResultSummary, WireStage, WireSurfaceField, WireVolumeField,
+    FIELD_PLASTIC_STRAIN, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireConstraint, WireDropHistoryPoint,
+    WireDropSummary, WireJob, WireLoad, WireResultSummary, WireStage, WireSurfaceField, WireVolumeField,
 };
 
 use crate::assembly::Assembly;
@@ -230,7 +230,9 @@ fn explicit_error(e: fieldcraft_explicit::Error) -> WorkerError {
         E::NotSupported(m) => S::NotSupported(m),
         E::Element { label, source } => S::Element { label, source },
         E::Limit(m) => S::Limit(m),
-        E::Unstable(m) => S::NotConverged(format!("the explicit solution became unstable ({m}); lower the time step scale")),
+        E::Unstable(m) => S::NotConverged(format!(
+            "the explicit solution became unstable ({m}); try a slightly coarser mesh, a shorter duration, or a lower drop height"
+        )),
         E::Internal(m) => S::Internal(m),
     })
 }
@@ -300,6 +302,33 @@ fn nearest_sample(times: &[f64], time: f64) -> Option<usize> {
     })
 }
 
+/// Warning when mechanical supports are attached to a drop test: the body falls freely onto
+/// the rigid floor (its only support), so mechanical supports are ignored.
+fn ignored_supports_warning(constraints: &[WireConstraint]) -> Option<String> {
+    let names: Vec<String> = constraints
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                WireConstraint::Fixed { .. }
+                    | WireConstraint::Displacement { .. }
+                    | WireConstraint::Cylindrical { .. }
+                    | WireConstraint::Frictionless { .. }
+                    | WireConstraint::Symmetry { .. }
+            )
+        })
+        .map(|c| format!("'{}'", c.name()))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let (subject, verb, pronoun) = if names.len() == 1 { ("Mechanical support", "is", "it") } else { ("Mechanical supports", "are", "them") };
+    Some(format!(
+        "{subject} {} {verb} ignored in a drop test: the body falls freely onto the rigid floor, which is its only support; remove {pronoun} if a free drop was not intended",
+        names.join(", ")
+    ))
+}
+
 /// Solve a prepared drop test (with its linear mesh): place the floor under the lowest node,
 /// start every node at the drop velocity, integrate in time and write the frames and summary.
 pub fn solve_drop_test_job(
@@ -311,6 +340,7 @@ pub fn solve_drop_test_job(
     let Prepared { qmesh, mut model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, .. } = prepared;
     let s = DropSettings::of(&job.analysis)?;
     warnings.extend(extra_warning);
+    warnings.extend(ignored_supports_warning(&job.constraints));
     let v0 = s.initial_velocity();
     if layout.is_multi() {
         warnings.push("The bodies of a drop test fall together but do not touch each other: only the floor is in contact".into());
@@ -322,7 +352,10 @@ pub fn solve_drop_test_job(
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
     let explicit_limits = ExplicitLimits { max_increments: MAX_DROP_INCREMENTS, max_dofs: limits.max_dofs, ..ExplicitLimits::default() };
-    let res = fieldcraft_parallel::with_threads(threads, || solve_explicit(&model, Some(DROP_STEP), &explicit_limits)).map_err(explicit_error)?;
+    let res = crate::progress::Relay::new(WireStage::Solving, "Integrating the impact in time", 0.5, 0.75)
+        .label(&|st| time_progress_label("Impact time", st))
+        .run(progress, || crate::progress::with_threads(threads, || solve_explicit(&model, Some(DROP_STEP), &explicit_limits)))?
+        .map_err(explicit_error)?;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
     warnings.extend(res.warnings.iter().cloned());
     if !res.completed {
@@ -334,11 +367,25 @@ pub fn solve_drop_test_job(
 
     progress(WireStage::RecoveringStress, "Tracking the impact peak at every time step", 0.75);
     let peak_start = Instant::now();
-    let impact = fieldcraft_parallel::with_threads(threads, || impact_pass(job, &s, &model, &qmesh, &layout, &res, v0, gravity, &explicit_limits))?;
+    let impact = crate::progress::Relay::new(WireStage::RecoveringStress, "Tracking the impact peak at every time step", 0.75, 0.85)
+        .label(&|st| time_progress_label("Impact peak pass", st))
+        .run(progress, || {
+            crate::progress::with_threads(threads, || impact_pass(job, &s, &model, &qmesh, &layout, &res, v0, gravity, &explicit_limits))
+        })??;
     let solve_elapsed_ms = solve_elapsed_ms + peak_start.elapsed().as_millis() as u64;
 
     progress(WireStage::RecoveringStress, "Recovering the impact frames", 0.85);
     finish(job, &s, &qmesh, &layout, &res, impact, v0, gravity, warnings, (mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel))
+}
+
+/// How an explicit run's progress snapshot reads: `Impact time 1.20 ms of 5.00 ms`, or in µs
+/// for a run shorter than a millisecond (FieldCraft counts the simulated time of its `Time` stage).
+fn time_progress_label(what: &str, st: &fieldcraft_model::progress::State) -> String {
+    match st.total {
+        Some(end) if st.stage == "Time" && end < 1e-3 => format!("{what} {:.1} µs of {:.1} µs", st.done * 1e6, end * 1e6),
+        Some(end) if st.stage == "Time" => format!("{what} {:.2} ms of {:.2} ms", st.done * 1e3, end * 1e3),
+        _ => st.line(),
+    }
 }
 
 /// Completes a prepared drop test's model: the floor `floor_offset_m` below the lowest node,
@@ -1256,5 +1303,43 @@ mod tests {
         let sf_al = out_low.summary.body_summaries[1].min_safety_factor.expect("Aluminium SF");
         assert!(sf_al < sf_steel, "Aluminium ({sf_al}) should govern over Steel ({sf_steel})");
         assert_eq!(out_low.summary.min_safety_factor, Some(sf_al));
+    }
+
+    #[test]
+    fn mechanical_supports_on_drop_test_warn_and_still_solve() {
+        let mut job = drop_block_job();
+        job.mesh = fx_sim_wire::WireMeshSettings { quadratic: false, ..oracles::mesh(0.008) };
+        job.constraints = vec![oracles::fixed("Base Clamp", &["Z_MIN"]), oracles::roller("Side Guide", &["X_MIN"], [Some(0.0), None, None])];
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("drop test with supports solves");
+        let drop = out.summary.drop_test.as_ref().expect("drop summary");
+        assert!(drop.peak_contact_force_n > 0.0, "body still falls freely onto the rigid floor");
+        let warn = out
+            .summary
+            .warnings
+            .iter()
+            .find(|w| w.contains("Base Clamp") && w.contains("Side Guide"))
+            .unwrap_or_else(|| panic!("expected domain warning naming both supports, got {:?}", out.summary.warnings));
+        assert!(warn.contains("rigid floor") && warn.contains("ignored") && warn.contains("free drop"), "{warn}");
+
+        // Thermal-only constraint does not trigger the mechanical-supports warning.
+        let thermal_only =
+            [WireConstraint::Temperature { name: "Hot Face".into(), face_names: vec!["Z_MAX".into()], face_refs: Vec::new(), temperature_c: 50.0 }];
+        assert!(ignored_supports_warning(&thermal_only).is_none());
+    }
+
+    #[test]
+    fn unstable_explicit_error_suggests_panel_controls() {
+        let err = explicit_error(fieldcraft_explicit::Error::Unstable("energy blew up".into()));
+        let msg = err.to_string();
+        assert!(!msg.contains("time step scale"), "{msg}");
+        assert!(msg.contains("coarser mesh") && msg.contains("shorter duration") && msg.contains("lower drop height"), "{msg}");
+    }
+
+    #[test]
+    fn the_impact_and_its_peak_pass_report_live_time_inside_their_bands() {
+        let (_, events) = crate::progress::capture::solve(&drop_block_job());
+        crate::progress::capture::band(&events, "Impact time ", 0.5, 0.75, 3);
+        crate::progress::capture::band(&events, "Impact peak pass ", 0.75, 0.85, 1);
+        assert!(events.iter().any(|e| e.1.starts_with("Impact time ") && e.1.ends_with(" µs")), "the 0.25 ms drop reads in µs: {events:?}");
     }
 }

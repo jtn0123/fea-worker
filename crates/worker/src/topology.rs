@@ -52,13 +52,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fieldcraft_fem::DofKind;
 use fieldcraft_fem::element::extrapolation;
 use fieldcraft_mesh::tet::QualityMesh;
 use fieldcraft_solver::cholesky::{Factor, FactorError, UpperColumns};
-use fieldcraft_solver::sparse::{Csr, NodeGraph};
+use fieldcraft_solver::sparse::NodeGraph;
 use fieldcraft_solver::system::{Kernel, Mesh};
 use fieldcraft_solver::{ElementStress, Limits, StaticResult, Stats};
 use fx_sim_wire::{
@@ -104,6 +104,12 @@ const MAX_ELEMENT_ENTRIES: usize = 50_000_000;
 const MAX_FILTER_PAIRS: usize = 100_000_000;
 /// Elements per parallel task.
 const GRAIN: usize = 64;
+/// Upper-triangle matrix slots assembled per parallel task.
+const ASSEMBLE_CHUNK: usize = 4096;
+/// Stack buffer capacity for element displacement vectors (Tet4 = 12, Tet10 = 30 DOFs).
+const STACK_ELEM_DOFS: usize = 30;
+/// Minimum wall time between intermediate per-iteration progress emissions.
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(150);
 /// A scatter slot of an entry that couples a prescribed degree of freedom.
 const NOT_FREE: u32 = u32::MAX;
 /// `|n_k|` above which a symmetry plane normal is taken as the axis `k`.
@@ -271,26 +277,61 @@ pub fn validate_topology_job(job: &WireJob, asm: &Assembly<'_>, settings: &Topol
     Ok(())
 }
 
-/// One element of the optimization: its global degrees of freedom, unit-density stiffness,
-/// volume, centroid and where each matrix entry lands in the reduced matrix.
+/// One design element with its stiffness terms (global upper position, value), built in parallel.
+type BuiltElement = (DesignElement, Vec<(u32, f64)>);
+
+/// One element of the optimization: its global degrees of freedom, unit-density upper-triangle
+/// stiffness, volume and centroid.
 struct DesignElement {
     /// Index of the element in [`Mesh::elements`] (label order).
     index: usize,
     dofs: Vec<usize>,
-    /// `K_e⁰`, `n × n` row-major.
-    ke: Vec<f64>,
+    /// Packed upper triangle of `K_e⁰` (`0 ≤ a ≤ b < n`, row-major, `n(n + 1)/2` entries).
+    ke_upper: Vec<f64>,
     volume: f64,
     centroid: [f64; 3],
-    /// Per `ke` entry: its position in the reduced matrix values, or [`NOT_FREE`].
-    scatter: Vec<u32>,
 }
 
-/// The reduced (free degree of freedom) system's fixed structure.
+/// The reduced (free degree of freedom) system's fixed upper-triangle structure.
 struct Reduced {
     /// Free equation of each degree of freedom (`usize::MAX` when prescribed).
     eq_of_dof: Vec<usize>,
     neq: usize,
-    pattern: Csr,
+    /// Upper-triangle column pattern (`val` zeroed; cloned once into [`SolveWorkspace`]).
+    upper: UpperColumns,
+}
+
+/// Gather map from elements' upper-triangle stiffness entries into [`UpperColumns::val`].
+///
+/// For each upper-triangle slot `s`, `elem[ptr[s]..ptr[s + 1]]` lists every contributing element
+/// in ascending element index order alongside its unit-density stiffness contribution `val[...]`.
+/// Assembling each slot independently therefore accumulates in exact element order, making
+/// parallel assembly bit-for-bit identical across any thread count.
+struct UpperGather {
+    ptr: Vec<usize>,
+    elem: Vec<u32>,
+    val: Vec<f64>,
+}
+
+/// Reusable per-solve workspace across topology optimization iterations.
+struct SolveWorkspace {
+    upper: UpperColumns,
+    gather: UpperGather,
+    rhs_reduced: Vec<f64>,
+    q: Vec<f64>,
+    scales: Vec<f64>,
+}
+
+impl SolveWorkspace {
+    fn new(reduced: &Reduced, gather: UpperGather, f: &[f64], n_elements: usize) -> Self {
+        let mut rhs_reduced = vec![0.0; reduced.neq];
+        for (dof, &eq) in reduced.eq_of_dof.iter().enumerate() {
+            if let Some(slot) = rhs_reduced.get_mut(eq) {
+                *slot = f.get(dof).copied().unwrap_or(0.0);
+            }
+        }
+        SolveWorkspace { upper: reduced.upper.clone(), gather, rhs_reduced, q: vec![0.0; reduced.neq], scales: vec![0.0; n_elements] }
+    }
 }
 
 /// One kept iteration: its design and displacements.
@@ -343,7 +384,7 @@ fn factor_error(e: FactorError) -> WorkerError {
             "the stiffness matrix of the design is singular; check that the supports hold the part".into(),
         )),
         FactorError::TooLarge { entries, limit: max } => {
-            limit(format!("the factorization needs {entries} entries; the limit is {max} entries (refine less or raise max_factor_entries)"))
+            limit(format!("the factorization needs {entries} entries; the limit is {max} entries (use a larger element size or linear elements)"))
         }
         FactorError::OutOfMemory { entries } => limit(format!("the memory for a factor of {entries} entries could not be had")),
         FactorError::Cancelled => WorkerError::Cancelled,
@@ -451,8 +492,8 @@ fn passive_elements(mesh: &Mesh, elements: &[DesignElement], slots: &[bool]) -> 
     elements.iter().map(|e| mesh.elements.get(e.index).is_some_and(|el| el.nodes.iter().any(|&n| slots.get(n).copied().unwrap_or(false)))).collect()
 }
 
-/// The free equations in nested-dissection order and the reduced matrix pattern (both triangles,
-/// sorted columns).
+/// The free equations in nested-dissection order and the reduced upper-triangle column pattern
+/// (column `k` holds rows `r ≤ k` in ascending order).
 fn reduced_pattern(mesh: &Mesh, fixed: &[bool]) -> Result<Reduced, WorkerError> {
     let nodes = mesh.labels.len();
     let graph = NodeGraph::new(nodes, mesh.elements.iter().map(|e| e.nodes.as_slice()));
@@ -474,7 +515,7 @@ fn reduced_pattern(mesh: &Mesh, fixed: &[bool]) -> Result<Reduced, WorkerError> 
     if neq == 0 {
         return Err(WorkerError::invalid(Some(OWNER), "every degree of freedom is held; there is nothing to optimize"));
     }
-    let mut rows: Vec<Vec<usize>> = vec![Vec::new(); neq];
+    let mut cols_by_eq: Vec<Vec<usize>> = vec![Vec::new(); neq];
     for (a, adjacent) in graph.adjacency.iter().enumerate() {
         let mut cols = Vec::with_capacity(adjacent.len() * 3);
         for &b in adjacent {
@@ -488,44 +529,44 @@ fn reduced_pattern(mesh: &Mesh, fixed: &[bool]) -> Result<Reduced, WorkerError> 
         cols.sort_unstable();
         for kind in KINDS {
             let eq = eq_of_dof.get(mesh.dof(a, kind)?).copied().unwrap_or(usize::MAX);
-            if let Some(row) = rows.get_mut(eq) {
-                row.clone_from(&cols);
+            if let Some(col) = cols_by_eq.get_mut(eq) {
+                let end = cols.partition_point(|&r| r <= eq);
+                col.extend_from_slice(cols.get(..end).unwrap_or_default());
             }
         }
     }
+    let total: usize = cols_by_eq.iter().map(Vec::len).sum();
+    if total >= NOT_FREE as usize {
+        return Err(limit(format!("the stiffness matrix has {total} upper-triangle entries, more than a topology optimization handles")));
+    }
     let mut ptr = Vec::with_capacity(neq + 1);
     ptr.push(0usize);
-    let mut idx = Vec::new();
-    for row in rows {
-        idx.extend_from_slice(&row);
+    let mut idx = Vec::with_capacity(total);
+    for col in cols_by_eq {
+        idx.extend_from_slice(&col);
         ptr.push(idx.len());
     }
-    if idx.len() >= NOT_FREE as usize {
-        return Err(limit(format!("the stiffness matrix has {} entries, more than a topology optimization handles", idx.len())));
-    }
     let val = vec![0.0; idx.len()];
-    Ok(Reduced { eq_of_dof, neq, pattern: Csr { n: neq, ptr, idx, val } })
+    Ok(Reduced { eq_of_dof, neq, upper: UpperColumns { n: neq, ptr, idx, val } })
 }
 
-/// Every element's unit-density stiffness, volume, centroid and scatter slots.
-fn design_elements(mesh: &Mesh, reduced: &Reduced) -> Result<Vec<DesignElement>, WorkerError> {
+/// Every element's compact upper-triangle unit-density stiffness, volume, centroid and the
+/// deterministic gather map into [`UpperColumns::val`].
+fn design_elements(mesh: &Mesh, reduced: &Reduced) -> Result<(Vec<DesignElement>, UpperGather), WorkerError> {
     let entries: usize = mesh.elements.iter().map(|e| (3 * e.nodes.len()).pow(2)).sum();
     if entries > MAX_ELEMENT_ENTRIES {
         return Err(limit(format!(
             "the element matrices hold {entries} numbers (limit {MAX_ELEMENT_ENTRIES}); use a coarser mesh or linear elements for the topology optimization"
         )));
     }
-    let pattern = &reduced.pattern;
-    let position = |i: usize, j: usize| -> u32 {
-        let (Some(&ei), Some(&ej)) = (reduced.eq_of_dof.get(i), reduced.eq_of_dof.get(j)) else { return NOT_FREE };
-        if ei == usize::MAX || ej == usize::MAX {
-            return NOT_FREE;
-        }
-        let (a, b) = (pattern.ptr.get(ei).copied().unwrap_or(0), pattern.ptr.get(ei + 1).copied().unwrap_or(0));
-        pattern.idx.get(a..b).and_then(|cols| cols.binary_search(&ej).ok()).and_then(|k| u32::try_from(a + k).ok()).unwrap_or(NOT_FREE)
+    let upper = &reduced.upper;
+    let position = |ei: usize, ej: usize| -> u32 {
+        let (row, col) = if ei <= ej { (ei, ej) } else { (ej, ei) };
+        let (a, b) = (upper.ptr.get(col).copied().unwrap_or(0), upper.ptr.get(col + 1).copied().unwrap_or(0));
+        upper.idx.get(a..b).and_then(|rows| rows.binary_search(&row).ok()).and_then(|k| u32::try_from(a + k).ok()).unwrap_or(NOT_FREE)
     };
     const KINDS: [DofKind; 3] = [DofKind::Ux, DofKind::Uy, DofKind::Uz];
-    let built = fieldcraft_parallel::map_grained(mesh.elements.len(), GRAIN, |index| -> Result<DesignElement, WorkerError> {
+    let built: Vec<Result<BuiltElement, WorkerError>> = fieldcraft_parallel::map_grained(mesh.elements.len(), GRAIN, |index| {
         let e = mesh.elements.get(index).ok_or_else(|| WorkerError::Internal("element index".into()))?;
         let kernel = e.kernel()?;
         let Kernel::Solid(solid) = &kernel else {
@@ -550,18 +591,70 @@ fn design_elements(mesh: &Mesh, reduced: &Reduced) -> Result<Vec<DesignElement>,
                 *c += x / 4.0;
             }
         }
-        let mut scatter = Vec::with_capacity(n * n);
-        for &di in &dofs {
-            for &dj in &dofs {
-                scatter.push(position(di, dj));
+        let tri_len = n * (n + 1) / 2;
+        let mut ke_upper = Vec::with_capacity(tri_len);
+        let mut terms = Vec::with_capacity(tri_len);
+        for (a, &da) in dofs.iter().enumerate() {
+            let ea = reduced.eq_of_dof.get(da).copied().unwrap_or(usize::MAX);
+            for (b_off, &db) in dofs.get(a..).unwrap_or_default().iter().enumerate() {
+                let b = a + b_off;
+                let kij = k.data.get(a * n + b).copied().unwrap_or(0.0);
+                ke_upper.push(kij);
+                if ea == usize::MAX {
+                    continue;
+                }
+                let eb = reduced.eq_of_dof.get(db).copied().unwrap_or(usize::MAX);
+                if eb == usize::MAX {
+                    continue;
+                }
+                let slot = position(ea, eb);
+                if slot != NOT_FREE {
+                    let contrib = if b_off > 0 && ea == eb { 2.0 * kij } else { kij };
+                    terms.push((slot, contrib));
+                }
             }
         }
         if !(volume.is_finite() && volume > 0.0) {
             return Err(WorkerError::MeshQuality(format!("element {} has volume {volume}", e.label)));
         }
-        Ok(DesignElement { index, dofs, ke: k.data, volume, centroid, scatter })
+        Ok((DesignElement { index, dofs, ke_upper, volume, centroid }, terms))
     });
-    built.into_iter().collect()
+    let built: Vec<(DesignElement, Vec<(u32, f64)>)> = built.into_iter().collect::<Result<_, _>>()?;
+    let nnz = upper.idx.len();
+    let mut counts = vec![0usize; nnz];
+    for (_, terms) in &built {
+        for &(slot, _) in terms {
+            if let Some(c) = counts.get_mut(slot as usize) {
+                *c += 1;
+            }
+        }
+    }
+    let mut ptr = Vec::with_capacity(nnz + 1);
+    ptr.push(0usize);
+    let mut total = 0usize;
+    for &c in &counts {
+        total += c;
+        ptr.push(total);
+    }
+    let mut cursor = ptr.get(..nnz).unwrap_or_default().to_vec();
+    let mut elem = vec![0u32; total];
+    let mut val = vec![0.0; total];
+    let mut elements = Vec::with_capacity(built.len());
+    for (e_idx, (el, terms)) in built.into_iter().enumerate() {
+        let e_u32 = u32::try_from(e_idx).map_err(|_| limit(format!("too many elements ({e_idx}) for topology optimization")))?;
+        for (slot, kij) in terms {
+            if let Some(pos) = cursor.get_mut(slot as usize) {
+                let at = *pos;
+                *pos += 1;
+                if let (Some(edst), Some(vdst)) = (elem.get_mut(at), val.get_mut(at)) {
+                    *edst = e_u32;
+                    *vdst = kij;
+                }
+            }
+        }
+        elements.push(el);
+    }
+    Ok((elements, UpperGather { ptr, elem, val }))
 }
 
 /// The mean element size `h = V_e^(1/3)` of the mesh.
@@ -789,58 +882,123 @@ struct Solved {
     factor_entries: usize,
 }
 
-/// Assembles `Σ s_e K_e⁰` into the reduced pattern, factors it and solves for the load.
-fn solve_design(
+/// `uᵀ K u` for a symmetric `n × n` matrix `K` stored as packed upper triangle (`0 ≤ a ≤ b < n`).
+fn quadratic_form_upper(ke_upper: &[f64], ue: &[f64]) -> f64 {
+    let n = ue.len();
+    let mut w = 0.0;
+    let mut offset = 0usize;
+    for (a, &ua) in ue.iter().enumerate() {
+        let len = n - a;
+        let row = ke_upper.get(offset..offset + len).unwrap_or_default();
+        offset += len;
+        if let Some((&diag, off)) = row.split_first() {
+            let rest = ue.get(a + 1..).unwrap_or_default();
+            let off_sum: f64 = off.iter().zip(rest).map(|(&kab, &ub)| kab * ub).sum();
+            w += ua * (diag * ua + 2.0 * off_sum);
+        }
+    }
+    w
+}
+
+/// Element strain energy `u_eᵀ K_e⁰ u_e` using a stack buffer for Tet4/Tet10 elements.
+fn element_energy(e: &DesignElement, u: &[f64]) -> f64 {
+    let n = e.dofs.len();
+    if n <= STACK_ELEM_DOFS {
+        let mut buf = [0.0; STACK_ELEM_DOFS];
+        if let Some(ue) = buf.get_mut(..n) {
+            for (dst, &d) in ue.iter_mut().zip(&e.dofs) {
+                *dst = u.get(d).copied().unwrap_or(0.0);
+            }
+            return quadratic_form_upper(&e.ke_upper, ue);
+        }
+    }
+    let ue: Vec<f64> = e.dofs.iter().map(|&d| u.get(d).copied().unwrap_or(0.0)).collect();
+    quadratic_form_upper(&e.ke_upper, &ue)
+}
+
+/// `scale · K u` for a symmetric `n × n` matrix `K` stored as packed upper triangle (`0 ≤ a ≤ b < n`).
+fn sym_matvec_upper(ke_upper: &[f64], ue: &[f64], scale: f64) -> Vec<f64> {
+    let n = ue.len();
+    let mut out = vec![0.0; n];
+    let mut offset = 0usize;
+    for a in 0..n {
+        let len = n - a;
+        let row = ke_upper.get(offset..offset + len).unwrap_or_default();
+        offset += len;
+        let ua = ue.get(a).copied().unwrap_or(0.0);
+        if let Some((&diag, off)) = row.split_first() {
+            let mut row_acc = diag * ua;
+            for (k, &kab) in off.iter().enumerate() {
+                let b = a + 1 + k;
+                let ub = ue.get(b).copied().unwrap_or(0.0);
+                row_acc += kab * ub;
+                if let Some(yb) = out.get_mut(b) {
+                    *yb += kab * ua;
+                }
+            }
+            if let Some(ya) = out.get_mut(a) {
+                *ya += row_acc;
+            }
+        }
+    }
+    for y in &mut out {
+        *y *= scale;
+    }
+    out
+}
+
+/// Assembles `Σ s_e K_e⁰` into `ws.upper` in parallel (upper triangle only, deterministic element
+/// order), factors it and solves for the load. Must run inside the active thread pool scope.
+fn solve_design_in_pool(
     elements: &[DesignElement],
     reduced: &Reduced,
     f: &[f64],
     rho: &[f64],
     penalty: f64,
     limits: &Limits,
-    threads: usize,
+    ws: &mut SolveWorkspace,
 ) -> Result<Solved, WorkerError> {
     fieldcraft_model::progress::check()?;
-    let mut k = reduced.pattern.clone();
-    k.val.iter_mut().for_each(|v| *v = 0.0);
-    for (e, &r) in elements.iter().zip(rho) {
-        let s = stiffness_scale(r, penalty);
-        for (&slot, &kij) in e.scatter.iter().zip(&e.ke) {
-            if slot != NOT_FREE
-                && let Some(v) = k.val.get_mut(slot as usize)
-            {
-                *v += s * kij;
+    if ws.scales.len() != elements.len() {
+        ws.scales.resize(elements.len(), 0.0);
+    }
+    for (s, &r) in ws.scales.iter_mut().zip(rho) {
+        *s = stiffness_scale(r, penalty);
+    }
+    ws.upper.val.fill(0.0);
+    let gather = &ws.gather;
+    let scales = &ws.scales;
+    fieldcraft_parallel::chunks_mut(&mut ws.upper.val, ASSEMBLE_CHUNK, |chunk_idx, block| {
+        let base = chunk_idx * ASSEMBLE_CHUNK;
+        let Some(ptrs) = gather.ptr.get(base..=base + block.len()) else { return };
+        for (offset, dst) in block.iter_mut().enumerate() {
+            let (Some(&a), Some(&b)) = (ptrs.get(offset), ptrs.get(offset + 1)) else { continue };
+            let (Some(elems), Some(vals)) = (gather.elem.get(a..b), gather.val.get(a..b)) else { continue };
+            let mut sum = 0.0;
+            for (&e, &kij) in elems.iter().zip(vals) {
+                if let Some(&s) = scales.get(e as usize) {
+                    sum += s * kij;
+                }
             }
+            *dst = sum;
         }
+    });
+    if ws.q.len() != ws.rhs_reduced.len() {
+        ws.q.resize(ws.rhs_reduced.len(), 0.0);
     }
-    let mut q = vec![0.0; reduced.neq];
-    for (dof, &eq) in reduced.eq_of_dof.iter().enumerate() {
-        if let Some(slot) = q.get_mut(eq) {
-            *slot = f.get(dof).copied().unwrap_or(0.0);
-        }
-    }
-    let factor_entries = fieldcraft_parallel::with_threads(threads, || -> Result<usize, WorkerError> {
-        let upper = UpperColumns::from_symmetric(&k);
-        let factor = Factor::new(&upper, limits.max_factor_entries).map_err(factor_error)?;
-        factor.solve(&mut q)?;
-        Ok(factor.entries())
-    })?;
-    if q.iter().any(|x| !x.is_finite()) {
+    ws.q.copy_from_slice(&ws.rhs_reduced);
+    let factor = Factor::new(&ws.upper, limits.max_factor_entries).map_err(factor_error)?;
+    factor.solve(&mut ws.q)?;
+    let factor_entries = factor.entries();
+    if ws.q.iter().any(|x| !x.is_finite()) {
         return Err(WorkerError::Solver(fieldcraft_solver::Error::Singular("the design's solution is not finite".into())));
     }
+    let q = &ws.q;
     let u: Vec<f64> = reduced.eq_of_dof.iter().map(|&eq| q.get(eq).copied().unwrap_or(0.0)).collect();
     let compliance = f.iter().zip(&u).map(|(a, b)| a * b).sum();
-    let energy = fieldcraft_parallel::with_threads(threads, || {
-        fieldcraft_parallel::map_grained(elements.len(), GRAIN, |i| {
-            let Some(e) = elements.get(i) else { return 0.0 };
-            let ue: Vec<f64> = e.dofs.iter().map(|&d| u.get(d).copied().unwrap_or(0.0)).collect();
-            let n = ue.len();
-            let mut w = 0.0;
-            for (a, ua) in ue.iter().enumerate() {
-                let row = e.ke.get(a * n..(a + 1) * n).unwrap_or_default();
-                w += ua * row.iter().zip(&ue).map(|(kab, ub)| kab * ub).sum::<f64>();
-            }
-            w
-        })
+    let energy = fieldcraft_parallel::map_grained(elements.len(), GRAIN, |i| {
+        let Some(e) = elements.get(i) else { return 0.0 };
+        element_energy(e, &u)
     });
     Ok(Solved { u, compliance, energy, factor_entries })
 }
@@ -902,22 +1060,49 @@ fn oc_update(elements: &[DesignElement], rho: &[f64], dc_hat: &[f64], target_vol
     (next, change)
 }
 
+/// Precomputed constants of the smoothed Heaviside projection `H_β` for a fixed `β`.
+#[derive(Clone, Copy)]
+struct Projection {
+    beta: f64,
+    eta: f64,
+    a: f64,
+    inv_denom: f64,
+}
+
+impl Projection {
+    fn new(beta: f64) -> Self {
+        let eta = TOPOLOGY_PROJECTION_ETA;
+        let a = (beta * eta).tanh();
+        let b = (beta * (1.0 - eta)).tanh();
+        let denom = a + b;
+        Projection { beta, eta, a, inv_denom: if denom != 0.0 { 1.0 / denom } else { 0.0 } }
+    }
+
+    #[inline]
+    fn eval(&self, filtered: f64) -> f64 {
+        ((self.a + (self.beta * (filtered - self.eta)).tanh()) * self.inv_denom).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    fn slope(&self, filtered: f64) -> f64 {
+        let t = (self.beta * (filtered - self.eta)).tanh();
+        self.beta * (1.0 - t * t) * self.inv_denom
+    }
+}
+
 /// The smoothed Heaviside projection `H_β(ρ̃) = (tanh βη + tanh β(ρ̃ − η)) / (tanh βη + tanh β(1 − η))`
 /// with threshold `η` = [`TOPOLOGY_PROJECTION_ETA`] (F. Wang, B. S. Lazarov and O. Sigmund, *On
 /// projection methods, convergence and robust formulations in topology optimization*, Struct.
 /// Multidisc. Optim. 43, 2011): `H(0) = 0`, `H(1) = 1`, a step at `η` as `β → ∞`.
+#[cfg(test)]
 fn project(filtered: f64, beta: f64) -> f64 {
-    let eta = TOPOLOGY_PROJECTION_ETA;
-    let (a, b) = ((beta * eta).tanh(), (beta * (1.0 - eta)).tanh());
-    ((a + (beta * (filtered - eta)).tanh()) / (a + b)).clamp(0.0, 1.0)
+    Projection::new(beta).eval(filtered)
 }
 
 /// `dH_β/dρ̃ = β (1 − tanh² β(ρ̃ − η)) / (tanh βη + tanh β(1 − η))`.
+#[cfg(test)]
 fn project_slope(filtered: f64, beta: f64) -> f64 {
-    let eta = TOPOLOGY_PROJECTION_ETA;
-    let (a, b) = ((beta * eta).tanh(), (beta * (1.0 - eta)).tanh());
-    let t = (beta * (filtered - eta)).tanh();
-    beta * (1.0 - t * t) / (a + b)
+    Projection::new(beta).slope(filtered)
 }
 
 /// The filtered density whose projection is `rho` (the inverse of [`project`]).
@@ -984,36 +1169,56 @@ impl<'a> DesignMap<'a> {
         self.restrict.passive.get(e).copied().unwrap_or(false)
     }
 
-    /// `ρ̃` of the design `x` (steps 1 and 2).
-    fn filtered(&self, x: &[f64]) -> Vec<f64> {
+    /// `ρ̃` of the design `x` written into `out` (zero allocations when there is no mirror plane).
+    fn filtered_into(&self, x: &[f64], out: &mut [f64]) {
         let f = self.filter;
-        let rt = fieldcraft_parallel::map_grained(self.elements.len(), GRAIN, |e| {
-            let (a, b) = (f.ptr.get(e).copied().unwrap_or(0), f.ptr.get(e + 1).copied().unwrap_or(0));
-            let n = self.norm.get(e).copied().unwrap_or(0.0);
-            if n <= 0.0 {
-                return x.get(e).copied().unwrap_or(0.0);
+        fieldcraft_parallel::chunks_mut(out, GRAIN, |chunk_idx, block| {
+            let base = chunk_idx * GRAIN;
+            for (offset, dst) in block.iter_mut().enumerate() {
+                let e = base + offset;
+                let n = self.norm.get(e).copied().unwrap_or(0.0);
+                if n <= 0.0 {
+                    *dst = x.get(e).copied().unwrap_or(0.0);
+                    continue;
+                }
+                let (a, b) = (f.ptr.get(e).copied().unwrap_or(0), f.ptr.get(e + 1).copied().unwrap_or(0));
+                let idx = f.idx.get(a..b).unwrap_or_default();
+                let w = f.weight.get(a..b).unwrap_or_default();
+                let sum: f64 =
+                    idx.iter().zip(w).map(|(&j, &w)| w * self.elements.get(j).map_or(0.0, |o| o.volume) * x.get(j).copied().unwrap_or(0.0)).sum();
+                *dst = sum / n;
             }
-            let idx = f.idx.get(a..b).unwrap_or_default();
-            let w = f.weight.get(a..b).unwrap_or_default();
-            let sum: f64 =
-                idx.iter().zip(w).map(|(&j, &w)| w * self.elements.get(j).map_or(0.0, |o| o.volume) * x.get(j).copied().unwrap_or(0.0)).sum();
-            sum / n
         });
-        match &self.restrict.mirror {
-            Some(groups) => symmetrize(&rt, groups, self.elements, |e| !self.passive(e), false),
-            None => rt,
+        if let Some(groups) = &self.restrict.mirror {
+            let sym = symmetrize(out, groups, self.elements, |e| !self.passive(e), false);
+            if sym.len() == out.len() {
+                out.copy_from_slice(&sym);
+            }
         }
     }
 
+    /// `ρ̃` of the design `x` (steps 1 and 2).
+    fn filtered(&self, x: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0; self.elements.len()];
+        self.filtered_into(x, &mut out);
+        out
+    }
+
     /// `ρ̄` of the filtered densities `rt` (step 3).
+    #[cfg(test)]
     fn physical(&self, rt: &[f64], beta: f64) -> Vec<f64> {
-        rt.iter().enumerate().map(|(e, &r)| if self.passive(e) { 1.0 } else { project(r, beta) }).collect()
+        self.physical_with(rt, Projection::new(beta))
+    }
+
+    fn physical_with(&self, rt: &[f64], proj: Projection) -> Vec<f64> {
+        rt.iter().enumerate().map(|(e, &r)| if self.passive(e) { 1.0 } else { proj.eval(r) }).collect()
     }
 
     /// `∂f/∂x` from `g = ∂f/∂ρ̄` at the filtered densities `rt`.
     fn backward(&self, rt: &[f64], beta: f64, g: &[f64]) -> Vec<f64> {
+        let proj = Projection::new(beta);
         let through_projection: Vec<f64> =
-            g.iter().zip(rt).enumerate().map(|(e, (&ge, &r))| if self.passive(e) { 0.0 } else { ge * project_slope(r, beta) }).collect();
+            g.iter().zip(rt).enumerate().map(|(e, (&ge, &r))| if self.passive(e) { 0.0 } else { ge * proj.slope(r) }).collect();
         // The mirror averaging `y_e = Σ_g V_k x_k / Σ_g V_k` has the transpose
         // `(Sᵀ y)_k = V_k Σ_g y / Σ_g V`: the extensive form of [`symmetrize`].
         let through_mirror = match &self.restrict.mirror {
@@ -1039,8 +1244,13 @@ impl<'a> DesignMap<'a> {
         })
     }
 
+    #[cfg(test)]
     fn volume(&self, rho: &[f64]) -> f64 {
         self.elements.iter().zip(rho).map(|(e, r)| e.volume * r).sum()
+    }
+
+    fn projected_volume(&self, rt: &[f64], proj: Projection) -> f64 {
+        self.elements.iter().zip(rt).enumerate().map(|(e, (el, &r))| el.volume * if self.passive(e) { 1.0 } else { proj.eval(r) }).sum()
     }
 }
 
@@ -1059,32 +1269,38 @@ struct CrispStep {
 /// sharing their volume-weighted mean, the multiplier `λ` found by bisection so the *projected*
 /// design meets the volume target.
 fn oc_update_crisp(map: &DesignMap<'_>, x: &[f64], dc: &[f64], dv: &[f64], target_volume: f64, beta: f64) -> CrispStep {
-    let candidate = |lambda: f64| -> Vec<f64> {
-        let raw: Vec<f64> = x
-            .iter()
-            .zip(dc.iter().zip(dv))
-            .enumerate()
-            .map(|(i, (&r, (&c, &v)))| {
-                if map.passive(i) {
-                    return 1.0;
-                }
-                // A variable with no volume sensitivity left (a saturated projection) stays put.
-                let b = if v > 0.0 && c.is_finite() && lambda > 0.0 { (-c / (lambda * v)).max(0.0) } else { 1.0 };
-                let lo = (r - CRISP_MOVE_LIMIT).max(RHO_MIN);
-                let hi = (r + CRISP_MOVE_LIMIT).min(1.0);
-                let next = r * b.sqrt();
-                if next.is_finite() { next.clamp(lo, hi) } else { hi }
-            })
-            .collect();
-        match &map.restrict.mirror {
-            Some(groups) => symmetrize(&raw, groups, map.elements, |e| !map.passive(e), false),
-            None => raw,
+    let proj = Projection::new(beta);
+    let n = x.len();
+    let mut cand = vec![0.0; n];
+    let mut rt_buf = vec![0.0; n];
+    let fill_candidate = |lambda: f64, dst: &mut [f64]| {
+        for (i, (out, (&r, (&c, &v)))) in dst.iter_mut().zip(x.iter().zip(dc.iter().zip(dv))).enumerate() {
+            if map.passive(i) {
+                *out = 1.0;
+                continue;
+            }
+            // A variable with no volume sensitivity left (a saturated projection) stays put.
+            let b = if v > 0.0 && c.is_finite() && lambda > 0.0 { (-c / (lambda * v)).max(0.0) } else { 1.0 };
+            let lo = (r - CRISP_MOVE_LIMIT).max(RHO_MIN);
+            let hi = (r + CRISP_MOVE_LIMIT).min(1.0);
+            let next = r * b.sqrt();
+            *out = if next.is_finite() { next.clamp(lo, hi) } else { hi };
+        }
+        if let Some(groups) = &map.restrict.mirror {
+            let sym = symmetrize(dst, groups, map.elements, |e| !map.passive(e), false);
+            if sym.len() == dst.len() {
+                dst.copy_from_slice(&sym);
+            }
         }
     };
-    let volume_of = |xs: &[f64]| map.volume(&map.physical(&map.filtered(xs), beta));
+    let mut volume_at = |lambda: f64| -> f64 {
+        fill_candidate(lambda, &mut cand);
+        map.filtered_into(&cand, &mut rt_buf);
+        map.projected_volume(&rt_buf, proj)
+    };
     let (mut l1, mut l2) = (0.0_f64, 1e9_f64);
     for _ in 0..MAX_BISECTIONS {
-        if volume_of(&candidate(l2)) <= target_volume || !l2.is_finite() {
+        if volume_at(l2) <= target_volume || !l2.is_finite() {
             break;
         }
         l1 = l2;
@@ -1095,17 +1311,17 @@ fn oc_update_crisp(map: &DesignMap<'_>, x: &[f64], dc: &[f64], dv: &[f64], targe
             break;
         }
         let mid = 0.5 * (l1 + l2);
-        if volume_of(&candidate(mid)) > target_volume {
+        if volume_at(mid) > target_volume {
             l1 = mid;
         } else {
             l2 = mid;
         }
     }
-    let next = candidate(l2);
-    let change = next.iter().zip(x).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-    let filtered = map.filtered(&next);
-    let rho = map.physical(&filtered, beta);
-    CrispStep { x: next, filtered, rho, change }
+    fill_candidate(l2, &mut cand);
+    let change = cand.iter().zip(x).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    map.filtered_into(&cand, &mut rt_buf);
+    let rho = map.physical_with(&rt_buf, proj);
+    CrispStep { x: cand, filtered: rt_buf, rho, change }
 }
 
 /// The grey measure `M_n = 4 Σ V_e ρ_e (1 − ρ_e) / Σ V_e` over the free (not passive) elements
@@ -1191,8 +1407,9 @@ impl NodeFilter {
             }
             if den > 0.0 { num / den } else { unproject(fallback.get(i).copied().unwrap_or(0.0), beta) }
         });
+        let proj = Projection::new(beta);
         let projected =
-            filtered.iter().enumerate().map(|(i, &r)| if self.held.get(i).copied().unwrap_or(false) { 1.0 } else { project(r, beta) }).collect();
+            filtered.iter().enumerate().map(|(i, &r)| if self.held.get(i).copied().unwrap_or(false) { 1.0 } else { proj.eval(r) }).collect();
         (projected, filtered)
     }
 }
@@ -1258,10 +1475,8 @@ fn design_result(
                 p.stress = p.stress.map(|v| v * s);
             }
             // Internal forces s K⁰ u of the element, for the reactions.
-            let n = de.dofs.len();
             let uv: Vec<f64> = de.dofs.iter().map(|&d| u.get(d).copied().unwrap_or(0.0)).collect();
-            let forces: Vec<f64> =
-                (0..n).map(|a| s * de.ke.get(a * n..(a + 1) * n).unwrap_or_default().iter().zip(&uv).map(|(k, x)| k * x).sum::<f64>()).collect();
+            let forces = sym_matvec_upper(&de.ke_upper, &uv, s);
             Ok((points, kernel.ty(), kernel.rule(), forces))
         })
     });
@@ -1351,7 +1566,7 @@ pub fn solve_topology_job(
     progress: ProgressSink<'_>,
 ) -> Result<SolveOutput, WorkerError> {
     let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
-    progress(WireStage::Assembling, "Building the element matrices", 0.15);
+    progress(WireStage::Assembling, "Building the element matrices", 0.5);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
     let resolved = model.resolve()?;
@@ -1365,7 +1580,7 @@ pub fn solve_topology_job(
     let f = fieldcraft_solver::system::loads(&model, &resolved, &mesh, step, &vec![true; mesh.dofs()])?;
     let fixed = prescribed_dofs(job, &qmesh, &mesh)?;
     let reduced = reduced_pattern(&mesh, &fixed)?;
-    let elements = fieldcraft_parallel::with_threads(threads, || design_elements(&mesh, &reduced))?;
+    let (elements, gather) = fieldcraft_parallel::with_threads(threads, || design_elements(&mesh, &reduced))?;
     let total_volume: f64 = elements.iter().map(|e| e.volume).sum();
     if !(total_volume.is_finite() && total_volume > 0.0) {
         return Err(WorkerError::MeshQuality("the mesh has no volume".into()));
@@ -1417,9 +1632,19 @@ pub fn solve_topology_job(
         Vec::new()
     };
     let mut filtered = if crisp { fieldcraft_parallel::with_threads(threads, || map.filtered(&x)) } else { Vec::new() };
-    let progress_at = |k: u32| 0.2 + 0.75 * k as f32 / n_iter.max(1) as f32;
-    progress(WireStage::Solving, &format!("topology iteration 0/{n_iter}"), progress_at(0));
-    let mut solved = solve_design(&elements, &reduced, &f, &rho, p, &limits, threads)?;
+    let volumes: Vec<f64> = if crisp { elements.iter().map(|e| e.volume).collect() } else { Vec::new() };
+    let mut ws = SolveWorkspace::new(&reduced, gather, &f, elements.len());
+    let fc_progress = fieldcraft_model::progress::current();
+    // After `prepare_model`'s "Building the analysis model" (0.45), so the bar never goes back.
+    let progress_at = |k: u32| (0.55 + 0.4 * k as f32 / n_iter.max(1) as f32).min(0.95);
+    progress(WireStage::Solving, &format!("Topology iteration 0 of {n_iter}"), progress_at(0));
+    let mut last_progress = Instant::now();
+    let mut solved = {
+        let fc = fc_progress.clone();
+        fieldcraft_parallel::with_threads(threads, || {
+            fieldcraft_model::progress::scoped(fc, || solve_design_in_pool(&elements, &reduced, &f, &rho, p, &limits, &mut ws))
+        })?
+    };
     let compliance_initial_j = solved.compliance;
     let mut history = vec![solved.compliance];
     let mut snapshots = Snapshots { stride: 1, kept: Vec::new() };
@@ -1427,38 +1652,50 @@ pub fn solve_topology_job(
     let (mut iterations, mut converged) = (0u32, false);
     let mut beta = beta_of(level);
     for k in 1..=n_iter {
-        // ∂C/∂ρ_e = −p ρ_e^(p−1) (1 − E_min/E_0) u_eᵀ K_e⁰ u_e at the solved (physical) design.
-        let dc: Vec<f64> = rho.iter().zip(&solved.energy).map(|(&r, &w)| -p * r.powf(p - 1.0) * (1.0 - E_MIN_RATIO) * w).collect();
-        let change = if crisp {
+        if crisp {
             level = level.max(scheduled_level(k, n_iter));
             beta = beta_of(level);
-            let volumes: Vec<f64> = elements.iter().map(|e| e.volume).collect();
-            let (mut dc_x, mut dv_x) =
-                fieldcraft_parallel::with_threads(threads, || (map.backward(&filtered, beta, &dc), map.backward(&filtered, beta, &volumes)));
-            if let Some(m) = &restrict.mirror {
-                dc_x = symmetrize(&dc_x, m, &elements, |_| true, true);
-                dv_x = symmetrize(&dv_x, m, &elements, |_| true, true);
-            }
-            let step = fieldcraft_parallel::with_threads(threads, || oc_update_crisp(&map, &x, &dc_x, &dv_x, target_volume, beta));
-            x = step.x;
-            filtered = step.filtered;
-            rho = step.rho;
-            step.change
-        } else {
-            let mut dc_hat = fieldcraft_parallel::with_threads(threads, || filter.apply(&elements, &rho, &dc));
-            if let Some(m) = &restrict.mirror {
-                dc_hat = symmetrize(&dc_hat, m, &elements, |_| true, true);
-            }
-            let (next, change) = oc_update(&elements, &rho, &dc_hat, target_volume, &restrict);
-            rho = next;
-            change
-        };
-        progress(WireStage::Solving, &format!("topology iteration {k}/{n_iter}"), progress_at(k));
-        solved = solve_design(&elements, &reduced, &f, &rho, p, &limits, threads)?;
+        }
+        let fc = fc_progress.clone();
+        let (next_solved, change) = fieldcraft_parallel::with_threads(threads, || -> Result<(Solved, f64), WorkerError> {
+            fieldcraft_model::progress::scoped(fc, || {
+                // ∂C/∂ρ_e = −p ρ_e^(p−1) (1 − E_min/E_0) u_eᵀ K_e⁰ u_e at the solved (physical) design.
+                let dc: Vec<f64> = rho.iter().zip(&solved.energy).map(|(&r, &w)| -p * r.powf(p - 1.0) * (1.0 - E_MIN_RATIO) * w).collect();
+                let change = if crisp {
+                    let mut dc_x = map.backward(&filtered, beta, &dc);
+                    let mut dv_x = map.backward(&filtered, beta, &volumes);
+                    if let Some(m) = &restrict.mirror {
+                        dc_x = symmetrize(&dc_x, m, &elements, |_| true, true);
+                        dv_x = symmetrize(&dv_x, m, &elements, |_| true, true);
+                    }
+                    let step = oc_update_crisp(&map, &x, &dc_x, &dv_x, target_volume, beta);
+                    x = step.x;
+                    filtered = step.filtered;
+                    rho = step.rho;
+                    step.change
+                } else {
+                    let mut dc_hat = filter.apply(&elements, &rho, &dc);
+                    if let Some(m) = &restrict.mirror {
+                        dc_hat = symmetrize(&dc_hat, m, &elements, |_| true, true);
+                    }
+                    let (next, change) = oc_update(&elements, &rho, &dc_hat, target_volume, &restrict);
+                    rho = next;
+                    change
+                };
+                let next_solved = solve_design_in_pool(&elements, &reduced, &f, &rho, p, &limits, &mut ws)?;
+                Ok((next_solved, change))
+            })
+        })?;
+        solved = next_solved;
         history.push(solved.compliance);
         iterations = k;
         let sharp = !crisp || level >= BETA_DOUBLINGS;
-        if sharp && k >= MIN_ITERATIONS && change < CHANGE_TOLERANCE {
+        let is_converged = sharp && k >= MIN_ITERATIONS && change < CHANGE_TOLERANCE;
+        if is_converged || k == n_iter || last_progress.elapsed() >= PROGRESS_MIN_INTERVAL {
+            progress(WireStage::Solving, &format!("Topology iteration {k} of {n_iter}"), progress_at(k));
+            last_progress = Instant::now();
+        }
+        if is_converged {
             converged = true;
             break;
         }
@@ -1725,7 +1962,8 @@ mod tests {
         let step = prepared.model.step(STATIC_STEP).expect("static step");
         let f = fieldcraft_solver::system::loads(&prepared.model, &resolved, &mesh, step, &vec![true; mesh.dofs()]).expect("loads");
         let reduced = reduced_pattern(&mesh, &prescribed_dofs(&job, &prepared.qmesh, &mesh).expect("supports")).expect("pattern");
-        let elements = design_elements(&mesh, &reduced).expect("elements");
+        let (elements, gather) = design_elements(&mesh, &reduced).expect("elements");
+        let mut ws = SolveWorkspace::new(&reduced, gather, &f, elements.len());
         let grid = CentroidGrid::new(&elements, FILTER_SIZE_FACTOR * mean_element_size(&elements));
         let filter = Filter::new(&elements, &grid).expect("filter");
         let passive = passive_elements(&mesh, &elements, &bc_region_slots(&job, &prepared.qmesh, &mesh).expect("regions"));
@@ -1737,19 +1975,22 @@ mod tests {
         let x: Vec<f64> =
             (0..elements.len()).map(|e| if restrict.passive[e] { 1.0 } else { 0.35 + 0.3 * ((e as f64 * 0.7311).sin() * 0.5 + 0.5) }).collect();
         let beta = 8.0;
-        let compliance = |x: &[f64]| {
-            let rho = map.physical(&map.filtered(x), beta);
-            solve_design(&elements, &reduced, &f, &rho, st.penalty, &limits, threads).expect("solves").compliance
-        };
         let filtered = map.filtered(&x);
         let rho = map.physical(&filtered, beta);
-        let solved = solve_design(&elements, &reduced, &f, &rho, st.penalty, &limits, threads).expect("solves");
+        let solved = fieldcraft_parallel::with_threads(threads, || solve_design_in_pool(&elements, &reduced, &f, &rho, st.penalty, &limits, &mut ws))
+            .expect("solves");
         let dc: Vec<f64> = rho.iter().zip(&solved.energy).map(|(&r, &w)| -st.penalty * r.powf(st.penalty - 1.0) * (1.0 - E_MIN_RATIO) * w).collect();
         let dc_x = map.backward(&filtered, beta, &dc);
         let volumes: Vec<f64> = elements.iter().map(|e| e.volume).collect();
         let dv_x = map.backward(&filtered, beta, &volumes);
         let free: Vec<usize> = (0..elements.len()).filter(|&e| !restrict.passive[e]).collect();
         let mut checked = 0;
+        let mut compliance = |x: &[f64]| {
+            let rho = map.physical(&map.filtered(x), beta);
+            fieldcraft_parallel::with_threads(threads, || solve_design_in_pool(&elements, &reduced, &f, &rho, st.penalty, &limits, &mut ws))
+                .expect("solves")
+                .compliance
+        };
         for &j in free.iter().step_by((free.len() / 12).max(1)) {
             let h = 1e-6;
             let (mut up, mut down) = (x.clone(), x.clone());
@@ -2032,8 +2273,7 @@ mod tests {
     /// volume, and a passive member keeps its value.
     #[test]
     fn mirror_groups_share_one_density_and_keep_their_volume() {
-        let element =
-            |volume: f64, x: f64| DesignElement { index: 0, dofs: Vec::new(), ke: Vec::new(), volume, centroid: [x, 0.0, 0.0], scatter: Vec::new() };
+        let element = |volume: f64, x: f64| DesignElement { index: 0, dofs: Vec::new(), ke_upper: Vec::new(), volume, centroid: [x, 0.0, 0.0] };
         let elements = vec![element(1.0, 0.0), element(2.0, 1.0), element(1.0, 2.0), element(1.0, 3.0)];
         let groups = mirror_groups(&[1, 2, 1, 3]);
         assert_eq!(groups, vec![0, 0, 0, 3]);
@@ -2050,5 +2290,83 @@ mod tests {
         let held = symmetrize(&[1.0, 0.5, 0.8, 0.3], &groups, &elements, |e| e != 0, false);
         assert_eq!(held[0], 1.0);
         assert!((held[1] - 0.6).abs() < 1e-15 && (held[2] - 0.6).abs() < 1e-15, "{held:?}");
+    }
+
+    /// Multi-thread (`max_threads = 4`) and single-thread (`max_threads = 1`) topology runs
+    /// produce bit-identical compliance, volume fraction, and element/nodal densities across
+    /// both Tet4 crisp-edge and Tet10 studies.
+    #[test]
+    fn multi_thread_and_single_thread_topology_match() {
+        let mut jobs = Vec::new();
+        let mut tet4_crisp = topology_cantilever_job(false);
+        tet4_crisp.export_volume_vtu = true;
+        jobs.push(("tet4_crisp", tet4_crisp));
+
+        let mut tet10 = topology_cantilever_job(true);
+        tet10.mesh.target_size_m = Some(0.01);
+        tet10.export_volume_vtu = true;
+        if let WireAnalysisType::TopologyOpt { max_iterations, crisp_edges, .. } = &mut tet10.analysis {
+            *max_iterations = 6;
+            *crisp_edges = false;
+        }
+        jobs.push(("tet10_simp", tet10));
+
+        for (label, base) in jobs {
+            let mut single = base.clone();
+            single.limits.max_threads = Some(1);
+            let mut multi = base;
+            multi.limits.max_threads = Some(4);
+
+            let out1 = FieldCraftBackend.solve(&single, &mut no_progress()).expect("1-thread solves");
+            let out4 = FieldCraftBackend.solve(&multi, &mut no_progress()).expect("4-thread solves");
+            let t1 = out1.summary.topology.as_ref().expect("topology summary 1t");
+            let t4 = out4.summary.topology.as_ref().expect("topology summary 4t");
+
+            assert_eq!(t1.compliance_initial_j.to_bits(), t4.compliance_initial_j.to_bits(), "{label}: initial compliance");
+            assert_eq!(t1.compliance_final_j.to_bits(), t4.compliance_final_j.to_bits(), "{label}: final compliance");
+            assert_eq!(t1.volume_fraction_achieved.to_bits(), t4.volume_fraction_achieved.to_bits(), "{label}: volume fraction");
+            assert_eq!(t1.compliance_history_j, t4.compliance_history_j, "{label}: history");
+            assert_eq!(out1.surface_field.to_bytes().expect("encode 1t"), out4.surface_field.to_bytes().expect("encode 4t"), "{label}: surface");
+            let (_, vf1) = decoded(&out1);
+            let (_, vf4) = decoded(&out4);
+            assert_eq!(
+                vf1.field(FIELD_DENSITY).expect("density 1t").values,
+                vf4.field(FIELD_DENSITY).expect("density 4t").values,
+                "{label}: nodal densities"
+            );
+            assert_eq!(out1.volume_vtu, out4.volume_vtu, "{label}: element densities in VTU");
+        }
+    }
+
+    /// Progress reporting always emits iteration 0 and the final (or converged) iteration while
+    /// throttling intermediate emissions on fast meshes, and `FactorError::TooLarge` gives a
+    /// user-facing meshing hint rather than an internal parameter name.
+    #[test]
+    fn progress_is_throttled_and_factor_limit_hint_is_user_facing() {
+        let mut job = topology_cantilever_job(false);
+        job.mesh.target_size_m = Some(0.01);
+        let mut messages: Vec<String> = Vec::new();
+        let mut fractions: Vec<f32> = Vec::new();
+        let mut all: Vec<f32> = Vec::new();
+        let mut sink = |stage: WireStage, msg: &str, frac: f32| {
+            all.push(frac);
+            if stage == WireStage::Solving && msg.starts_with("Topology iteration ") {
+                messages.push(msg.to_string());
+                fractions.push(frac);
+            }
+        };
+        let out = FieldCraftBackend.solve(&job, &mut sink).expect("solves");
+        let top = out.summary.topology.expect("topology summary");
+        assert!(messages.len() >= 2, "expected at least iter 0 and final, got {messages:?}");
+        assert_eq!(messages.first().map(String::as_str), Some("Topology iteration 0 of 20"));
+        assert_eq!(messages.last().map(String::as_str), Some(format!("Topology iteration {} of 20", top.iterations).as_str()));
+        assert!(messages.len() < top.iterations as usize + 1, "fast mesh should throttle intermediate progress: {messages:?}");
+        assert!(fractions.iter().all(|f| (0.55..=0.95).contains(f)), "iteration fractions leave their band: {fractions:?}");
+        assert!(fractions.windows(2).all(|w| w[0] < w[1]), "iteration fractions must increase: {fractions:?}");
+        assert!(all.windows(2).all(|w| w[0] <= w[1]), "the overall bar went backwards: {all:?}");
+
+        let err = factor_error(FactorError::TooLarge { entries: 100, limit: 50 }).to_string();
+        assert!(err.contains("use a larger element size or linear elements"), "{err}");
+        assert!(!err.contains("max_factor_entries"), "{err}");
     }
 }

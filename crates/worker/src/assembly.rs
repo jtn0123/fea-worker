@@ -258,6 +258,43 @@ impl BodyLayout {
     }
 }
 
+/// One input/output slot of [`map_bodies_parallel`]: the item still to map, then its result.
+type BodySlot<T, U, E> = (Option<T>, Option<Result<U, E>>);
+
+/// Maps `f` over `items` in parallel (using up to `threads` worker threads) while preserving
+/// exact input order, propagating the caller's [`fieldcraft_model::progress::current`] handle, and
+/// returning the lowest-index error deterministically.
+///
+/// Runs directly on the calling thread when `items.len() <= 1 || threads <= 1`.
+pub(crate) fn map_bodies_parallel<T, U, E, F>(items: Vec<T>, threads: usize, f: F) -> Result<Vec<U>, E>
+where
+    T: Send,
+    U: Send,
+    E: Send,
+    F: Fn(T) -> Result<U, E> + Sync,
+{
+    if items.len() <= 1 || threads <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let fc_progress = fieldcraft_model::progress::current();
+    let mut slots: Vec<BodySlot<T, U, E>> = items.into_iter().map(|item| (Some(item), None)).collect();
+    let f_ref = &f;
+    fieldcraft_parallel::with_threads(threads, || {
+        fieldcraft_parallel::for_each_mut(&mut slots, |_, (input, output)| {
+            if let Some(item) = input.take() {
+                *output = Some(fieldcraft_model::progress::scoped(fc_progress.clone(), || f_ref(item)));
+            }
+        });
+    });
+    let mut results = Vec::with_capacity(slots.len());
+    for (_, output) in slots {
+        if let Some(res) = output {
+            results.push(res?);
+        }
+    }
+    Ok(results)
+}
+
 /// Concatenates the per-body meshes (in body order) into one: body `b`'s nodes, elements and
 /// boundary faces follow body `b - 1`'s, and its boundary faces carry global face indices
 /// (`face_offsets[b]` + local index). Returns the merged mesh and each body's node and element
@@ -412,5 +449,86 @@ mod tests {
         assert!(merged.elements[e0..].iter().flatten().all(|&n| n as usize >= n0));
         assert!(merged.boundary.iter().filter(|t| t.tet as usize >= e0).all(|t| (6..12).contains(&t.face)));
         assert!((merged.report.volume - 2e-6).abs() < 1e-12);
+    }
+
+    #[test]
+    fn map_bodies_parallel_preserves_order_and_is_bit_identical() {
+        let empty: Vec<usize> = Vec::new();
+        assert_eq!(map_bodies_parallel(empty, 4, Ok::<usize, usize>).expect("empty"), Vec::<usize>::new());
+        assert_eq!(map_bodies_parallel(vec![42usize], 4, |x| Ok::<usize, usize>(x * 2)).expect("single"), vec![84]);
+
+        let work = |i: usize| -> Result<f64, usize> {
+            // Earlier items intentionally do more work so parallel completion order differs from input order.
+            let reps = (12usize.saturating_sub(i)) * 500;
+            let mut acc = (i as f64 + 1.0) * 0.314_159_265_358_979;
+            for k in 0..reps {
+                acc = (acc * 1.000_000_1 + (k as f64) * 1e-9).sin();
+            }
+            Ok(acc)
+        };
+        let seq = map_bodies_parallel((0..12).collect(), 1, work).expect("1 thread");
+        let par = map_bodies_parallel((0..12).collect(), 4, work).expect("4 threads");
+        assert_eq!(seq.len(), par.len());
+        for (idx, (a, b)) in seq.iter().zip(&par).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "mismatch at body {idx}");
+        }
+
+        // Also verify bit-identical multi-body meshing across 1 vs 4 threads.
+        let job = two_box_job();
+        let make_inputs = || {
+            job.bodies
+                .iter()
+                .map(|b| {
+                    let mut one = job.clone();
+                    one.bodies.clear();
+                    one.geometry = b.geometry.clone();
+                    one
+                })
+                .collect::<Vec<_>>()
+        };
+        let meshes_1 = map_bodies_parallel(make_inputs(), 1, |one| Ok::<QualityMesh, WorkerError>(crate::tests::mesh_only(&one))).expect("1t");
+        let meshes_4 = map_bodies_parallel(make_inputs(), 4, |one| Ok::<QualityMesh, WorkerError>(crate::tests::mesh_only(&one))).expect("4t");
+        assert_eq!(meshes_1.len(), meshes_4.len());
+        for (b, (m1, m4)) in meshes_1.iter().zip(&meshes_4).enumerate() {
+            assert_eq!(m1.points, m4.points, "body {b} points");
+            assert_eq!(m1.elements, m4.elements, "body {b} elements");
+            assert_eq!(m1.report.volume.to_bits(), m4.report.volume.to_bits(), "body {b} volume");
+        }
+    }
+
+    #[test]
+    fn map_bodies_parallel_returns_lowest_index_error_deterministically() {
+        let failing = |i: usize| -> Result<usize, usize> {
+            // Make index 2 finish slower than indices 5 and 7 so thread scheduling would race.
+            if i == 2 {
+                let mut acc = 0.0_f64;
+                for k in 0..50_000 {
+                    acc += (k as f64).sin();
+                }
+                std::hint::black_box(acc);
+                return Err(2);
+            }
+            if i == 5 || i == 7 {
+                return Err(i);
+            }
+            Ok(i * 10)
+        };
+        for _ in 0..8 {
+            assert_eq!(map_bodies_parallel((0..10).collect(), 1, failing), Err(2));
+            assert_eq!(map_bodies_parallel((0..10).collect(), 4, failing), Err(2));
+        }
+    }
+
+    #[test]
+    fn map_bodies_parallel_propagates_progress_handle() {
+        let progress = fieldcraft_model::progress::Progress::new();
+        progress.cancel();
+        let res = fieldcraft_model::progress::scoped(Some(progress), || {
+            map_bodies_parallel((0..6).collect(), 4, |i| {
+                fieldcraft_model::progress::check().map_err(|_| i)?;
+                Ok(i)
+            })
+        });
+        assert_eq!(res, Err(0));
     }
 }

@@ -1239,7 +1239,7 @@ fn phase_5a_cfd_flow_and_summary_round_trip() {
             fluid_conductivity_w_m_k: 0.0257,
             fluid_specific_heat_j_kg_k: 1007.0,
             cell_size_m: 0.0,
-            max_steps: 1500,
+            max_steps: 10_000,
             thermal_coupling: false,
             inlet_temp_c: 20.0,
             solid_heat_power_w: 0.0,

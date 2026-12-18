@@ -10,6 +10,7 @@ mod harmonic;
 mod modal;
 mod nonlinear;
 mod oracles;
+mod progress;
 mod psd;
 mod rigid;
 mod shell;
@@ -743,11 +744,18 @@ fn solver_limits(job: &WireJob) -> (Limits, usize) {
     (limits, job.limits.max_threads.unwrap_or_else(default_worker_threads))
 }
 
+/// The job's thread cap: `limits.max_threads`, else [`default_worker_threads`].
+fn job_threads(job: &WireJob) -> usize {
+    solver_limits(job).1
+}
+
 /// Run `f` on the job's thread cap (`limits.max_threads`, else [`default_worker_threads`]), for
 /// solvers that take their own limits type and so do not use [`solver_limits`]'s.
+///
+/// The calling thread's progress reporter goes along, so the solver's reports reach a
+/// [`progress::Relay`].
 fn with_job_threads<R: Send>(job: &WireJob, f: impl FnOnce() -> R + Send) -> R {
-    let (_, threads) = solver_limits(job);
-    fieldcraft_parallel::with_threads(threads, f)
+    progress::with_threads(job_threads(job), f)
 }
 
 /// Adds, for every tie FieldCraft reports with secondary nodes that stay free (no main face
@@ -949,15 +957,17 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
             return Err(WorkerError::invalid(Some(&local.name), "the local mesh size's faces have no triangles"));
         }
     }
-    let mut meshes = Vec::with_capacity(asm.bodies.len());
-    for (body, locals) in asm.bodies.iter().zip(locals_by_body) {
+    // The bodies mesh in parallel on the job's thread cap, each exactly as it would alone; the
+    // meshes keep body order and the first failing body's error is the one reported.
+    let multi = asm.is_multi();
+    let meshes = assembly::map_bodies_parallel(asm.bodies.iter().zip(locals_by_body).collect(), job_threads(job), |(body, locals)| {
         let qmesh = mesh_body(body, locals)?;
         if qmesh.report.output.inadmissible > 0 {
-            let which = if asm.is_multi() { format!(" of body '{}'", body.id) } else { String::new() };
+            let which = if multi { format!(" of body '{}'", body.id) } else { String::new() };
             return Err(WorkerError::MeshQuality(format!("{} inadmissible elements in output mesh{which}", qmesh.report.output.inadmissible)));
         }
-        meshes.push(qmesh);
-    }
+        Ok(qmesh)
+    })?;
     let face_offsets: Vec<u32> = (0..asm.bodies.len()).map(|b| asm.face_offset(b)).collect();
     let assembly::Merged { mesh: qmesh, node_ranges, elem_ranges } = assembly::merge_meshes(meshes, &face_offsets)?;
     let mesh_elapsed_ms = mesh_start.elapsed().as_millis() as u64;
@@ -2622,9 +2632,15 @@ fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(),
         job.limits.max_threads = Some(t);
     }
     let backend = FieldCraftBackend;
-    let SolveOutput { mut summary, surface_field, volume_vtu, volume_field } = backend.solve(&job, &mut emit_progress)?;
+    // The bar only ever moves forward, whatever fraction a solver's checkpoint names.
+    let mut reached = 0.0_f32;
+    let mut forward = |stage: WireStage, message: &str, fraction: f32| {
+        reached = reached.max(fraction);
+        emit_progress(stage, message, reached);
+    };
+    let SolveOutput { mut summary, surface_field, volume_vtu, volume_field } = backend.solve(&job, &mut forward)?;
 
-    emit_progress(WireStage::WritingResults, "Writing results", 0.95);
+    forward(WireStage::WritingResults, "Writing results", 0.95);
     let results_dir = dir.join("results");
     std::fs::create_dir_all(&results_dir)?;
     let sf_bytes = surface_field.to_bytes().map_err(WorkerError::Internal)?;
@@ -2987,7 +3003,9 @@ mod tests {
         let Err(e) = out else { panic!("solved within a 10-entry factor cap") };
         let wire = e.to_wire();
         assert_eq!(wire.code, WireErrorCode::LimitExceeded, "{wire:?}");
-        assert!(wire.hint.unwrap_or_default().contains("max_factor_entries"));
+        // The hint names panel controls (element size, element order), not raw limit keys.
+        let hint = wire.hint.unwrap_or_default();
+        assert!(hint.contains("larger element size") && !hint.contains("max_factor_entries"), "{hint}");
     }
 
     #[test]
@@ -3449,5 +3467,46 @@ mod tests {
         assert_eq!(with_job_threads(&job, fieldcraft_parallel::current_threads), 1);
         job.limits.max_threads = None;
         assert_eq!(with_job_threads(&job, fieldcraft_parallel::current_threads), default_worker_threads());
+    }
+
+    /// Three tied bodies meshed in parallel on 4 threads come out exactly as on 1 thread (one body
+    /// at a time), through the real `prepare_model` and the full solve.
+    #[test]
+    fn assembly_bodies_mesh_in_parallel_exactly_as_one_at_a_time() {
+        use crate::tied::{assembly_job, box_body, face, fixed_refs, force_refs, tie};
+        let base = assembly_job(
+            "parallel-meshing-chain",
+            vec![
+                box_body("Left", [30.0, 10.0, 10.0], [0.0; 3], steel(), Some(0.004)),
+                box_body("Middle", [30.0, 10.0, 10.0], [30.0, 0.0, 0.0], steel(), Some(0.005)),
+                box_body("Right", [30.0, 10.0, 10.0], [60.0, 0.0, 0.0], steel(), Some(0.0045)),
+            ],
+            vec![tie("Left-Middle", face(1, "X_MIN"), face(0, "X_MAX")), tie("Middle-Right", face(1, "X_MAX"), face(2, "X_MIN"))],
+            0.005,
+            vec![fixed_refs("Clamp", vec![face(0, "X_MIN")])],
+            vec![force_refs("Pull", vec![face(2, "X_MAX")], [1000.0, 0.0, 0.0])],
+        );
+        let with_threads = |n: usize| {
+            let mut job = base.clone();
+            job.limits.max_threads = Some(n);
+            job
+        };
+        let (one, four) = (with_threads(1), with_threads(4));
+
+        let p1 = prepare_model(&one, &mut no_progress()).expect("meshes on 1 thread");
+        let p4 = prepare_model(&four, &mut no_progress()).expect("meshes on 4 threads");
+        assert_eq!(p1.layout.ids, vec!["Left".to_string(), "Middle".to_string(), "Right".to_string()]);
+        assert_eq!(p1.layout.ids, p4.layout.ids, "body order");
+        let bits = |m: &QualityMesh| m.points.iter().flat_map(|p| p.map(f64::to_bits)).collect::<Vec<u64>>();
+        assert_eq!(bits(&p1.qmesh), bits(&p4.qmesh), "node positions");
+        assert_eq!(p1.qmesh.elements, p4.qmesh.elements, "elements");
+        assert_eq!(p1.qmesh.report.volume.to_bits(), p4.qmesh.report.volume.to_bits(), "mesh volume");
+
+        let o1 = FieldCraftBackend.solve(&one, &mut no_progress()).expect("solves on 1 thread");
+        let o4 = FieldCraftBackend.solve(&four, &mut no_progress()).expect("solves on 4 threads");
+        assert_eq!((o1.summary.node_count, o1.summary.element_count), (o4.summary.node_count, o4.summary.element_count));
+        assert_eq!(o1.summary.max_displacement_m.to_bits(), o4.summary.max_displacement_m.to_bits(), "max displacement");
+        assert_eq!(o1.summary.max_von_mises_pa.to_bits(), o4.summary.max_von_mises_pa.to_bits(), "max von Mises");
+        assert_eq!(o1.surface_field.to_bytes().expect("encode 1t"), o4.surface_field.to_bytes().expect("encode 4t"), "surface field");
     }
 }

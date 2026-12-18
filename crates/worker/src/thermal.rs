@@ -679,7 +679,8 @@ pub fn solve_transient_thermal_job(
     progress(WireStage::Solving, "Solving transient heat conduction", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
-    let heat = fieldcraft_parallel::with_threads(threads, || solve_heat(&model, Some(TRANSIENT_THERMAL_STEP), &limits))?;
+    let heat = crate::progress::Relay::new(WireStage::Solving, "Solving transient heat conduction", 0.55, 0.84)
+        .run(progress, || crate::progress::with_threads(threads, || solve_heat(&model, Some(TRANSIENT_THERMAL_STEP), &limits)))??;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
     warnings.extend(heat.warnings.iter().cloned());
     surface_tie_warnings(&mut warnings, &tie_names);

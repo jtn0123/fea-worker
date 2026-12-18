@@ -28,7 +28,7 @@
 //! amplitude peaks at the undamped natural frequency, where it is `Q = 1/η = 1/(2ζ)` times the
 //! static deflection of that mode.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -225,10 +225,22 @@ impl NodalResponse {
 
     /// The phase `atan2(Y, X)` (radians, `(−π, π]`) of node `i`'s largest component.
     fn dominant_phase(&self, i: usize) -> f64 {
-        let amps = self.component_amplitudes(i);
-        let c = (0..3).fold(0, |best, c| if amps[c] > amps[best] { c } else { best });
+        let c = self.dominant_component(i);
         let (re, im) = (self.re.get(i).map_or(0.0, |v| v[c]), self.im.get(i).map_or(0.0, |v| v[c]));
         im.atan2(re)
+    }
+
+    /// The index (0..3) of node `i`'s largest component.
+    fn dominant_component(&self, i: usize) -> usize {
+        let amps = self.component_amplitudes(i);
+        (0..3).fold(0, |best, c| if amps[c] > amps[best] { c } else { best })
+    }
+
+    /// The amplitude and phase (degrees) of component `c` of node `i`.
+    fn component(&self, i: usize, c: usize) -> (f64, f64) {
+        let (re, im) =
+            (self.re.get(i).map_or(0.0, |v| v.get(c).copied().unwrap_or(0.0)), self.im.get(i).map_or(0.0, |v| v.get(c).copied().unwrap_or(0.0)));
+        (re.hypot(im), degrees(im.atan2(re)))
     }
 
     /// The real response at phase `phi`: `Re(U e^{−iφ}) = X cos φ + Y sin φ` at node `i`.
@@ -242,6 +254,138 @@ impl NodalResponse {
 /// Degrees in `[−180, 180]` of `radians` in `(−π, π]`.
 fn degrees(radians: f64) -> f64 {
     (radians * 180.0 / PI).clamp(-180.0, 180.0)
+}
+
+/// Shortest signed angular difference `b − a` in degrees, wrapped to `(−180, 180]`.
+fn wrapped_phase_diff_deg(a: f64, b: f64) -> f64 {
+    let mut d = (b - a) % 360.0;
+    if d > 180.0 {
+        d -= 360.0;
+    } else if d <= -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+/// One sweep frequency as the coarse-sweep check reads it: the largest amplitude over the part,
+/// and the amplitude and phase of one fixed reference degree of freedom (the dominant component of
+/// the node that peaks at the sweep's largest response), so a change of the peak node never reads
+/// as a phase jump.
+#[derive(Debug, Clone, Copy)]
+struct SweepSample {
+    frequency_hz: f64,
+    max_amplitude_m: f64,
+    ref_amplitude_m: f64,
+    ref_phase_deg: f64,
+}
+
+/// Most frequencies or ranges one coarse-sweep warning lists before "and N more".
+const MAX_LISTED_RANGES: usize = 5;
+
+/// `a, b, c and 2 more`: at most [`MAX_LISTED_RANGES`] items of `items`.
+fn listed(items: &[String]) -> String {
+    let shown: Vec<&str> = items.iter().take(MAX_LISTED_RANGES).map(String::as_str).collect();
+    let more = items.len().saturating_sub(MAX_LISTED_RANGES);
+    if more > 0 { format!("{} and {more} more", shown.join(", ")) } else { shown.join(", ") }
+}
+
+/// Whether `values[k]` is an interior dip: finite and strictly below both neighbours.
+fn is_dip(values: &[f64], k: usize) -> bool {
+    match (k.checked_sub(1).and_then(|j| values.get(j)), values.get(k), values.get(k + 1)) {
+        (Some(&prev), Some(&v), Some(&next)) => v.is_finite() && v < prev && v < next,
+        _ => false,
+    }
+}
+
+/// Warnings when the harmonic frequency sweep is too coarse relative to the half-power bandwidth
+/// `2 ζ f`: at interior amplitude peaks (never the sweep's first or last point, where a rising or
+/// falling response merely ends), and across phase jumps of the fixed reference degree of freedom
+/// that are not anti-resonances (a dip of its amplitude). Each kind gives at most one warning,
+/// listing the frequencies or ranges it found.
+fn coarse_sweep_warnings(sweep: &[SweepSample], damping_ratio: f64) -> Vec<String> {
+    if sweep.len() < 2 || !(damping_ratio.is_finite() && damping_ratio > 0.0) {
+        return Vec::new();
+    }
+    let amplitude = |k: usize| sweep.get(k).map_or(f64::NAN, |p| p.max_amplitude_m);
+    // Interior local maxima of the largest amplitude: a peak at least 1.25× both neighbours, or
+    // the sweep's largest response when it lies inside the sweep.
+    let global = (0..sweep.len()).fold(0, |best, k| if amplitude(k) > amplitude(best) { k } else { best });
+    let mut peaks = Vec::new();
+    for k in 1..sweep.len().saturating_sub(1) {
+        let (a_prev, a_curr, a_next) = (amplitude(k - 1), amplitude(k), amplitude(k + 1));
+        if !(a_prev.is_finite() && a_curr.is_finite() && a_next.is_finite() && a_curr > 0.0) {
+            continue;
+        }
+        let local_max = a_curr >= a_prev && a_curr >= a_next;
+        if local_max && (k == global || (a_curr >= 1.25 * a_prev && a_curr >= 1.25 * a_next)) {
+            peaks.push(k);
+        }
+    }
+
+    let mut coarse_peaks = Vec::new();
+    for &k in &peaks {
+        let (Some(prev), Some(curr), Some(next)) = (sweep.get(k - 1), sweep.get(k), sweep.get(k + 1)) else { continue };
+        let f_k = curr.frequency_hz;
+        let df_local = (f_k - prev.frequency_hz).abs().min((next.frequency_hz - f_k).abs());
+        let bw = 2.0 * damping_ratio * f_k;
+        if f_k.is_finite() && f_k > 0.0 && df_local.is_finite() && bw.is_finite() && df_local > bw {
+            coarse_peaks.push((k, f_k, df_local, bw));
+        }
+    }
+
+    let mut warnings = Vec::new();
+    match coarse_peaks.as_slice() {
+        [] => {}
+        [(_, f_k, df_local, bw)] => warnings.push(format!(
+            "Coarse frequency sweep near {f_k:.1} Hz: local spacing {df_local:.2} Hz exceeds the half-power bandwidth {bw:.2} Hz (damping ratio {damping_ratio:.4}); the resonance peak may be clipped or missed — use more sweep points or narrow the frequency range around the peak"
+        )),
+        many => {
+            let items: Vec<String> = many.iter().map(|(_, f, df, bw)| format!("{f:.1} Hz (spacing {df:.2} Hz, bandwidth {bw:.2} Hz)")).collect();
+            warnings.push(format!(
+                "Coarse frequency sweep at {} resonance peaks: near {}, the local spacing exceeds the half-power bandwidth (damping ratio {damping_ratio:.4}); the resonance peaks may be clipped or missed — use more sweep points or narrow the frequency range around the peaks",
+                many.len(),
+                listed(&items)
+            ));
+        }
+    }
+
+    // Phase jumps of the reference degree of freedom across steps wider than the bandwidth,
+    // except next to a peak already warned about or an anti-resonance of the reference.
+    let warned: BTreeSet<usize> = coarse_peaks.iter().map(|p| p.0).collect();
+    let ref_amplitudes: Vec<f64> = sweep.iter().map(|p| p.ref_amplitude_m).collect();
+    let mut jumps = Vec::new();
+    for k in 0..sweep.len().saturating_sub(1) {
+        if warned.contains(&k) || warned.contains(&(k + 1)) || is_dip(&ref_amplitudes, k) || is_dip(&ref_amplitudes, k + 1) {
+            continue;
+        }
+        let (Some(p0), Some(p1)) = (sweep.get(k), sweep.get(k + 1)) else { continue };
+        // A reference that does not move has no phase to follow.
+        if !(p0.ref_amplitude_m > 0.0 && p1.ref_amplitude_m > 0.0) {
+            continue;
+        }
+        let (f0, f1) = (p0.frequency_hz, p1.frequency_hz);
+        let df = f1 - f0;
+        let bw_mid = 2.0 * damping_ratio * 0.5 * (f0 + f1);
+        let dphi = wrapped_phase_diff_deg(p0.ref_phase_deg, p1.ref_phase_deg).abs();
+        if df.is_finite() && bw_mid.is_finite() && dphi.is_finite() && dphi > 90.0 && df > bw_mid {
+            jumps.push((f0, f1, df, dphi, bw_mid));
+        }
+    }
+    match jumps.as_slice() {
+        [] => {}
+        [(f0, f1, df, dphi, bw_mid)] => warnings.push(format!(
+            "Coarse frequency sweep between {f0:.1} Hz and {f1:.1} Hz: phase jumped by {dphi:.0}° across a {df:.2} Hz step (wider than the half-power bandwidth {bw_mid:.2} Hz for damping ratio {damping_ratio:.4}); a sharp resonance likely lies between {f0:.1} Hz and {f1:.1} Hz — use more sweep points or narrow the frequency range"
+        )),
+        many => {
+            let ranges: Vec<String> = many.iter().map(|(f0, f1, ..)| format!("{f0:.1}–{f1:.1} Hz")).collect();
+            warnings.push(format!(
+                "Coarse frequency sweep: the phase jumped by more than 90° across {} steps wider than the half-power bandwidth (damping ratio {damping_ratio:.4}); sharp resonances likely lie in {} — use more sweep points or narrow the frequency range",
+                many.len(),
+                listed(&ranges)
+            ));
+        }
+    }
+    warnings
 }
 
 /// `204.0 Hz`: the label of a frame at `frequency_hz`.
@@ -290,6 +434,16 @@ fn harmonic_frame(surface: &SurfaceMesh, frequency_hz: f64, response: &NodalResp
     }
 }
 
+/// How a sweep's progress snapshot reads: `Frequency point 12 of 50`.
+fn sweep_progress_label(st: &fieldcraft_model::progress::State) -> String {
+    match st.total {
+        Some(total) if st.stage == "Frequency" => {
+            format!("Frequency point {} of {}", crate::progress::count_text(st.done), crate::progress::count_text(total))
+        }
+        _ => st.line(),
+    }
+}
+
 /// Solve a prepared harmonic study: the sweep, its peak and the peak-phase response frames.
 pub fn solve_harmonic_job(
     job: &WireJob,
@@ -301,7 +455,11 @@ pub fn solve_harmonic_job(
     progress(WireStage::Solving, "Sweeping the frequency response", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
-    let res = fieldcraft_parallel::with_threads(threads, || solve_harmonic(&model, Some(HARMONIC_STEP), &HarmonicOptions::default(), &limits))?;
+    let res = crate::progress::Relay::new(WireStage::Solving, "Sweeping the frequency response", 0.55, 0.84)
+        .label(&sweep_progress_label)
+        .run(progress, || {
+            crate::progress::with_threads(threads, || solve_harmonic(&model, Some(HARMONIC_STEP), &HarmonicOptions::default(), &limits))
+        })??;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
     warnings.extend(res.warnings.iter().cloned());
     surface_tie_warnings(&mut warnings, &tie_names);
@@ -315,9 +473,11 @@ pub fn solve_harmonic_job(
     let responses: Vec<NodalResponse> = res.frames.iter().map(|f| NodalResponse::new(n, &index, f)).collect();
     let mut sweep = Vec::with_capacity(responses.len());
     let mut phases = Vec::with_capacity(responses.len());
+    let mut peak_nodes = Vec::with_capacity(responses.len());
     for (frame, response) in res.frames.iter().zip(&responses) {
-        let (amplitude, _, phi) = response.peak(0..n);
+        let (amplitude, node, phi) = response.peak(0..n);
         phases.push(phi);
+        peak_nodes.push(node);
         sweep.push(WireHarmonicPoint { frequency_hz: frame.frequency, max_amplitude_m: amplitude, phase_deg: degrees(phi) });
     }
     let peak = sweep
@@ -325,6 +485,18 @@ pub fn solve_harmonic_job(
         .enumerate()
         .fold(0, |best, (k, p)| if sweep.get(best).is_some_and(|b| p.max_amplitude_m > b.max_amplitude_m) { k } else { best });
     let (peak_frequency_hz, peak_amplitude_m) = sweep.get(peak).map_or((settings.start_hz, 0.0), |p| (p.frequency_hz, p.max_amplitude_m));
+    // The coarse-sweep check follows one fixed degree of freedom: the dominant component of the
+    // node that peaks at the largest response.
+    let reference = peak_nodes.get(peak).copied().flatten().zip(responses.get(peak)).map(|(node, r)| (node, r.dominant_component(node)));
+    let samples: Vec<SweepSample> = sweep
+        .iter()
+        .zip(&responses)
+        .map(|(p, r)| {
+            let (ref_amplitude_m, ref_phase_deg) = reference.map_or((0.0, 0.0), |(node, c)| r.component(node, c));
+            SweepSample { frequency_hz: p.frequency_hz, max_amplitude_m: p.max_amplitude_m, ref_amplitude_m, ref_phase_deg }
+        })
+        .collect();
+    warnings.extend(coarse_sweep_warnings(&samples, settings.damping_ratio));
 
     let surface = SurfaceMesh::new(&qmesh);
     let mut frames = Vec::new();
@@ -675,5 +847,137 @@ mod tests {
             assert!(doc.contains(&format!("Name=\"{name}\"")), "{name}");
         }
         assert!(doc.contains("<PointData Vectors=\"Displacement\" Scalars=\"Amplitude_m\">"));
+    }
+
+    #[test]
+    fn coarse_sweep_across_cantilever_resonance_warns_while_fine_sweep_does_not() {
+        // Fine sweep: 170..250 Hz with 11 points (df = 8 Hz) and ζ = 0.05 (bw ≈ 20.4 Hz at f₁ ≈ 204 Hz).
+        let mut fine_job = with_sweep(170.0, 250.0, 11, 0.05);
+        fine_job.mesh = oracles::mesh(0.006);
+        let fine = solve(&fine_job).expect("fine sweep solves");
+        assert!(
+            !fine.summary.warnings.iter().any(|w| w.contains("Coarse frequency sweep")),
+            "fine sweep should not emit coarse-sweep warning: {:?}",
+            fine.summary.warnings
+        );
+
+        // Coarse sweep: 100..400 Hz with 6 points (df = 60 Hz) and ζ = 0.01 (bw ≈ 4 Hz at f₁ ≈ 204 Hz).
+        let mut coarse_job = with_sweep(100.0, 400.0, 6, 0.01);
+        coarse_job.mesh = oracles::mesh(0.006);
+        let coarse = solve(&coarse_job).expect("coarse sweep solves");
+        let warn = coarse
+            .summary
+            .warnings
+            .iter()
+            .find(|w| w.contains("Coarse frequency sweep"))
+            .unwrap_or_else(|| panic!("expected coarse-sweep warning, got {:?}", coarse.summary.warnings));
+        assert!(warn.contains("half-power bandwidth") && warn.contains("0.0100") && warn.contains("more sweep points"), "{warn}");
+    }
+
+    /// Sweep samples `(frequency, amplitude, phase)` whose reference degree of freedom is the peak.
+    fn samples(points: &[(f64, f64, f64)]) -> Vec<SweepSample> {
+        points
+            .iter()
+            .map(|&(frequency_hz, a, phase)| SweepSample { frequency_hz, max_amplitude_m: a, ref_amplitude_m: a, ref_phase_deg: phase })
+            .collect()
+    }
+
+    #[test]
+    fn coarse_sweep_detector_catches_interior_peaks_and_phase_jumps() {
+        // Interior local maximum >= 1.25x neighbors, while global peak has fine spacing.
+        let sweep = samples(&[
+            (100.0, 1.0, 0.0),
+            (101.0, 10.0, -90.0),
+            (102.0, 1.0, -175.0),
+            (200.0, 1.0, -175.0),
+            (250.0, 5.0, -175.0),
+            (300.0, 1.0, -175.0),
+        ]);
+        // ζ = 0.02: at peak 101 Hz bw = 4.04 Hz > df = 1 Hz (ok); at interior max 250 Hz bw = 10 Hz < df = 50 Hz (warns).
+        let warnings = coarse_sweep_warnings(&sweep, 0.02);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("250.0 Hz") && warnings[0].contains("50.00 Hz") && warnings[0].contains("10.00 Hz"), "{}", warnings[0]);
+
+        // Phase jump > 90° across a wide step straddling a missed sharp resonance, with no local max there.
+        let straddled = samples(&[(100.0, 10.0, -5.0), (101.0, 5.0, -10.0), (200.0, 1.0, -15.0), (260.0, 1.0, -170.0)]);
+        let warnings = coarse_sweep_warnings(&straddled, 0.01);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("200.0 Hz") && warnings[0].contains("260.0 Hz") && warnings[0].contains("sharp resonance"), "{}", warnings[0]);
+
+        // Small wrap across ±180° (170° to -170° is 20°) must NOT trigger a phase-jump warning.
+        let wrap = samples(&[(100.0, 10.0, 170.0), (101.0, 5.0, 170.0), (200.0, 1.0, 170.0), (260.0, 1.0, -170.0)]);
+        assert!(coarse_sweep_warnings(&wrap, 0.01).is_empty());
+
+        // Zero damping ratio produces no coarse-sweep warnings.
+        assert!(coarse_sweep_warnings(&straddled, 0.0).is_empty());
+    }
+
+    /// A sweep that only rises toward a mode above it (10–100 Hz, 10 points, ζ = 0.02, mode at
+    /// 500 Hz) peaks at its last point: that is the end of the sweep, not a resonance.
+    #[test]
+    fn a_response_rising_to_the_end_of_the_sweep_is_not_a_clipped_peak() {
+        let (zeta, fn_hz) = (0.02, 500.0);
+        let points: Vec<(f64, f64, f64)> = (0..10)
+            .map(|k| {
+                let f = 10.0 + 10.0 * f64::from(k);
+                let r = f / fn_hz;
+                let (re, im) = (1.0 - r * r, 2.0 * zeta * r);
+                (f, 1.0 / re.hypot(im), -im.atan2(re).to_degrees())
+            })
+            .collect();
+        assert!(points.windows(2).all(|w| w[1].1 > w[0].1), "the response rises monotonically");
+        assert!(coarse_sweep_warnings(&samples(&points), zeta).is_empty());
+        // Falling to the end (the first point largest) is no peak either.
+        let falling: Vec<(f64, f64, f64)> = points.iter().zip(points.iter().rev()).map(|(p, q)| (p.0, q.1, 0.0)).collect();
+        assert!(coarse_sweep_warnings(&samples(&falling), zeta).is_empty());
+    }
+
+    /// An anti-resonance of the reference degree of freedom (its amplitude dips while its phase
+    /// flips by 180°) is not a missed resonance, and neither is a change of the node with the
+    /// largest amplitude (the reference stays fixed, so its phase stays smooth).
+    #[test]
+    fn anti_resonances_and_peak_node_changes_are_not_phase_jumps() {
+        let anti = vec![
+            SweepSample { frequency_hz: 100.0, max_amplitude_m: 1.0, ref_amplitude_m: 1.0, ref_phase_deg: -2.0 },
+            SweepSample { frequency_hz: 150.0, max_amplitude_m: 2.0, ref_amplitude_m: 0.6, ref_phase_deg: -3.0 },
+            SweepSample { frequency_hz: 200.0, max_amplitude_m: 3.0, ref_amplitude_m: 0.01, ref_phase_deg: -4.0 },
+            SweepSample { frequency_hz: 250.0, max_amplitude_m: 4.0, ref_amplitude_m: 0.7, ref_phase_deg: 176.0 },
+            SweepSample { frequency_hz: 300.0, max_amplitude_m: 5.0, ref_amplitude_m: 1.2, ref_phase_deg: 175.0 },
+        ];
+        assert!(coarse_sweep_warnings(&anti, 0.01).is_empty(), "{:?}", coarse_sweep_warnings(&anti, 0.01));
+
+        // The same flip without the dip is a straddled resonance and still warns.
+        let flipped: Vec<SweepSample> = anti.iter().map(|p| SweepSample { ref_amplitude_m: 1.0, ..*p }).collect();
+        let warnings = coarse_sweep_warnings(&flipped, 0.01);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("200.0 Hz and 250.0 Hz"), "{}", warnings[0]);
+    }
+
+    #[test]
+    fn many_phase_jumps_merge_into_one_capped_warning() {
+        // Seven straddled flips across 50 Hz steps (ζ = 0.01): one warning, five ranges listed.
+        let points: Vec<(f64, f64, f64)> = (0..8).map(|k| (100.0 + 50.0 * f64::from(k), 1.0, if k % 2 == 0 { 0.0 } else { 180.0 })).collect();
+        let warnings = coarse_sweep_warnings(&samples(&points), 0.01);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("across 7 steps") && warnings[0].contains("100.0–150.0 Hz") && warnings[0].contains("and 2 more"),
+            "{}",
+            warnings[0]
+        );
+        assert!(!warnings[0].contains("400.0–450.0 Hz"), "only the first five ranges are listed: {}", warnings[0]);
+    }
+
+    /// The real cantilever (first mode ≈ 204 Hz) swept well below its mode warns of nothing.
+    #[test]
+    fn a_sweep_below_the_first_mode_gives_no_coarse_sweep_warning() {
+        let out = solve(&with_sweep(10.0, 100.0, 10, 0.02)).expect("sub-resonant sweep solves");
+        assert!(!out.summary.warnings.iter().any(|w| w.contains("Coarse frequency sweep")), "{:?}", out.summary.warnings);
+    }
+
+    #[test]
+    fn the_sweep_reports_each_frequency_point_inside_its_band() {
+        let (_, events) = crate::progress::capture::solve(&harmonic_cantilever_job());
+        crate::progress::capture::band(&events, "Frequency point ", 0.55, 0.84, 3);
+        assert!(events.iter().any(|e| e.1.starts_with("Frequency point ") && e.1.contains(" of ")), "{events:?}");
     }
 }

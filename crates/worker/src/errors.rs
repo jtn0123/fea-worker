@@ -138,10 +138,11 @@ impl WorkerError {
 const NEWER_JOB_HINT: &str =
     "This fea-worker is older than the SolidCraft that wrote the study: update fea-worker to the matching release (or rebuild it from source).";
 const MESH_HINT: &str = "The mesher could not build valid elements; simplify tiny features or slivers, or try a different element size.";
-const LIMIT_HINT: &str = "The model is too large for the current limits; use a larger element size, linear elements, or raise the limit.";
-const FACTOR_HINT: &str = "The solver needs more memory than allowed; use a larger element size or raise max_factor_entries in the study limits.";
+const LIMIT_HINT: &str = "The model is too large for the solver's size limit; use a larger element size or switch to linear elements.";
+const FACTOR_HINT: &str = "The solver needs more memory than allowed; use a larger element size or switch to linear elements to reduce mesh density.";
 /// What to try when a nonlinear static step does not converge.
-pub const NOT_CONVERGED_HINT: &str = "Try smaller initial_increment, enable line_search, or check contact/support constraints";
+pub const NOT_CONVERGED_HINT: &str =
+    "Try a smaller initial load step, enable Line Search, increase Max Steps, or check contact and support constraints.";
 const SINGULAR_HINT: &str = "Part of the model can move without straining: add supports, or join bodies that are not connected.";
 
 fn mesh_code(e: &fieldcraft_mesh::Error) -> (WireErrorCode, Option<&'static str>) {
@@ -236,12 +237,30 @@ mod tests {
     }
 
     #[test]
-    fn factor_limit_points_at_max_factor_entries() {
+    fn factor_limit_suggests_coarser_or_linear_mesh() {
         let e = WorkerError::Solver(fieldcraft_solver::Error::Limit(
             "the factorization needs 10 entries; the limit is 5 entries (raise max_factor_entries)".into(),
         ));
         let w = e.to_wire();
         assert_eq!(w.code, WireErrorCode::LimitExceeded);
-        assert!(w.hint.unwrap_or_default().contains("max_factor_entries"));
+        let hint = w.hint.as_deref().unwrap_or_default();
+        assert_eq!(hint, FACTOR_HINT);
+        assert!(hint.contains("larger element size") && hint.contains("linear elements"), "{hint}");
+        assert!(!hint.contains("max_factor_entries"), "{hint}");
+    }
+
+    #[test]
+    fn hints_use_panel_terms_instead_of_unexposed_api_keys() {
+        for hint in [LIMIT_HINT, FACTOR_HINT, NOT_CONVERGED_HINT] {
+            for forbidden in ["raise the limit", "max_factor_entries", "initial_increment", "line_search"] {
+                assert!(!hint.contains(forbidden), "hint `{hint}` should not mention `{forbidden}`");
+            }
+        }
+        assert!(LIMIT_HINT.contains("larger element size") && LIMIT_HINT.contains("linear elements"));
+        assert!(
+            NOT_CONVERGED_HINT.contains("smaller initial load step")
+                && NOT_CONVERGED_HINT.contains("Line Search")
+                && NOT_CONVERGED_HINT.contains("Max Steps")
+        );
     }
 }

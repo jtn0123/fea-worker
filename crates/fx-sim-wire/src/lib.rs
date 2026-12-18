@@ -277,7 +277,7 @@ pub enum WireAnalysisType {
         /// Lattice cell size in metres (`<= 0.0` picks one automatically; default `0.0`).
         #[serde(default)]
         cell_size_m: f64,
-        /// Most lattice time steps in `50..=50_000`; a steady flow stops sooner (default `1500`).
+        /// Most lattice time steps in `50..=50_000`; a steady flow stops sooner (default `10_000`).
         #[serde(default = "default_cfd_max_steps")]
         max_steps: u32,
         /// Solve the fluid's temperature and conduction through the part (conjugate heat
@@ -402,7 +402,7 @@ pub fn default_cfd_specific_heat() -> f64 {
 
 /// Default most lattice time steps of a CFD study (Phase 5A).
 pub fn default_cfd_max_steps() -> u32 {
-    1500
+    10_000
 }
 
 /// Default inlet temperature of a CFD study in °C (Phase 5A).
@@ -1325,11 +1325,11 @@ pub struct WireCfdSummary {
     /// residual. Absent from older workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convergence: Option<WireCfdConvergence>,
-    /// With heat (CHT): how many times the fluid's conductivity was raised so the grid carries
-    /// its heat free of over- and undershoot (absent when it was not raised). A raise thickens
-    /// the thermal boundary layer and so overstates the heat the air takes from the part: the
-    /// part's temperature rise above the inlet comes out too small, and the part temperatures
-    /// are indicative only.
+    /// Legacy, kept only so older cached results still read: how many times an older worker's
+    /// CHT raised the fluid's conductivity to keep a coarse grid free of over- and undershoot
+    /// (a raise overstated the heat the air takes from the part, so those part temperatures were
+    /// indicative only). The current coupled CHT solver always uses the real fluid conductivity
+    /// (plus a subgrid eddy term with LES) and never raises it, so new solves leave this absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fluid_conductivity_factor: Option<f64>,
 }
