@@ -21,6 +21,13 @@ commit.
 
 Meshes are curved Tet10 (or Tet4) built from exact analytic surfaces. CFD runs on a Cartesian grid
 and stops once the flow settles; a run that hits its step limit first is flagged as not converged.
+In conjugate heat transfer (`thermal_coupling`), a grid too coarse for the fluid's thermal
+diffusivity raises the fluid's effective conductivity to prevent numerical overshoot, flagging part
+temperatures as indicative only (`fluid_conductivity_factor` and a warning).
+
+See [docs/fx-fea-guide.md](https://github.com/jtn0123/solidcraft/blob/main/docs/fx-fea-guide.md) in
+the SolidCraft fork for guidance on interpreting results, estimates vs. validated outputs,
+convergence checks, material completeness and a worked example.
 
 ## Layout
 
