@@ -1053,7 +1053,7 @@ fn solve_static_shell(job: &WireJob, sh: &WireShellSection, built: ShellModel, p
     summary.max_displacement_m = max_displacement_m;
     summary.max_von_mises_pa = max_von_mises_pa;
     summary.surface_max_von_mises_pa = max_von_mises_pa;
-    summary.min_safety_factor = job.material.yield_pa.and_then(|sy| (max_von_mises_pa > 0.0).then(|| sy / max_von_mises_pa));
+    summary.min_safety_factor = crate::body_safety_factor(job.material.yield_pa, max_von_mises_pa);
     summary.applied_force_n = applied;
     summary.reaction_force_n = reaction;
     summary.equilibrium_error_rel = equilibrium_error_rel;

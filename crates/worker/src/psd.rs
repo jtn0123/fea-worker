@@ -27,16 +27,16 @@ use std::time::Instant;
 
 use fieldcraft_solver::{FrequencyOptions, PsdDamping, PsdInput, PsdInterpolation, solve_frequency, solve_psd};
 use fx_sim_wire::{
-    FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireJob, WirePsdSummary, WireResultSummary, WireStage, WireSurfaceField,
-    WireVolumeField,
+    FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireJob, WirePsdSummary, WireResultSummary, WireStage,
+    WireSurfaceField, WireVolumeField,
 };
 
 use crate::assembly::{Assembly, BodyLayout};
 use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult};
 use crate::{
-    Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_constraints, build_box_geometry_mm, count_body_summaries, diagnostics, label_index,
-    modal, scalar_field, solver_limits, surface_tie_warnings, validate_common, vec3_norm, volume_field, vtu, worker_info,
+    Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_constraints, build_box_geometry_mm, diagnostics, label_index, modal, scalar_field,
+    solver_limits, surface_tie_warnings, validate_common, vec3_norm, volume_field, vtu, worker_info,
 };
 
 /// Name of the FieldCraft frequency step of a random vibration study.
@@ -190,19 +190,39 @@ fn per_mesh_node<T: Copy + Default>(n: usize, labels: &[u32], per_label: &[T]) -
     (0..n).map(|i| u32::try_from(i + 1).ok().and_then(|l| index.get(&l)).and_then(|&k| per_label.get(k)).copied().unwrap_or_default()).collect()
 }
 
-/// Evaluate the same material coverage rule for peak drop and 3σ vibration fields.
-pub fn min_safety_factor(layout: &BodyLayout, von_mises: &[f64], warnings: &mut Vec<String>) -> Option<f64> {
-    let peaks = layout.ids.iter().enumerate().map(|(i, id)| {
-        let peak = layout
-            .node_ranges
-            .get(i)
-            .and_then(|nodes| von_mises.get(nodes.clone()))
-            .map(|values| values.iter().copied().fold(0.0, f64::max))
-            .unwrap_or(f64::NAN);
-        let factor = layout.materials.get(i).and_then(|m| m.yield_pa).filter(|_| peak > 0.0).map(|sy| sy / peak);
-        (id.as_str(), peak, factor)
-    });
-    crate::complete_safety_factor(peaks, warnings)
+/// Peak of `values`, or `NaN` when any entry is non-finite so missing/corrupt stress is never
+/// mistaken for zero stress.
+pub(crate) fn slice_peak_or_nan(values: &[f64]) -> f64 {
+    if values.iter().any(|v| !v.is_finite()) { f64::NAN } else { values.iter().copied().fold(0.0, f64::max) }
+}
+
+/// Per-body 3σ displacement, 3σ von Mises stress and safety factor for a multi-body PSD study
+/// (empty for a single body).
+fn nodal_body_summaries(layout: &BodyLayout, disp_mag: &[f64], von_mises: &[f64]) -> Vec<WireBodySummary> {
+    if !layout.is_multi() {
+        return Vec::new();
+    }
+    layout
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(b, id)| {
+            let nodes = layout.node_ranges.get(b).cloned().unwrap_or(0..0);
+            let max_u = disp_mag.get(nodes.clone()).map_or(0.0, finite_max);
+            let max_vm = von_mises.get(nodes.clone()).map_or(f64::NAN, slice_peak_or_nan);
+            let yield_pa = layout.materials.get(b).and_then(|m| m.yield_pa);
+            WireBodySummary {
+                id: id.clone(),
+                node_count: nodes.len(),
+                element_count: layout.elem_ranges.get(b).map_or(0, |r| r.len()),
+                max_displacement_m: max_u,
+                max_von_mises_pa: max_vm,
+                min_safety_factor: crate::body_safety_factor(yield_pa, max_vm),
+                min_temperature_c: None,
+                max_temperature_c: None,
+            }
+        })
+        .collect()
 }
 
 /// A surface frame from per-mesh-node displacement vectors and von Mises stress.
@@ -292,6 +312,12 @@ pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'
         modal_frequencies_hz,
         modal_rms: res.modal_rms.clone(),
     };
+    let body_summaries = nodal_body_summaries(&layout, &mag_3, &vm_3);
+    let min_safety_factor = if layout.is_multi() {
+        crate::complete_safety_factor(body_summaries.iter().map(|b| (b.id.as_str(), b.max_von_mises_pa, b.min_safety_factor)), &mut warnings)
+    } else {
+        crate::body_safety_factor(job.material.yield_pa, psd.max_von_mises_3sigma_pa)
+    };
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
         job_id: job.job_id.clone(),
@@ -308,7 +334,7 @@ pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'
         unsnapped_vertices: qmesh.report.unsnapped,
         max_displacement_m: psd.max_disp_3sigma_m,
         max_von_mises_pa: psd.max_von_mises_3sigma_pa,
-        min_safety_factor: min_safety_factor(&layout, &vm_3, &mut warnings),
+        min_safety_factor,
         applied_force_n: [0.0; 3],
         reaction_force_n: [0.0; 3],
         equilibrium_error_rel: 0.0,
@@ -325,7 +351,7 @@ pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'
         volume_vtu_file: None,
         modal: Some(modal::modal_summary(&freq)),
         buckling: None,
-        body_summaries: count_body_summaries(&layout),
+        body_summaries,
         thermal: None,
         nonlinear: None,
         transient_thermal: None,
@@ -538,5 +564,59 @@ mod tests {
         let si = s.si_table();
         assert!((si[0][1] - 0.01 * G0 * G0).abs() < 1e-12);
         assert_eq!(si[1][0], 1000.0);
+    }
+
+    #[test]
+    fn single_body_without_yield_does_not_warn_with_internal_id() {
+        let mut job = psd_cantilever_job();
+        job.mesh = oracles::mesh(0.01);
+        job.material.yield_pa = None;
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("psd solves");
+        assert!(out.summary.max_von_mises_pa > 0.0);
+        assert!(out.summary.min_safety_factor.is_none());
+        assert!(out.summary.body_summaries.is_empty());
+        assert!(
+            !out.summary.warnings.iter().any(|w| w.contains("yield strength") || w.contains("Body0")),
+            "single-body study without yield strength should not emit assembly warning: {:?}",
+            out.summary.warnings
+        );
+    }
+
+    #[test]
+    fn multibody_psd_withholds_safety_factor_when_stressed_body_lacks_yield() {
+        let mut base = crate::tied::composite_bar_job();
+        base.loads.clear();
+        for body in &mut base.bodies {
+            body.mesh = Some(oracles::mesh(0.008));
+        }
+        base.analysis = WireAnalysisType::RandomVibration {
+            direction: [0.0, 1.0, 0.0],
+            damping_ratio: ORACLE_ZETA,
+            psd_table: vec![[ORACLE_BAND_HZ.0, ORACLE_S0_G2_HZ], [ORACLE_BAND_HZ.1, ORACLE_S0_G2_HZ]],
+            log_log: true,
+            max_modes: 6,
+        };
+
+        let full = FieldCraftBackend.solve(&base, &mut no_progress()).expect("full assembly psd solves");
+        assert_eq!(full.summary.body_summaries.len(), 2);
+        let sf0 = full.summary.body_summaries[0].min_safety_factor.expect("Steel has yield");
+        let sf1 = full.summary.body_summaries[1].min_safety_factor.expect("Aluminium has yield");
+        assert_eq!(full.summary.min_safety_factor, Some(sf0.min(sf1)));
+        assert!(full.summary.body_summaries.iter().all(|b| b.max_displacement_m > 0.0 && b.max_von_mises_pa > 0.0));
+
+        let mut missing = base;
+        missing.bodies[1].material.yield_pa = None;
+        let out = FieldCraftBackend.solve(&missing, &mut no_progress()).expect("missing-yield assembly psd solves");
+        let s = &out.summary;
+        assert_eq!(s.body_summaries.len(), 2);
+        assert!(s.body_summaries[0].min_safety_factor.is_some());
+        assert!(s.body_summaries[1].max_von_mises_pa > 0.0);
+        assert!(s.body_summaries[1].min_safety_factor.is_none());
+        assert!(s.min_safety_factor.is_none());
+        assert!(
+            s.warnings.iter().any(|w| w.contains("Aluminium") && w.contains("yield strength")),
+            "expected warning naming Aluminium: {:?}",
+            s.warnings
+        );
     }
 }

@@ -25,17 +25,17 @@ use std::time::Instant;
 use fieldcraft_explicit::{ExplicitResult, Frame, Limits as ExplicitLimits, solve_explicit};
 use fieldcraft_model::{ExplicitDynamic, Friction, InitialVelocity, Load, Procedure, RigidWall, Set};
 use fx_sim_wire::{
-    FIELD_PLASTIC_STRAIN, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireDropHistoryPoint, WireDropSummary, WireJob, WireLoad,
-    WireResultSummary, WireStage, WireSurfaceField, WireVolumeField,
+    FIELD_PLASTIC_STRAIN, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireDropHistoryPoint, WireDropSummary,
+    WireJob, WireLoad, WireResultSummary, WireStage, WireSurfaceField, WireVolumeField,
 };
 
 use crate::assembly::Assembly;
 use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult};
-use crate::psd::{G0, min_safety_factor, nodal_frame};
+use crate::psd::{G0, nodal_frame, slice_peak_or_nan};
 use crate::{
-    Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_loads, build_box_geometry_mm, count_body_summaries, diagnostics, label_index, nonlinear,
-    scalar_field, solver_limits, validate_common, vec3_norm, volume_field, vtu, worker_info,
+    Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_loads, build_box_geometry_mm, diagnostics, label_index, nonlinear, scalar_field,
+    solver_limits, validate_common, vec3_norm, volume_field, vtu, worker_info,
 };
 
 /// Name of the FieldCraft explicit dynamic step of a drop test.
@@ -408,6 +408,14 @@ struct ImpactPeak {
     /// Time between the pass's frames (s) and the smallest time step it took (s).
     spacing_s: f64,
     min_dt_s: f64,
+    /// Per-body peak nodal von Mises stress (Pa) and displacement (m) across every step of the
+    /// impact pass (empty for a single-body study).
+    body_peak_vm: Vec<f64>,
+    body_peak_disp: Vec<f64>,
+}
+
+fn max_preserving_nan(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() { f64::NAN } else { a.max(b) }
 }
 
 /// Element wave transits (critical time increments) the reported floor force is averaged over.
@@ -562,11 +570,36 @@ fn impact_pass(
     let node_index = label_index(&out.nodes);
     let element_index = label_index(&out.elements);
     let n = qmesh.points.len();
-    let vm_peak = |f: &Frame| {
+    let mut best: Option<(&Frame, f64)> = None;
+    let mut body_peak_vm = if layout.is_multi() { vec![0.0_f64; layout.ids.len()] } else { Vec::new() };
+    let mut body_peak_disp = if layout.is_multi() { vec![0.0_f64; layout.ids.len()] } else { Vec::new() };
+    for f in &out.frames {
         let vm_elem: Vec<f64> = f.stress.iter().map(fieldcraft_fem::von_mises).collect();
-        element_to_nodes(&qmesh.elements, n, &element_index, &vm_elem).into_iter().filter(|v| v.is_finite()).fold(0.0, f64::max)
-    };
-    let best = out.frames.iter().map(|f| (f, vm_peak(f))).filter(|(_, v)| *v > 0.0).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(f, _)| f);
+        let vm_nodes = element_to_nodes(&qmesh.elements, n, &element_index, &vm_elem);
+        let peak = vm_nodes.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
+        if peak > 0.0 && best.is_none_or(|(_, b)| peak > b) {
+            best = Some((f, peak));
+        }
+        if layout.is_multi() {
+            for (b, range) in layout.node_ranges.iter().enumerate() {
+                let b_vm = vm_nodes.get(range.clone()).map_or(f64::NAN, slice_peak_or_nan);
+                if let Some(slot) = body_peak_vm.get_mut(b) {
+                    *slot = max_preserving_nan(*slot, b_vm);
+                }
+                for node in range.clone() {
+                    if let Some(&ri) = u32::try_from(node + 1).ok().and_then(|l| node_index.get(&l))
+                        && let Some(u) = f.displacement.get(ri)
+                    {
+                        let u_abs = std::array::from_fn(|k| u[k] + rigid[k]);
+                        if let Some(slot) = body_peak_disp.get_mut(b) {
+                            *slot = slot.max(vec3_norm(u_abs));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let best = best.map(|(f, _)| f);
     let oh = &out.history;
     let contact: Vec<f64> = oh.constraint_force.iter().map(along).collect();
     let crit = out.initial_increment / s.dt_scale.max(f64::MIN_POSITIVE);
@@ -592,6 +625,8 @@ fn impact_pass(
         contact: contact_span,
         spacing_s: spacing,
         min_dt_s,
+        body_peak_vm,
+        body_peak_disp,
     }))
 }
 
@@ -651,7 +686,10 @@ fn finish(
     // impact pass's peak (at every time step through it) joins the frames when it is higher.
     let frame_spacing = s.duration_s / f64::from(s.frames.saturating_sub(1).max(1));
     let mut peak_kept: Option<usize> = None;
+    let (mut impact_body_vm, mut impact_body_disp) = (Vec::new(), Vec::new());
     if let Some(p) = impact {
+        impact_body_vm = p.body_peak_vm;
+        impact_body_disp = p.body_peak_disp;
         if let Some((t0, t1)) = p.contact {
             let lasted = (t1 - t0).max(p.min_dt_s);
             if frame_spacing > lasted {
@@ -758,6 +796,44 @@ peak needs a coarser mesh",
         energy_balance_rel: res.energy.relative_error(res.initial_kinetic),
         history,
     };
+    let body_summaries: Vec<WireBodySummary> = if !layout.is_multi() {
+        Vec::new()
+    } else {
+        layout
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(b, id)| {
+                let nodes = layout.node_ranges.get(b).cloned().unwrap_or(0..0);
+                let mut max_u = impact_body_disp.get(b).copied().unwrap_or(0.0);
+                let mut max_vm = impact_body_vm.get(b).copied().unwrap_or(0.0);
+                for f in &nodal {
+                    if let Some(disp) = f.displacement.get(nodes.clone()) {
+                        let f_u = disp.iter().map(|u| vec3_norm(*u)).filter(|v| v.is_finite()).fold(0.0, f64::max);
+                        max_u = max_u.max(f_u);
+                    }
+                    let f_vm = f.von_mises.get(nodes.clone()).map_or(f64::NAN, slice_peak_or_nan);
+                    max_vm = max_preserving_nan(max_vm, f_vm);
+                }
+                let yield_pa = layout.materials.get(b).and_then(|m| m.yield_pa);
+                WireBodySummary {
+                    id: id.clone(),
+                    node_count: nodes.len(),
+                    element_count: layout.elem_ranges.get(b).map_or(0, |r| r.len()),
+                    max_displacement_m: max_u,
+                    max_von_mises_pa: max_vm,
+                    min_safety_factor: crate::body_safety_factor(yield_pa, max_vm),
+                    min_temperature_c: None,
+                    max_temperature_c: None,
+                }
+            })
+            .collect()
+    };
+    let min_safety_factor = if layout.is_multi() {
+        crate::complete_safety_factor(body_summaries.iter().map(|b| (b.id.as_str(), b.max_von_mises_pa, b.min_safety_factor)), &mut warnings)
+    } else {
+        crate::body_safety_factor(job.material.yield_pa, peak_von_mises_pa)
+    };
     let dofs = 3 * res.nodes.len();
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
@@ -775,7 +851,7 @@ peak needs a coarser mesh",
         unsnapped_vertices: qmesh.report.unsnapped,
         max_displacement_m: peak_displacement_m,
         max_von_mises_pa: peak_von_mises_pa,
-        min_safety_factor: min_safety_factor(layout, &peak_frame.von_mises, &mut warnings),
+        min_safety_factor,
         applied_force_n: [0.0; 3],
         reaction_force_n: [0.0; 3],
         equilibrium_error_rel: 0.0,
@@ -792,7 +868,7 @@ peak needs a coarser mesh",
         volume_vtu_file: None,
         modal: None,
         buckling: None,
-        body_summaries: count_body_summaries(layout),
+        body_summaries,
         thermal: None,
         nonlinear: None,
         transient_thermal: None,
@@ -1105,5 +1181,80 @@ mod tests {
         assert_eq!(nearest_sample(&t, 1.6), Some(2));
         assert_eq!(nearest_sample(&t, 9.0), Some(3));
         assert_eq!(nearest_sample(&[], 1.0), None);
+    }
+
+    #[test]
+    fn single_body_drop_without_yield_does_not_warn_with_internal_id() {
+        let mut job = drop_block_job();
+        job.mesh = fx_sim_wire::WireMeshSettings { quadratic: false, ..oracles::mesh(0.008) };
+        job.material.yield_pa = None;
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("drop solves");
+        assert!(out.summary.max_von_mises_pa > 0.0);
+        assert!(out.summary.min_safety_factor.is_none());
+        assert!(out.summary.body_summaries.is_empty());
+        assert!(
+            !out.summary.warnings.iter().any(|w| w.contains("yield strength") || w.contains("Body0")),
+            "single-body drop test without yield strength should not emit assembly warning: {:?}",
+            out.summary.warnings
+        );
+    }
+
+    fn staggered_drop_assembly(second_z_mm: f64, second_yield_pa: Option<f64>) -> WireJob {
+        let mut al = crate::tied::aluminium_no_poisson();
+        al.yield_pa = second_yield_pa;
+        let mut job = crate::tied::assembly_job(
+            "drop-staggered",
+            vec![
+                crate::tied::box_body("Steel", [20.0, 20.0, 20.0], [0.0, 0.0, 0.0], crate::steel(), None),
+                crate::tied::box_body("Aluminium", [20.0, 20.0, 20.0], [40.0, 0.0, second_z_mm], al, None),
+            ],
+            Vec::new(),
+            0.008,
+            Vec::new(),
+            Vec::new(),
+        );
+        job.mesh.quadratic = false;
+        job.analysis = WireAnalysisType::DropTest {
+            drop_height_m: 0.0,
+            initial_velocity_m_s: [0.0, 0.0, -ORACLE_SPEED_M_S],
+            floor_normal: [0.0, 0.0, 1.0],
+            floor_offset_m: 0.0001,
+            floor_friction: 0.0,
+            duration_s: 0.00025,
+            frames: 6,
+            dt_scale: 0.85,
+            nonlinear_geometry: true,
+        };
+        job
+    }
+
+    #[test]
+    fn multibody_staggered_drop_tracks_later_body_for_safety_factor() {
+        // Steel is 0.1 mm above the floor (hits at ~50 µs, global peak frame);
+        // Aluminium starts 0.2 mm higher (hits at ~150 µs, well after Steel's peak).
+        let missing = staggered_drop_assembly(0.2, None);
+        let out = FieldCraftBackend.solve(&missing, &mut no_progress()).expect("staggered missing-yield drop solves");
+        let s = &out.summary;
+        assert_eq!(s.body_summaries.len(), 2);
+        assert!(s.body_summaries[0].max_von_mises_pa > 1e6, "Steel must impact: {:?}", s.body_summaries);
+        assert!(s.body_summaries[0].min_safety_factor.is_some());
+        assert!(s.body_summaries[1].max_von_mises_pa > 1e6, "later-impacting Aluminium must be tracked: {:?}", s.body_summaries);
+        assert!(s.body_summaries[1].min_safety_factor.is_none());
+        assert!(s.min_safety_factor.is_none(), "missing yield on stressed Aluminium must withhold assembly SF: {s:?}");
+        assert!(
+            s.warnings.iter().any(|w| w.contains("Aluminium") && w.contains("yield strength")),
+            "expected warning naming Aluminium: {:?}",
+            s.warnings
+        );
+
+        // With a low yield on Aluminium, its later impact must govern the assembly safety factor
+        // even though Steel has the higher overall stress peak.
+        let low_yield = staggered_drop_assembly(0.2, Some(10e6));
+        let out_low = FieldCraftBackend.solve(&low_yield, &mut no_progress()).expect("staggered low-yield drop solves");
+        assert!(out_low.summary.body_summaries[0].max_von_mises_pa > out_low.summary.body_summaries[1].max_von_mises_pa);
+        let sf_steel = out_low.summary.body_summaries[0].min_safety_factor.expect("Steel SF");
+        let sf_al = out_low.summary.body_summaries[1].min_safety_factor.expect("Aluminium SF");
+        assert!(sf_al < sf_steel, "Aluminium ({sf_al}) should govern over Steel ({sf_steel})");
+        assert_eq!(out_low.summary.min_safety_factor, Some(sf_al));
     }
 }

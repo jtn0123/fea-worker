@@ -336,6 +336,11 @@ mod tests {
         let mut warnings = Vec::new();
         assert_eq!(crate::complete_safety_factor([("steel", 10.0, Some(25.0)), ("free", 0.0, None)], &mut warnings), Some(25.0));
         assert!(warnings.is_empty());
+        assert_eq!(crate::body_safety_factor(Some(0.0), 10.0), None);
+        assert_eq!(crate::body_safety_factor(Some(-5.0), 10.0), None);
+        assert_eq!(crate::body_safety_factor(Some(f64::NAN), 10.0), None);
+        assert_eq!(crate::body_safety_factor(Some(250e6), f64::NAN), None);
+        assert_eq!(crate::body_safety_factor(Some(250e6), f64::INFINITY), None);
     }
 
     #[test]

@@ -1310,7 +1310,7 @@ fn static_results(
     let min_safety_factor = if layout.is_multi() {
         complete_safety_factor(body_summaries.iter().map(|b| (b.id.as_str(), b.max_von_mises_pa, b.min_safety_factor)), &mut warnings)
     } else {
-        job.material.yield_pa.and_then(|sy| if max_von_mises_pa > 0.0 { Some(sy / max_von_mises_pa) } else { None })
+        body_safety_factor(job.material.yield_pa, max_von_mises_pa)
     };
 
     let applied = res.applied_total;
@@ -1395,6 +1395,13 @@ fn static_results(
     (summary, surface_field)
 }
 
+/// Positive finite `yield_pa / stress_pa`, or `None` when either input is missing, non-positive
+/// or non-finite.
+fn body_safety_factor(yield_pa: Option<f64>, stress_pa: f64) -> Option<f64> {
+    let sy = yield_pa.filter(|y| y.is_finite() && *y > 0.0)?;
+    (stress_pa.is_finite() && stress_pa > 0.0).then(|| sy / stress_pa).filter(|v| v.is_finite() && *v > 0.0)
+}
+
 /// A zero-stress body cannot govern. Every stressed body must have a known factor.
 fn complete_safety_factor<'a>(bodies: impl IntoIterator<Item = (&'a str, f64, Option<f64>)>, warnings: &mut Vec<String>) -> Option<f64> {
     let mut minimum: Option<f64> = None;
@@ -1444,7 +1451,7 @@ fn static_body_summaries(layout: &BodyLayout, res: &fieldcraft_solver::StaticRes
                 element_count: layout.elem_ranges.get(b).map_or(0, |r| r.len()),
                 max_displacement_m: max_u,
                 max_von_mises_pa: max_vm,
-                min_safety_factor: yield_pa.and_then(|sy| (max_vm > 0.0).then(|| sy / max_vm)),
+                min_safety_factor: body_safety_factor(yield_pa, max_vm),
                 min_temperature_c: None,
                 max_temperature_c: None,
             }
