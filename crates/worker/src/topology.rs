@@ -1953,7 +1953,9 @@ pub fn solve_topology_job(
     for snap in snapshots.kept.iter().filter(|s| s.iteration < delivered) {
         let res = design_result(&mesh, &elements, &reduced, &f, &snap.rho, &snap.u, p, &stats, threads)?;
         let (snap_nodal, _) = nodal_of(&snap.rho, &snap.design, snap.beta);
-        frames.push(density_frame(&res, &snap_nodal, &format!("iter {}", snap.iteration)));
+        let mut frame = density_frame(&res, &snap_nodal, &format!("iter {}", snap.iteration));
+        frame.value = Some(snap.iteration as f64);
+        frames.push(frame);
     }
     frames.push(density_frame(&final_res, &nodal, "final"));
     surface_field.frames = frames;
@@ -2491,8 +2493,10 @@ mod tests {
             let (sf, _) = decoded(&out);
             let (last, earlier) = sf.frames.split_last().expect("frames");
             assert_eq!(last.label, "final");
+            assert_eq!((last.value, last.sample_index), (None, None));
             for f in earlier {
                 let k: usize = f.label.strip_prefix("iter ").and_then(|k| k.parse().ok()).unwrap_or_else(|| panic!("{}", f.label));
+                assert_eq!((f.value, f.sample_index), (Some(k as f64), None), "{}", f.label);
                 assert!(k < delivered, "frame {} after the delivered iteration {delivered}", f.label);
             }
             assert!(out.volume_vtu.is_some());

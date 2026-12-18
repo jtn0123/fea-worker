@@ -15,9 +15,13 @@
 //!   detected is reported in a warning. Every box face but the inlet and the outlet is a no-slip
 //!   wall, and any cells the flow may not enter are blocked with box obstacles. The inlet and the
 //!   outlet are the box faces at either end of `flow_axis`, or the box faces that named CAD faces
-//!   (`inlet_faces`, `outlet_faces`) look out of: their area-weighted normal is snapped to the
-//!   nearest box face, so an L-bend (in on `XMin`, out on `YMax`) or any other pair of distinct
-//!   box faces works; the inlet blows inward along its face's normal.
+//!   (`inlet_face_refs`/`outlet_face_refs`, body-qualified, else `inlet_faces`/`outlet_faces`)
+//!   look out of: their area-weighted normal is snapped to the nearest box face, so an L-bend
+//!   (in on `XMin`, out on `YMax`) or any other pair of distinct box faces works; the inlet blows
+//!   inward along its face's normal. A named port opens its box face only over the outline of
+//!   its faces (each face's convex hull across the box face, half a cell wider): the fluid cells
+//!   of that box face off the outline, other openings on that side, are blocked, with a
+//!   warning. Faces of one port looking out of different sides are refused.
 //! - **CHT** (`thermal_coupling`): the fluid carries heat, entering at `inlet_temp_c`; every
 //!   obstacle body with a density, a conductivity and a specific heat conducts heat and
 //!   generates its volume's share of `solid_heat_power_w`.
@@ -99,8 +103,8 @@ use fieldcraft_model::{
 };
 use fx_sim_wire::{
     FIELD_PRESSURE, FIELD_TEMPERATURE, FIELD_VELOCITY_MAG, FIELD_VELOCITY_X, FIELD_VELOCITY_Y, FIELD_VELOCITY_Z, FieldLocation, PROTOCOL_VERSION,
-    SurfaceFrame, WireAnalysisType, WireCfdConvergence, WireCfdResidual, WireCfdStopReason, WireCfdSummary, WireFlowAxis, WireFlowMode, WireGeometry,
-    WireJob, WireMaterial, WireResultSummary, WireStage, WireStreamline, WireSurfaceField, WireVolumeField, WireVolumeScalar,
+    SurfaceFrame, WireAnalysisType, WireCfdConvergence, WireCfdResidual, WireCfdStopReason, WireCfdSummary, WireFaceRef, WireFlowAxis, WireFlowMode,
+    WireGeometry, WireJob, WireMaterial, WireResultSummary, WireStage, WireStreamline, WireSurfaceField, WireVolumeField, WireVolumeScalar,
 };
 
 use crate::assembly::Assembly;
@@ -345,37 +349,69 @@ fn face_layer(grid: &Grid, face: BoxFace) -> usize {
 }
 
 /// The CAD faces of an internal study's named inlet or outlet: their area and their
-/// area-weighted centroid and outward normal.
-#[derive(Debug, Clone, Copy)]
+/// area-weighted centroid and outward normal, and each face on its own.
+#[derive(Debug, Clone)]
 struct PortFaces {
     area: f64,
     centroid: [f64; 3],
     normal: [f64; 3],
+    faces: Vec<PickedFace>,
 }
 
-/// The area, centroid and unit outward normal of the named CAD faces of `geometry` (global
-/// names, or a name of the first body's faces), or an input error naming `owner`.
-fn port_faces(asm: &Assembly<'_>, owner: &str, names: &[String]) -> Result<PortFaces, WorkerError> {
-    let g: &WireGeometry = &asm.geometry;
-    let mut ids = Vec::with_capacity(names.len());
-    for name in names {
-        let global = g.faces.iter().position(|f| f.persistent_name == *name).and_then(|i| u32::try_from(i).ok());
-        let local = || asm.face_id(&fx_sim_wire::WireFaceRef { body: 0, face: name.clone() });
-        let id = global.or_else(local).ok_or_else(|| WorkerError::UnknownFace { owner: owner.to_string(), face: name.clone() })?;
-        ids.push(id);
+/// One picked CAD face of a port: its global name (for messages), its area, its area-weighted
+/// outward normal vector (length = net projected area) and its triangles' corners.
+#[derive(Debug, Clone, Default)]
+struct PickedFace {
+    name: String,
+    area: f64,
+    vector: [f64; 3],
+    points: Vec<[f64; 3]>,
+}
+
+/// The global face indices of a port: its body-qualified `refs` when there are any, else its
+/// `names` (global names, or a name of the first body's faces); an unknown one is an input
+/// error naming `owner`.
+fn port_ids(asm: &Assembly<'_>, owner: &str, names: &[String], refs: &[WireFaceRef]) -> Result<Vec<u32>, WorkerError> {
+    if !refs.is_empty() {
+        return asm.resolve(owner, refs);
     }
+    let g: &WireGeometry = &asm.geometry;
+    names
+        .iter()
+        .map(|name| {
+            let global = g.faces.iter().position(|f| f.persistent_name == *name).and_then(|i| u32::try_from(i).ok());
+            let local = || asm.face_id(&WireFaceRef { body: 0, face: name.clone() });
+            global.or_else(local).ok_or_else(|| WorkerError::UnknownFace { owner: owner.to_string(), face: name.clone() })
+        })
+        .collect()
+}
+
+/// The area, centroid and unit outward normal of the CAD faces `ids` of the assembly's
+/// geometry, and each face's own, or an input error naming `owner`.
+fn port_faces(asm: &Assembly<'_>, owner: &str, ids: &[u32]) -> Result<PortFaces, WorkerError> {
+    let g: &WireGeometry = &asm.geometry;
+    let mut faces: Vec<PickedFace> = ids
+        .iter()
+        .map(|&id| PickedFace {
+            name: g.faces.get(id as usize).map_or_else(|| id.to_string(), |f| f.persistent_name.clone()),
+            ..PickedFace::default()
+        })
+        .collect();
     let (mut area, mut moment, mut vector) = (0.0, [0.0; 3], [0.0; 3]);
     for (tri, face) in g.triangles.iter().zip(&g.tri_face) {
-        if !ids.contains(face) {
+        let Some(picked) = ids.iter().position(|id| id == face).and_then(|k| faces.get_mut(k)) else {
             continue;
-        }
+        };
         let [a, b, c] = tri.map(|v| g.positions_m.get(v as usize).copied().unwrap_or([0.0; 3]));
         let n = cross(sub(b, a), sub(c, a));
         let da = 0.5 * norm(n);
         area += da;
+        picked.area += da;
+        picked.points.extend([a, b, c]);
         for k in 0..3 {
             moment[k] += da * (a[k] + b[k] + c[k]) / 3.0;
             vector[k] += 0.5 * n[k];
+            picked.vector[k] += 0.5 * n[k];
         }
     }
     let length = norm(vector);
@@ -386,7 +422,7 @@ fn port_faces(asm: &Assembly<'_>, owner: &str, names: &[String]) -> Result<PortF
             "Name the flat end faces the flow enters or leaves by.",
         ));
     }
-    Ok(PortFaces { area, centroid: moment.map(|m| m / area), normal: vector.map(|v| v / length) })
+    Ok(PortFaces { area, centroid: moment.map(|m| m / area), normal: vector.map(|v| v / length), faces })
 }
 
 /// The box face a port's outward normal looks out of (its largest component's axis and sign).
@@ -395,52 +431,148 @@ fn snap(normal: [f64; 3]) -> BoxFace {
     BoxFace::of(axis, normal[axis] > 0.0)
 }
 
-/// An internal study's inlet and outlet box faces from its named faces (the ends of the flow
-/// axis for a list left empty), and the inlet's equivalent diameter `2 √(A / π)` when it is
-/// named. External studies ignore the names with a warning.
-fn ports(
-    job: &WireJob,
-    asm: &Assembly<'_>,
-    p: &mut CfdParams,
-    bounds: [[f64; 3]; 2],
-    warnings: &mut Vec<String>,
-) -> Result<Option<f64>, WorkerError> {
-    let (inlet_faces, outlet_faces) = match &job.analysis {
-        WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } => (inlet_faces, outlet_faces),
-        _ => return Ok(None),
+/// A named port's extent on its box face: the convex outline of each picked CAD face projected
+/// on the face's plane, in the face's two transverse coordinates ([`transverse`]). The flow
+/// crosses the box face only at the cells whose centres lie within half a cell of an outline.
+#[derive(Debug, Clone)]
+struct PortMask {
+    /// `"inlet"` or `"outlet"`, for messages.
+    what: &'static str,
+    face: BoxFace,
+    outlines: Vec<Vec<[f64; 2]>>,
+}
+
+impl PortMask {
+    fn new(what: &'static str, face: BoxFace, port: &PortFaces) -> PortMask {
+        let [u, v] = transverse(face.axis());
+        let outlines = port
+            .faces
+            .iter()
+            .filter(|f| f.area > 0.0)
+            .map(|f| convex_hull(f.points.iter().map(|p| [p[u], p[v]]).collect()))
+            .filter(|h| !h.is_empty())
+            .collect();
+        PortMask { what, face, outlines }
+    }
+
+    /// Whether the point `x` lies within `tolerance` of one of the outlines, across the face.
+    fn covers(&self, x: [f64; 3], tolerance: f64) -> bool {
+        let [u, v] = transverse(self.face.axis());
+        self.outlines.iter().any(|h| within_outline(h, [x[u], x[v]], tolerance))
+    }
+}
+
+/// An internal study's named ports: the inlet's equivalent diameter (when it is named) and
+/// the extent of each named port on its box face.
+#[derive(Debug, Clone, Default)]
+struct Ports {
+    inlet_diameter: Option<f64>,
+    masks: Vec<PortMask>,
+}
+
+/// `(b − a) × (c − a)` in the plane.
+fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// The convex hull of `points` counter-clockwise without collinear corners (Andrew's monotone
+/// chain): a point or a segment for degenerate input, empty for none (non-finite points are
+/// dropped).
+fn convex_hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    points.retain(|p| p.iter().all(|c| c.is_finite()));
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    points.dedup();
+    if points.len() < 3 {
+        return points;
+    }
+    let half = |ordered: &mut dyn Iterator<Item = [f64; 2]>| {
+        let mut chain: Vec<[f64; 2]> = Vec::new();
+        for p in ordered {
+            while let &[.., a, b] = chain.as_slice() {
+                if cross2(a, b, p) > 0.0 {
+                    break;
+                }
+                chain.pop();
+            }
+            chain.push(p);
+        }
+        chain.pop();
+        chain
     };
-    if inlet_faces.is_empty() && outlet_faces.is_empty() {
-        return Ok(None);
-    }
-    if p.mode == WireFlowMode::External {
-        warnings.push("Named inlet and outlet faces act in an internal flow only; the wind tunnel takes its inlet from the flow axis".to_string());
-        return Ok(None);
-    }
-    // A port off the bodies' bounding box (more than 5 % of the box inside it) still opens the
-    // whole box face its normal looks out of.
+    let mut hull = half(&mut points.iter().copied());
+    hull.extend(half(&mut points.iter().rev().copied()));
+    hull
+}
+
+/// Distance from `q` to the segment `[a, b]` in the plane.
+fn segment_distance(a: [f64; 2], b: [f64; 2], q: [f64; 2]) -> f64 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let len2 = d[0] * d[0] + d[1] * d[1];
+    let t = if len2 > 0.0 { (((q[0] - a[0]) * d[0] + (q[1] - a[1]) * d[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    let (x, y) = (a[0] + t * d[0] - q[0], a[1] + t * d[1] - q[1]);
+    (x * x + y * y).sqrt()
+}
+
+/// Whether `q` lies inside the counter-clockwise convex `hull` or within `tolerance` of its
+/// boundary (for a point or a segment, within `tolerance` of it).
+fn within_outline(hull: &[[f64; 2]], q: [f64; 2], tolerance: f64) -> bool {
+    let edges = || hull.iter().zip(hull.iter().cycle().skip(1));
+    let inside = hull.len() >= 3 && edges().all(|(&a, &b)| cross2(a, b, q) >= 0.0);
+    let near = match hull {
+        [] => false,
+        [a] => segment_distance(*a, *a, q) <= tolerance,
+        _ => edges().any(|(&a, &b)| segment_distance(a, b, q) <= tolerance),
+    };
+    inside || near
+}
+
+/// An internal study's inlet and outlet box faces from its named faces (the ends of the flow
+/// axis for a port left unnamed), the inlet's equivalent diameter `2 √(A / π)` when it is
+/// named, and each named port's extent on its box face. A port's faces are its body-qualified
+/// refs when there are any, else its names. External studies ignore the names with a warning.
+fn ports(job: &WireJob, asm: &Assembly<'_>, p: &mut CfdParams, bounds: [[f64; 3]; 2], warnings: &mut Vec<String>) -> Result<Ports, WorkerError> {
+    let (inlet_ids, outlet_ids) = match &job.analysis {
+        WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, inlet_face_refs, outlet_face_refs, .. } => {
+            let named = !(inlet_faces.is_empty() && outlet_faces.is_empty() && inlet_face_refs.is_empty() && outlet_face_refs.is_empty());
+            if named && p.mode == WireFlowMode::External {
+                warnings.push(
+                    "Named inlet and outlet faces act in an internal flow only; the wind tunnel takes its inlet from the flow axis".to_string(),
+                );
+                return Ok(Ports::default());
+            }
+            (port_ids(asm, "CFD inlet", inlet_faces, inlet_face_refs)?, port_ids(asm, "CFD outlet", outlet_faces, outlet_face_refs)?)
+        }
+        _ => return Ok(Ports::default()),
+    };
+    // A port off the bodies' bounding box (more than 5 % of the box inside it) opens the box
+    // face its normal looks out of, over its outline there.
     let [lo, hi] = bounds;
     let mut off_box = |what: &str, port: &PortFaces, face: BoxFace| {
         let a = face.axis();
         let plane = if face.is_max() { hi[a] } else { lo[a] };
         if (port.centroid[a] - plane).abs() > 0.05 * (hi[a] - lo[a]) {
             warnings.push(format!(
-                "The {what} faces lie inside the parts' bounding box; the flow {}s through the whole box face {}",
+                "The {what} faces lie inside the parts' bounding box; the flow {}s through the box face {} over their outline",
                 if what == "inlet" { "enter" } else { "leave" },
                 face.name()
             ));
         }
     };
-    let mut diameter = None;
-    if !inlet_faces.is_empty() {
-        let port = port_faces(asm, "CFD inlet", inlet_faces)?;
+    let mut out = Ports::default();
+    if !inlet_ids.is_empty() {
+        let port = port_faces(asm, "CFD inlet", &inlet_ids)?;
         p.inlet = snap(port.normal);
+        one_side("inlet", &port, p.inlet)?;
         off_box("inlet", &port, p.inlet);
-        diameter = Some(2.0 * (port.area / std::f64::consts::PI).sqrt());
+        out.inlet_diameter = Some(2.0 * (port.area / std::f64::consts::PI).sqrt());
+        out.masks.push(PortMask::new("inlet", p.inlet, &port));
     }
-    if !outlet_faces.is_empty() {
-        let port = port_faces(asm, "CFD outlet", outlet_faces)?;
+    if !outlet_ids.is_empty() {
+        let port = port_faces(asm, "CFD outlet", &outlet_ids)?;
         p.outlet = snap(port.normal);
+        one_side("outlet", &port, p.outlet)?;
         off_box("outlet", &port, p.outlet);
+        out.masks.push(PortMask::new("outlet", p.outlet, &port));
     }
     if p.inlet == p.outlet {
         return Err(WorkerError::invalid_hint(
@@ -449,7 +581,66 @@ fn ports(
             "Name inlet and outlet faces that look out of different sides of the part.",
         ));
     }
-    Ok(diameter)
+    Ok(out)
+}
+
+/// Every face of a port that faces a side at all (a net outward normal above 10⁻⁹ of its area)
+/// looks out of the port's box face `side`; a port spread over two sides is an input error.
+fn one_side(what: &str, port: &PortFaces, side: BoxFace) -> Result<(), WorkerError> {
+    for f in &port.faces {
+        let length = norm(f.vector);
+        if f.area > 0.0 && length > 1e-9 * f.area && snap(f.vector) != side {
+            return Err(WorkerError::invalid_hint(
+                Some(if what == "inlet" { "CFD inlet" } else { "CFD outlet" }),
+                format!(
+                    "the {what} face '{}' looks out of the box face {}, not {} like the rest of the {what}",
+                    f.name,
+                    snap(f.vector).name(),
+                    side.name()
+                ),
+                "Name only faces on one side of the part for each opening.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Close the fluid cells of each named port's box face that lie off the port's outline (other
+/// openings on that side), turning them into blocked cells; a port with no fluid cell left is
+/// an input error.
+fn mask_ports(grid: &Grid, masks: &[PortMask], fluid: &mut [bool], blocked: &mut [bool], warnings: &mut Vec<String>) -> Result<(), WorkerError> {
+    let tolerance = 0.5 * grid.spacing;
+    for mask in masks {
+        let (mut open, mut closed) = (0usize, 0usize);
+        for c in (0..grid.len()).filter(|c| on_face(grid, *c, mask.face)) {
+            let (Some(f), Some(b)) = (fluid.get_mut(c), blocked.get_mut(c)) else { continue };
+            if !*f {
+                continue;
+            }
+            if mask.covers(grid.centre(c), tolerance) {
+                open += 1;
+            } else {
+                (*f, *b) = (false, true);
+                closed += 1;
+            }
+        }
+        if open == 0 {
+            return Err(WorkerError::invalid_hint(
+                Some(if mask.what == "inlet" { "CFD inlet" } else { "CFD outlet" }),
+                format!("the {} faces cover no fluid cell of the box face {}", mask.what, mask.face.name()),
+                "Name the end faces of the passage, or give a smaller cell size.",
+            ));
+        }
+        if closed > 0 {
+            warnings.push(format!(
+                "The flow {}s only through the named {} faces: {closed} other fluid cells on the box face {} are closed",
+                if mask.what == "inlet" { "enter" } else { "leave" },
+                mask.what,
+                mask.face.name()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One CAD body as the lattice sees it.
@@ -953,10 +1144,10 @@ fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOu
     let mesh_start = Instant::now();
     progress(WireStage::Meshing, "Voxelising the bodies", 0.12);
     let (bodies, lo, hi) = bodies(&asm)?;
-    let inlet_diameter = ports(job, &asm, &mut p, [lo, hi], &mut warnings)?;
-    let (plan, length) = plan_grid(&p, lo, hi, inlet_diameter)?;
+    let named = ports(job, &asm, &mut p, [lo, hi], &mut warnings)?;
+    let (plan, length) = plan_grid(&p, lo, hi, named.inlet_diameter)?;
     let lattice = choose_lattice(&p, plan.spacing, &mut warnings)?;
-    let built = build_model(&p, &plan, bodies, length, &lattice, crate::job_threads(job), &mut warnings)?;
+    let built = build_model(&p, &plan, bodies, &named.masks, length, &lattice, crate::job_threads(job), &mut warnings)?;
     let mesh_elapsed_ms = mesh_start.elapsed().as_millis() as u64;
 
     progress(WireStage::Solving, "Solving the flow (lattice Boltzmann)", FLOW_PROGRESS_LO);
@@ -1060,11 +1251,14 @@ fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOu
     Ok((SolveOutput { summary, surface_field, volume_vtu, volume_field: Some(volume_field) }, cht_out))
 }
 
-/// Voxelise the bodies, decide the layout and build the FieldCraft model and its obstacles.
+/// Voxelise the bodies, decide the layout, close the port faces' cells off the named ports
+/// (`masks`) and build the FieldCraft model and its obstacles.
+#[allow(clippy::too_many_arguments)]
 fn build_model(
     p: &CfdParams,
     plan: &Plan,
     bodies: Vec<Body<'_>>,
+    masks: &[PortMask],
     length: f64,
     lattice: &Lattice,
     threads: usize,
@@ -1100,7 +1294,7 @@ fn build_model(
 
     // The layout, the cells the flow may not enter (besides the CAD obstacles) and the fluid.
     let outside: Vec<bool> = inside.iter().map(|i| !i).collect();
-    let (layout, blocked, fluid) = match p.mode {
+    let (layout, mut blocked, mut fluid) = match p.mode {
         WireFlowMode::External => (Layout::External, vec![false; n], outside),
         WireFlowMode::Internal => {
             let exterior = flood(&grid, &outside, (0..n).filter(|c| on_wall(&grid, *c, p)));
@@ -1120,6 +1314,7 @@ fn build_model(
     if !fluid.iter().any(|f| *f) {
         return Err(WorkerError::invalid_hint(Some(OWNER), "the flow has no fluid cells", "Give a smaller cell size."));
     }
+    mask_ports(&grid, masks, &mut fluid, &mut blocked, warnings)?;
     let from_inlet = flood(&grid, &fluid, (0..n).filter(|c| on_face(&grid, *c, p.inlet)));
     if !(0..n).any(|c| from_inlet[c] && on_face(&grid, c, p.outlet)) {
         return Err(WorkerError::invalid_hint(
@@ -1764,7 +1959,14 @@ fn surface_field(
         tri_face,
         face_names,
         element_edges: Vec::new(),
-        frames: vec![SurfaceFrame { label, displacements_m: vec![[0.0; 3]; positions.len()], max_displacement_m: 0.0, fields }],
+        frames: vec![SurfaceFrame {
+            label,
+            displacements_m: vec![[0.0; 3]; positions.len()],
+            max_displacement_m: 0.0,
+            fields,
+            value: None,
+            sample_index: None,
+        }],
     })
 }
 
@@ -2023,6 +2225,8 @@ fn air_flow(mode: WireFlowMode, velocity: f64, cell_size_m: f64, max_steps: u32,
         turbulence: false,
         inlet_faces: Vec::new(),
         outlet_faces: Vec::new(),
+        inlet_face_refs: Vec::new(),
+        outlet_face_refs: Vec::new(),
     }
 }
 
@@ -2801,7 +3005,8 @@ mod tests {
         let d = ports(&job, &asm, &mut p, [[0.0; 3], [0.04, 0.04, 0.01]], &mut warnings).unwrap();
         assert_eq!((p.inlet, p.outlet), (BoxFace::XMin, BoxFace::YMax));
         assert_eq!(p.inlet_dir(), [1.0, 0.0, 0.0]);
-        let d = d.unwrap();
+        assert_eq!(d.masks.iter().map(|m| (m.what, m.face)).collect::<Vec<_>>(), [("inlet", BoxFace::XMin), ("outlet", BoxFace::YMax)]);
+        let d = d.inlet_diameter.unwrap();
         assert!((d - 2.0 * (1e-4 / std::f64::consts::PI).sqrt()).abs() < 1e-12, "{d}");
         assert!(warnings.is_empty(), "{warnings:?}");
 
@@ -2883,6 +3088,7 @@ mod tests {
         let mut warnings = Vec::new();
         let bounds = [[0.0; 3], [0.04, 0.04, 0.01]];
         let d = ports(&job, &asm, &mut p, bounds, &mut warnings).unwrap();
+        let d = d.inlet_diameter;
         let (plan, _) = plan_grid(&p, bounds[0], bounds[1], d).unwrap();
         let nu = p.kinematic_viscosity();
         let cell_re = p.velocity * plan.spacing / nu;
@@ -2947,9 +3153,143 @@ mod tests {
         let asm = Assembly::new(&external);
         let mut p = CfdParams::of(&external).unwrap();
         let mut warnings = Vec::new();
-        assert!(ports(&external, &asm, &mut p, [[0.0; 3], [0.02; 3]], &mut warnings).unwrap().is_none());
+        let named = ports(&external, &asm, &mut p, [[0.0; 3], [0.02; 3]], &mut warnings).unwrap();
+        assert!(named.inlet_diameter.is_none() && named.masks.is_empty());
         assert_eq!(p.inlet, BoxFace::XMin);
         assert_eq!(warnings.len(), 1);
+    }
+
+    /// A 40 × 10 × 10 mm block (a straight passage along X) as body `id`, its corner at `at_mm`.
+    fn passage(id: &str, at_mm: [f64; 3]) -> WireBody {
+        WireBody {
+            id: id.into(),
+            geometry: translate_geometry(build_box_geometry_mm(40.0, 10.0, 10.0), at_mm.map(|v| v * 1e-3)),
+            material: aluminium(),
+            mesh: None,
+            shell: None,
+        }
+    }
+
+    fn set_ports(job: &mut WireJob, inlet: Vec<WireFaceRef>, outlet: Vec<WireFaceRef>) {
+        if let WireAnalysisType::CfdFlow { inlet_face_refs, outlet_face_refs, .. } = &mut job.analysis {
+            (*inlet_face_refs, *outlet_face_refs) = (inlet, outlet);
+        }
+    }
+
+    fn face(body: u32, name: &str) -> WireFaceRef {
+        WireFaceRef { body, face: name.into() }
+    }
+
+    /// Audit C2: two copies of one block, the second turned 180° about Z, share the local face
+    /// names. A port picked on the second copy keeps its body: its `X_MIN` looks out of the
+    /// box's +X side, where the first copy's `X_MIN` looks out of −X.
+    #[test]
+    fn body_qualified_ports_keep_their_body() {
+        let mut turned = passage("Turned", [0.0; 3]);
+        // (x, y, z) → (40 mm − x, 30 mm − y, z): a half turn about Z, beside the first copy.
+        for v in &mut turned.geometry.positions_m {
+            *v = [0.04 - v[0], 0.03 - v[1], v[2]];
+        }
+        let mut job = duct_job();
+        job.bodies = vec![passage("Upright", [0.0; 3]), turned];
+        let bounds = [[0.0; 3], [0.04, 0.03, 0.01]];
+        let sides = |job: &WireJob| {
+            let asm = Assembly::new(job);
+            let mut p = CfdParams::of(job).unwrap();
+            ports(job, &asm, &mut p, bounds, &mut Vec::new()).map(|_| (p.inlet, p.outlet))
+        };
+        set_ports(&mut job, vec![face(1, "X_MIN")], vec![face(1, "X_MAX")]);
+        assert_eq!(sides(&job).unwrap(), (BoxFace::XMax, BoxFace::XMin));
+        set_ports(&mut job, vec![face(0, "X_MIN")], vec![face(0, "X_MAX")]);
+        assert_eq!(sides(&job).unwrap(), (BoxFace::XMin, BoxFace::XMax));
+        // The refs replace the plain names, which resolve on body 0.
+        if let WireAnalysisType::CfdFlow { inlet_faces, outlet_faces, .. } = &mut job.analysis {
+            (*inlet_faces, *outlet_faces) = (vec!["X_MIN".into()], vec!["X_MAX".into()]);
+        }
+        set_ports(&mut job, Vec::new(), Vec::new());
+        assert_eq!(sides(&job).unwrap(), (BoxFace::XMin, BoxFace::XMax));
+        set_ports(&mut job, vec![face(1, "X_MIN")], vec![face(1, "X_MAX")]);
+        assert_eq!(sides(&job).unwrap(), (BoxFace::XMax, BoxFace::XMin));
+        // A ref to a missing face or body names it.
+        for bad in [face(1, "NOPE"), face(5, "X_MIN")] {
+            set_ports(&mut job, vec![bad], Vec::new());
+            match sides(&job) {
+                Err(WorkerError::UnknownFace { owner, .. }) => assert_eq!(owner, "CFD inlet"),
+                other => panic!("expected an unknown face, got {other:?}"),
+            }
+        }
+    }
+
+    /// Audit B6: two parallel passages open on the same X_MIN end plane; the inlet names only
+    /// the first one's end. The second's inlet-layer cells (5 × 5 at 2 mm) are closed, so the
+    /// fluid is the two passages' 2 × 20 × 5 × 5 cells less those 25, and the second passage,
+    /// open only at the outlet, carries no through-flow.
+    #[test]
+    fn a_named_inlet_opens_only_its_own_passage() {
+        let mut job = duct_job();
+        job.bodies = vec![passage("Open", [0.0; 3]), passage("Shut", [0.0, 20.0, 0.0])];
+        if let WireAnalysisType::CfdFlow { cell_size_m, max_steps, .. } = &mut job.analysis {
+            (*cell_size_m, *max_steps) = (0.002, 800);
+        }
+        set_ports(&mut job, vec![face(0, "X_MIN")], Vec::new());
+        let out = solve(&job).unwrap();
+        let c = out.summary.cfd.as_ref().unwrap();
+        assert_eq!(c.grid_dims, [20, 15, 5]);
+        assert_eq!(c.fluid_cells, 2 * 20 * 5 * 5 - 5 * 5);
+        assert!(
+            out.summary.warnings.iter().any(|w| w.contains("25 other fluid cells on the box face x_min are closed")),
+            "{:?}",
+            out.summary.warnings
+        );
+        // Mean speed over each passage's middle (y 2.5–7.5 mm and 22.5–27.5 mm).
+        let speeds = |out: &SolveOutput| {
+            let volume = WireVolumeField::from_bytes(&out.volume_field.as_ref().unwrap().to_bytes().unwrap()).unwrap();
+            let speed = volume.field(FIELD_VELOCITY_MAG).unwrap();
+            let mean_in = |lo: f32, hi: f32| {
+                let v: Vec<f64> =
+                    volume.positions_m.iter().zip(&speed.values).filter(|(x, _)| x[1] > lo && x[1] < hi).map(|(_, s)| f64::from(*s)).collect();
+                assert!(!v.is_empty());
+                v.iter().sum::<f64>() / v.len() as f64
+            };
+            (mean_in(0.0025, 0.0075), mean_in(0.0225, 0.0275))
+        };
+        let (open, shut) = speeds(&out);
+        assert!(open > 0.5 * DUCT_VELOCITY && shut < 0.05 * open, "open {open}, shut {shut}");
+        // Naming both ends opens both passages over the whole end plane again, and the two
+        // mirror-image passages carry the same flow.
+        set_ports(&mut job, vec![face(0, "X_MIN"), face(1, "X_MIN")], Vec::new());
+        let out = solve(&job).unwrap();
+        assert_eq!(out.summary.cfd.as_ref().unwrap().fluid_cells, 2 * 20 * 5 * 5);
+        assert!(!out.summary.warnings.iter().any(|w| w.contains("are closed")), "{:?}", out.summary.warnings);
+        let (first, second) = speeds(&out);
+        assert!(first > 0.5 * DUCT_VELOCITY && (second / first - 1.0).abs() < 0.05, "first {first}, second {second}");
+    }
+
+    /// A port spread over two sides of the box is refused rather than snapped to one of them.
+    #[test]
+    fn a_port_over_two_sides_is_refused() {
+        let mut job = duct_job();
+        job.bodies = vec![passage("Open", [0.0; 3]), passage("Shut", [0.0, 20.0, 0.0])];
+        // X_MIN is 100 mm² facing −X, Y_MIN 400 mm² facing −Y: together they snap to −Y.
+        set_ports(&mut job, vec![face(0, "X_MIN"), face(0, "Y_MIN")], Vec::new());
+        assert_invalid(&job, "looks out of the box face x_min, not y_min");
+    }
+
+    #[test]
+    fn port_outlines_are_convex_hulls_with_a_tolerance() {
+        // A square with an interior point and a point on an edge keeps its four corners.
+        let hull = convex_hull(vec![[0.0, 0.0], [1.0, 0.0], [0.5, 0.0], [1.0, 1.0], [0.5, 0.5], [0.0, 1.0], [f64::NAN, 0.0]]);
+        assert_eq!(hull, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        assert!(within_outline(&hull, [0.5, 0.5], 0.0));
+        assert!(within_outline(&hull, [1.05, 0.5], 0.1) && !within_outline(&hull, [1.2, 0.5], 0.1));
+        // An annulus's outline covers its hole: a tube end opens its bore.
+        let ring: Vec<[f64; 2]> = (0..32).map(|k| f64::from(k) * std::f64::consts::TAU / 32.0).map(|t| [t.cos(), t.sin()]).collect();
+        assert!(within_outline(&convex_hull(ring), [0.0, 0.0], 0.0));
+        // Collinear points give a segment, one point a point; both cover only their neighbourhood.
+        let segment = convex_hull(vec![[0.0, 0.0], [2.0, 0.0], [1.0, 0.0]]);
+        assert_eq!(segment, [[0.0, 0.0], [2.0, 0.0]]);
+        assert!(within_outline(&segment, [1.0, 0.05], 0.1) && !within_outline(&segment, [1.0, 0.5], 0.1));
+        assert!(within_outline(&[[1.0, 1.0]], [1.0, 1.05], 0.1) && !within_outline(&[], [0.0, 0.0], 1.0));
     }
 
     #[test]
@@ -2961,7 +3301,7 @@ mod tests {
         let (plan, length) = plan_grid(&p, lo, hi, None).unwrap();
         let mut warnings = Vec::new();
         let lattice = choose_lattice(&p, plan.spacing, &mut warnings).unwrap();
-        let built = build_model(&p, &plan, b, length, &lattice, 1, &mut warnings).unwrap();
+        let built = build_model(&p, &plan, b, &[], length, &lattice, 1, &mut warnings).unwrap();
         // LBM model runs isothermally while conducting solid body metadata is retained for FVM CHT.
         assert_eq!(built.conducting.len(), 1);
         assert_eq!(built.conducting_bodies.len(), 1);

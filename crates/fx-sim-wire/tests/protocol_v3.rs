@@ -603,8 +603,13 @@ fn phase_3a_modal_job_and_summary_round_trip() {
 /// The multi-frame accessor returns every mode frame and `None` past the end.
 #[test]
 fn surface_field_frame_accessor_indexes_modal_frames() {
-    let frame =
-        |label: &str| SurfaceFrame { label: label.into(), displacements_m: vec![[0.0, 0.0, 1.0]], max_displacement_m: 1.0, fields: Vec::new() };
+    let frame = |label: &str| SurfaceFrame {
+        label: label.into(),
+        displacements_m: vec![[0.0, 0.0, 1.0]],
+        max_displacement_m: 1.0,
+        fields: Vec::new(),
+        ..SurfaceFrame::default()
+    };
     let field = WireSurfaceField {
         positions_m: vec![[0.0; 3]],
         tri_indices: Vec::new(),
@@ -880,6 +885,9 @@ fn phase_4c_transient_thermal_and_harmonic_round_trip() {
             WireTimeTempPoint { time_s: 0.0, min_temperature_c: 100.0, max_temperature_c: 100.0 },
             WireTimeTempPoint { time_s: 2.0, min_temperature_c: 98.6, max_temperature_c: 98.7 },
         ],
+        actual_dt_s: None,
+        overall_min_temperature_c: None,
+        overall_max_temperature_c: None,
     });
     summary.harmonic = Some(WireHarmonicSummary {
         start_hz: 170.0,
@@ -1246,6 +1254,8 @@ fn phase_5a_cfd_flow_and_summary_round_trip() {
             turbulence: false,
             inlet_faces: Vec::new(),
             outlet_faces: Vec::new(),
+            inlet_face_refs: Vec::new(),
+            outlet_face_refs: Vec::new(),
         }
     );
     assert!(cfd.is_cfd() && !cfd.uses_structural() && !cfd.is_thermal());
@@ -1406,4 +1416,76 @@ fn phase_6_polish_topology_and_cfd_faces_round_trip() {
     let text = serde_json::to_string(&bend).expect("serializes");
     assert!(text.contains("\"inlet_faces\":[\"X_MIN\"]") && text.contains("\"outlet_faces\":[\"Y_MAX\"]"), "{text}");
     assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).expect("parses"), bend);
+}
+
+/// Audit fixes D1, F1, H1 and C2: every addition is optional, left out when empty and read back
+/// as empty from older JSON, so older results and requests stay byte-identical.
+#[test]
+fn audit_transient_extrema_body_references_and_port_refs_round_trip() {
+    // F1: the final range stays distinct from the all-time range; requested vs actual step.
+    let cooling = WireTransientThermalSummary {
+        end_time_s: 120.0,
+        dt_s: 35.0,
+        initial_temp_c: 100.0,
+        step_count: 4,
+        min_temperature_c: 46.0,
+        max_temperature_c: 46.36,
+        history: vec![
+            WireTimeTempPoint { time_s: 0.0, min_temperature_c: 100.0, max_temperature_c: 100.0 },
+            WireTimeTempPoint { time_s: 120.0, min_temperature_c: 46.0, max_temperature_c: 46.36 },
+        ],
+        actual_dt_s: Some(30.0),
+        overall_min_temperature_c: Some(46.0),
+        overall_max_temperature_c: Some(100.0),
+    };
+    let v = serde_json::to_value(&cooling).expect("transient");
+    assert_eq!((v["dt_s"].as_f64(), v["actual_dt_s"].as_f64()), (Some(35.0), Some(30.0)));
+    assert_eq!((v["max_temperature_c"].as_f64(), v["overall_max_temperature_c"].as_f64()), (Some(46.36), Some(100.0)));
+    assert_eq!(serde_json::from_value::<WireTransientThermalSummary>(v).expect("parses"), cooling);
+    let older = WireTransientThermalSummary { actual_dt_s: None, overall_min_temperature_c: None, overall_max_temperature_c: None, ..cooling };
+    let text = serde_json::to_string(&older).expect("older");
+    assert!(!text.contains("actual_dt_s") && !text.contains("overall_"), "{text}");
+    assert_eq!(serde_json::from_str::<WireTransientThermalSummary>(&text).expect("older parses"), older);
+
+    // H1: the study's reference is the fallback; each body's effective value is listed.
+    let thermal = WireThermalSummary {
+        min_temperature_c: 35.0,
+        max_temperature_c: 35.0,
+        max_heat_flux_w_m2: 0.0,
+        total_heat_in_w: 0.0,
+        total_heat_out_w: 0.0,
+        heat_balance_error_rel: 0.0,
+        reference_temp_c: Some(35.0),
+        body_reference_temps_c: vec![-10.0, 35.0],
+    };
+    let v = serde_json::to_value(&thermal).expect("thermal");
+    assert_eq!(v["body_reference_temps_c"], serde_json::json!([-10.0, 35.0]));
+    assert_eq!(serde_json::from_value::<WireThermalSummary>(v).expect("parses"), thermal);
+    let steady = WireThermalSummary { reference_temp_c: None, body_reference_temps_c: Vec::new(), ..thermal };
+    let text = serde_json::to_string(&steady).expect("steady");
+    assert!(!text.contains("reference"), "{text}");
+    assert_eq!(serde_json::from_str::<WireThermalSummary>(&text).expect("steady parses"), steady);
+
+    // C2: body-qualified ports sit beside the plain names and are left out when empty.
+    let ports: WireAnalysisType = serde_json::from_value(serde_json::json!({
+        "kind": "cfd_flow",
+        "mode": "internal",
+        "inlet_face_refs": [{ "body": 1, "face": "X_MIN" }],
+        "outlet_face_refs": [{ "body": 0, "face": "X_MIN" }]
+    }))
+    .expect("qualified ports");
+    let WireAnalysisType::CfdFlow { inlet_faces, inlet_face_refs, outlet_face_refs, .. } = ports.clone() else {
+        panic!("not a CFD study");
+    };
+    assert!(inlet_faces.is_empty());
+    assert_eq!(inlet_face_refs, vec![WireFaceRef { body: 1, face: "X_MIN".into() }]);
+    assert_eq!(outlet_face_refs, vec![WireFaceRef { body: 0, face: "X_MIN".into() }]);
+    let text = serde_json::to_string(&ports).expect("serializes");
+    assert!(text.contains(r#""inlet_face_refs":[{"body":1,"face":"X_MIN"}]"#), "{text}");
+    assert_eq!(serde_json::from_str::<WireAnalysisType>(&text).expect("parses"), ports);
+    let bare = serde_json::to_string(&serde_json::from_value::<WireAnalysisType>(serde_json::json!({ "kind": "cfd_flow" })).expect("bare"))
+        .expect("bare serializes");
+    assert!(!bare.contains("face_refs"), "{bare}");
+    // A job still refuses a misspelt port field.
+    assert!(serde_json::from_value::<WireAnalysisType>(serde_json::json!({ "kind": "cfd_flow", "inlet_refs": [] })).is_err());
 }

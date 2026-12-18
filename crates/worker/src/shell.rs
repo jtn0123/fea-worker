@@ -1048,6 +1048,8 @@ fn solve_static_shell(job: &WireJob, sh: &WireShellSection, built: ShellModel, p
             scalar_field("disp_y", "m", FieldLocation::Node, comp(1)),
             scalar_field("disp_z", "m", FieldLocation::Node, comp(2)),
         ],
+        value: None,
+        sample_index: None,
     };
     let mut summary = base_summary(job, sh, &mesh, &res.stats, warnings, mesh_elapsed_ms, solve_elapsed_ms);
     summary.max_displacement_m = max_displacement_m;

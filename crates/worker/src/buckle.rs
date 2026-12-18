@@ -124,7 +124,8 @@ pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSin
     }
 
     progress(WireStage::RecoveringStress, "Normalizing buckling mode shapes", 0.85);
-    let ModeShapes { surface_field, volume_vtu, max_displacement_m } = mode_shapes(job, &qmesh, &layout, &res.nodes, &res.modes, buckle_label)?;
+    let ModeShapes { surface_field, volume_vtu, max_displacement_m } =
+        mode_shapes(job, &qmesh, &layout, &res.nodes, &res.modes, buckle_label, |m| m.eigenvalue)?;
 
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
@@ -450,6 +451,7 @@ mod tests {
         for (k, m) in b.modes.iter().enumerate() {
             let frame = field.frame(k).expect("mode frame");
             assert_eq!(frame.label, format!("Mode {} (BLF {:.3})", k + 1, m.load_factor));
+            assert_eq!((frame.value, frame.sample_index), (Some(m.load_factor), Some(k as u32)));
             assert_eq!(frame.max_displacement_m, 1.0);
             let names: Vec<&str> = frame.fields.iter().map(|f| f.name.as_str()).collect();
             assert_eq!(names, ["disp_mag", "disp_x", "disp_y", "disp_z"]);

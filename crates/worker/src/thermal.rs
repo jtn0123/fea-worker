@@ -418,7 +418,31 @@ fn thermal_summary(heat: &HeatResult, nodal: &NodalHeat, reference_temp_c: Optio
         total_heat_out_w,
         heat_balance_error_rel: (heat.applied_total + heat.reaction_total).abs() / scale,
         reference_temp_c,
+        body_reference_temps_c: Vec::new(),
     }
+}
+
+/// The stress-free temperature each body of a thermal stress study uses (°C), in body order: its
+/// material's own reference when set, otherwise the study's `reference_temp_c` (as
+/// [`fieldcraft_thermal`] gives FieldCraft), with a warning for each material that overrides a
+/// different study value.
+fn body_reference_temps(materials: &[WireMaterial], reference_temp_c: f64, warnings: &mut Vec<String>) -> Vec<f64> {
+    let mut warned = std::collections::BTreeSet::new();
+    materials
+        .iter()
+        .map(|m| match m.reference_temp_c {
+            Some(own) => {
+                if own != reference_temp_c && warned.insert(m.name.clone()) {
+                    warnings.push(format!(
+                        "Material '{}' sets its own stress-free temperature of {own} °C, which replaces the study's {reference_temp_c} °C for the parts made of it",
+                        m.name
+                    ));
+                }
+                own
+            }
+            None => reference_temp_c,
+        })
+        .collect()
 }
 
 /// The five thermal node fields of the surface vertices, in wire order.
@@ -475,6 +499,8 @@ pub fn solve_thermal_job(job: &WireJob, prepared: Prepared, progress: ProgressSi
         displacements_m: vec![[0.0; 3]; surface.mesh_node.len()],
         max_displacement_m: 0.0,
         fields: thermal_fields(&surface, &nodal),
+        value: None,
+        sample_index: None,
     };
     let surface_field = surface.into_field(&layout.faces, vec![frame]);
     let volume_vtu = if job.export_volume_vtu {
@@ -570,7 +596,9 @@ pub fn solve_thermal_stress_job(
     let scale = vec3_norm(res.applied_total).max(vec3_norm(res.reaction_total)).max(MIN_FORCE_SCALE_N);
     summary.equilibrium_error_rel = imbalance / scale;
     summary.dof_count = summary.dof_count.max(heat.stats.dofs);
-    summary.thermal = Some(thermal_summary(&heat, &nodal, Some(reference_temp_c)));
+    let mut thermal = thermal_summary(&heat, &nodal, Some(reference_temp_c));
+    thermal.body_reference_temps_c = body_reference_temps(&layout.materials, reference_temp_c, &mut summary.warnings);
+    summary.thermal = Some(thermal);
     add_body_temperatures(&mut summary.body_summaries, &layout, &nodal);
 
     // Frame 0 keeps the eight static fields and gains the five thermal ones.
@@ -647,9 +675,16 @@ fn stored_heat_rate(qmesh: &fieldcraft_mesh::tet::QualityMesh, layout: &BodyLayo
     Some(total)
 }
 
-/// The surface frame of one solved time: zero displacements and `temperature`, plus the heat
-/// flux when `flux` is given (the last frame).
-fn transient_frame(surface: &SurfaceMesh, time_s: f64, temperature_c: &[f64], flux: Option<&[[f64; 3]]>) -> SurfaceFrame {
+/// The surface frame of saved time `sample` (at `time_s`, labelled with `decimals` decimals): zero
+/// displacements and `temperature`, plus the heat flux when `flux` is given (the last frame).
+fn transient_frame(
+    surface: &SurfaceMesh,
+    sample: usize,
+    time_s: f64,
+    decimals: usize,
+    temperature_c: &[f64],
+    flux: Option<&[[f64; 3]]>,
+) -> SurfaceFrame {
     let temperature: Vec<f32> = surface.mesh_node.iter().map(|&n| temperature_c.get(n as usize).copied().unwrap_or(f64::NAN) as f32).collect();
     let mut fields = vec![scalar_field(FIELD_TEMPERATURE, "C", FieldLocation::Node, temperature)];
     if let Some(flux) = flux {
@@ -660,12 +695,22 @@ fn transient_frame(surface: &SurfaceMesh, time_s: f64, temperature_c: &[f64], fl
         fields.push(scalar_field(FIELD_HEAT_FLUX_Y, "W/m^2", FieldLocation::Node, comp(1)));
         fields.push(scalar_field(FIELD_HEAT_FLUX_Z, "W/m^2", FieldLocation::Node, comp(2)));
     }
-    SurfaceFrame { label: transient_label(time_s), displacements_m: vec![[0.0; 3]; surface.mesh_node.len()], max_displacement_m: 0.0, fields }
+    SurfaceFrame {
+        label: transient_label(time_s, decimals),
+        displacements_m: vec![[0.0; 3]; surface.mesh_node.len()],
+        max_displacement_m: 0.0,
+        fields,
+        value: Some(time_s).filter(|t| t.is_finite()),
+        sample_index: u32::try_from(sample).ok(),
+    }
 }
 
-/// `t = 12.00 s`: the label of a frame at `time_s`.
-pub fn transient_label(time_s: f64) -> String {
-    format!("t = {time_s:.2} s")
+/// Fewest decimals of a transient time label ([`label_decimals`] raises it as a series needs).
+pub const TIME_LABEL_DECIMALS: usize = 2;
+
+/// `t = 12.00 s`: the label of a frame at `time_s`, printed with `decimals` decimals.
+pub fn transient_label(time_s: f64, decimals: usize) -> String {
+    format!("t = {time_s:.decimals$} s")
 }
 
 /// Solve a prepared transient thermal study.
@@ -717,14 +762,31 @@ pub fn solve_transient_thermal_job(
         thermal.heat_balance_error_rel = (heat.applied_total + heat.reaction_total - stored).abs() / scale;
     }
     let (min_c, max_c) = (thermal.min_temperature_c, thermal.max_temperature_c);
+    // The all-time range over every saved time (the initial state included), kept apart from the
+    // final range above: a part cooling from 100 °C peaks at 100 °C, not at its final maximum.
+    let overall_min_temperature_c = history.iter().map(|p| p.min_temperature_c).filter(|t| t.is_finite()).reduce(f64::min);
+    let overall_max_temperature_c = history.iter().map(|p| p.max_temperature_c).filter(|t| t.is_finite()).reduce(f64::max);
+    // FieldCraft divides the end time into equal increments, so the step taken may be shorter
+    // than the one asked for.
+    let step_count = settings.increments();
+    let actual_dt_s = settings.end_time_s / step_count.max(1) as f64;
+    if (actual_dt_s - settings.dt_s).abs() > 1e-9 * settings.dt_s {
+        warnings.push(format!(
+            "The time step was evened to {actual_dt_s} s ({step_count} equal steps to the end time of {} s); the study asked for {} s",
+            settings.end_time_s, settings.dt_s
+        ));
+    }
 
     let surface = SurfaceMesh::new(&qmesh);
     let picks = crate::nonlinear::thin_indices(frames_c.len(), MAX_TRANSIENT_FRAMES);
+    let times: Vec<f64> = picks.iter().filter_map(|&k| heat.times.get(k).copied()).collect();
+    let decimals = crate::nonlinear::label_decimals(&times, TIME_LABEL_DECIMALS);
     let mut frames = Vec::with_capacity(picks.len());
     for k in picks {
         let (Some(t), Some(&time_s)) = (frames_c.get(k), heat.times.get(k)) else { continue };
         let flux = (k == last).then_some(nodal.flux.as_slice());
-        frames.push(transient_frame(&surface, time_s, t, flux));
+        // Saved time `k` is history point `k`.
+        frames.push(transient_frame(&surface, k, time_s, decimals, t, flux));
     }
     let surface_field = surface.into_field(&layout.faces, frames);
     let volume_vtu = if job.export_volume_vtu {
@@ -776,10 +838,13 @@ pub fn solve_transient_thermal_job(
             end_time_s: settings.end_time_s,
             dt_s: settings.dt_s,
             initial_temp_c: settings.initial_temp_c,
-            step_count: settings.increments(),
+            step_count,
             min_temperature_c: min_c,
             max_temperature_c: max_c,
             history,
+            actual_dt_s: Some(actual_dt_s),
+            overall_min_temperature_c,
+            overall_max_temperature_c,
         }),
         harmonic: None,
         fatigue: None,
@@ -1171,8 +1236,12 @@ pub fn cooling_cube_oracle() -> OracleResult<Vec<Check>> {
     let last = frames.len().saturating_sub(1);
     let (first_lo, first_hi) = frame_temperature(&out.surface_field, 0)?;
     let (last_lo, last_hi) = frame_temperature(&out.surface_field, last)?;
+    let steps = (CUBE_END_S / CUBE_DT_S) as u32;
     let labels_ok =
-        frames.first().is_some_and(|f| f.label == transient_label(0.0)) && frames.last().is_some_and(|f| f.label == transient_label(CUBE_END_S));
+        frames.first().is_some_and(|f| f.label == transient_label(0.0, TIME_LABEL_DECIMALS) && f.value == Some(0.0) && f.sample_index == Some(0))
+            && frames.last().is_some_and(|f| {
+                f.label == transient_label(CUBE_END_S, TIME_LABEL_DECIMALS) && f.value == Some(CUBE_END_S) && f.sample_index == Some(steps)
+            });
     let heat = thermal_of(&out)?;
     // At the end the cube loses h A (T − T∞) and stores the same.
     let loss = CUBE_FILM * 6.0 * CUBE_L_M * CUBE_L_M * (t_end - CUBE_AMBIENT_C);
@@ -1189,7 +1258,11 @@ pub fn cooling_cube_oracle() -> OracleResult<Vec<Check>> {
         Check::new("FXSF frame 0 max temperature (°C)", first_hi, CUBE_T0_C, 1e-6),
         Check::new("FXSF last frame min temperature (°C) vs lumped", last_lo, t_end, 5e-3),
         Check::new("FXSF last frame max temperature (°C) vs lumped", last_hi, t_end, 5e-3),
-        Check::new("FXSF first/last labels t = 0.00 s / t = 120.00 s", f64::from(u8::from(labels_ok)), 1.0, 0.0),
+        Check::new("FXSF first/last labels, times and samples t = 0.00 s / t = 120.00 s", f64::from(u8::from(labels_ok)), 1.0, 0.0),
+        // Cooling only: the hottest moment is the start and the coldest the end.
+        Check::new("cooling cube all-time max (°C) = T₀", tr.overall_max_temperature_c.unwrap_or(f64::NAN), CUBE_T0_C, 1e-9),
+        Check::new("cooling cube all-time min (°C) = final min", tr.overall_min_temperature_c.unwrap_or(f64::NAN), tr.min_temperature_c, 1e-12),
+        Check::new("cooling cube actual time step (s)", tr.actual_dt_s.unwrap_or(f64::NAN), CUBE_DT_S, 1e-12),
     ])
 }
 
@@ -1610,6 +1683,93 @@ mod tests {
         assert!(s.harmonic.is_none() && s.nonlinear.is_none());
         let bytes = out.surface_field.to_bytes().expect("encode");
         assert_eq!(WireSurfaceField::from_bytes(&bytes).expect("FXSF"), out.surface_field);
+    }
+
+    /// Audit F1: the replay's cooling bar asked for 35 s steps over 120 s; FieldCraft takes four
+    /// equal 30 s steps. The final range (end time) stays apart from the all-time range: the
+    /// part cools from a uniform 100 °C, so its all-time maximum is 100 °C, above the final one,
+    /// and its all-time minimum is the final minimum.
+    #[test]
+    fn transient_reports_all_time_extrema_and_the_step_taken() {
+        let settings = TransientSettings { end_time_s: 120.0, dt_s: 35.0, initial_temp_c: 100.0, theta: 1.0 };
+        let job = cube_job("transient-cool-35", settings, vec![convection("Air", &["X_MIN", "X_MAX"], 100.0, 20.0)]);
+        let out = solve(&job).expect("solves");
+        let tr = out.summary.transient_thermal.as_ref().expect("transient summary");
+        assert_eq!((tr.dt_s, tr.step_count, tr.actual_dt_s), (35.0, 4, Some(30.0)));
+        let times: Vec<f64> = tr.history.iter().map(|p| p.time_s).collect();
+        assert_eq!(times, [0.0, 30.0, 60.0, 90.0, 120.0]);
+        assert!(out.summary.warnings.iter().any(|w| w.contains("evened to 30 s") && w.contains("asked for 35 s")), "{:?}", out.summary.warnings);
+        let overall_max = tr.overall_max_temperature_c.expect("all-time max");
+        assert!((overall_max - 100.0).abs() < 1e-9, "{overall_max}");
+        assert!(tr.max_temperature_c < overall_max - 1.0, "final {} vs all-time {overall_max}", tr.max_temperature_c);
+        assert_eq!(tr.overall_min_temperature_c, Some(tr.min_temperature_c));
+        let last = tr.history.last().expect("end point");
+        assert_eq!((tr.min_temperature_c, tr.max_temperature_c), (last.min_temperature_c, last.max_temperature_c));
+        // The frames carry those times and their history points.
+        let frames = &out.surface_field.frames;
+        let ids: Vec<(Option<f64>, Option<u32>)> = frames.iter().map(|f| (f.value, f.sample_index)).collect();
+        assert_eq!(ids, [(Some(0.0), Some(0)), (Some(30.0), Some(1)), (Some(60.0), Some(2)), (Some(90.0), Some(3)), (Some(120.0), Some(4))]);
+        // A step that divides the end time evenly is not reported.
+        let even = TransientSettings { end_time_s: 120.0, dt_s: 30.0, ..settings };
+        let out = solve(&cube_job("transient-cool-30", even, vec![convection("Air", &["X_MIN"], 100.0, 20.0)])).expect("solves");
+        assert!(!out.summary.warnings.iter().any(|w| w.contains("evened")), "{:?}", out.summary.warnings);
+        assert_eq!(out.summary.transient_thermal.as_ref().and_then(|t| t.actual_dt_s), Some(30.0));
+    }
+
+    /// Audit D1: frames at 0, 0.0005 and 0.001 s all printed `t = 0.00 s`; the labels now carry
+    /// the decimals that keep them apart and each frame its exact time and history index.
+    #[test]
+    fn short_transient_frames_keep_their_times() {
+        let settings = TransientSettings { end_time_s: 0.001, dt_s: 0.0005, initial_temp_c: 100.0, theta: 1.0 };
+        let out = solve(&cube_job("transient-fast", settings, vec![heat_generation("Joule heating", 1e6)])).expect("solves");
+        let frames = &out.surface_field.frames;
+        let labels: Vec<&str> = frames.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, ["t = 0.0000 s", "t = 0.0005 s", "t = 0.0010 s"]);
+        let tr = out.summary.transient_thermal.as_ref().expect("transient summary");
+        for (k, (f, p)) in frames.iter().zip(&tr.history).enumerate() {
+            assert_eq!((f.value, f.sample_index), (Some(p.time_s), Some(k as u32)));
+        }
+        // Heating from 100 °C: the all-time minimum is the start, the maximum the end.
+        assert!((tr.overall_min_temperature_c.expect("all-time min") - 100.0).abs() < 1e-9);
+        assert_eq!(tr.overall_max_temperature_c, Some(tr.max_temperature_c));
+        let back = WireSurfaceField::from_bytes(&out.surface_field.to_bytes().expect("encode")).expect("decode");
+        assert_eq!(back, out.surface_field);
+    }
+
+    /// Audit H1: a material's own stress-free temperature replaces the study's for its body, and
+    /// the summary says which value each body used. The held bar at a uniform 120 °C with the
+    /// material at 20 °C and the study at 35 °C carries `E α (120 − 20) = 240 MPa`, not the
+    /// `E α (120 − 35) = 204 MPa` the study value alone would give.
+    #[test]
+    fn the_effective_stress_free_temperature_is_reported_per_body() {
+        let mut job = constrained_bar_job();
+        job.analysis = WireAnalysisType::ThermalStress { reference_temp_c: 35.0 };
+        job.material.reference_temp_c = Some(20.0);
+        let out = solve(&job).expect("solves");
+        let t = out.summary.thermal.as_ref().expect("thermal");
+        assert_eq!((t.reference_temp_c, t.body_reference_temps_c.as_slice()), (Some(35.0), [20.0].as_slice()));
+        let sigma = job.material.young_pa * STEEL_ALPHA * 100.0;
+        assert!((out.summary.max_von_mises_pa / sigma - 1.0).abs() < 1e-3, "{} vs {sigma}", out.summary.max_von_mises_pa);
+        assert!(
+            out.summary.warnings.iter().any(|w| w.contains("Material 'Steel'") && w.contains("20 °C") && w.contains("35 °C")),
+            "{:?}",
+            out.summary.warnings
+        );
+        // Matching references: the study value for the body and no warning.
+        let out = solve(&constrained_bar_job()).expect("solves");
+        let t = out.summary.thermal.as_ref().expect("thermal");
+        assert_eq!((t.reference_temp_c, t.body_reference_temps_c.as_slice()), (Some(20.0), [20.0].as_slice()));
+        assert!(!out.summary.warnings.iter().any(|w| w.contains("stress-free")), "{:?}", out.summary.warnings);
+        // Per body, in body order; one warning per overriding material.
+        let own = WireMaterial { reference_temp_c: Some(-10.0), ..thermal_steel() };
+        let same = WireMaterial { reference_temp_c: Some(35.0), ..thermal_copper() };
+        let mut warnings = Vec::new();
+        let temps = body_reference_temps(&[own.clone(), thermal_copper(), own, same], 35.0, &mut warnings);
+        assert_eq!(temps, [-10.0, 35.0, -10.0, 35.0]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // Steady and transient thermal studies carry no stress-free temperature.
+        let steady = solve(&slab_job_100_20()).expect("solves");
+        assert!(steady.summary.thermal.as_ref().is_some_and(|t| t.body_reference_temps_c.is_empty()));
     }
 
     #[test]

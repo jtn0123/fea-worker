@@ -48,6 +48,8 @@ pub const NONLINEAR_STEP: &str = "nonlinear";
 /// Most result frames a nonlinear surface field holds (the final increment always among them;
 /// well under the `FXSF` cap [`fx_sim_wire::MAX_SURFACE_FRAMES`]).
 pub const MAX_NONLINEAR_FRAMES: usize = 32;
+/// Fewest decimals of a load-factor label ([`label_decimals`] raises it as a series needs).
+pub const LOAD_LABEL_DECIMALS: usize = 2;
 /// The smallest increment a cutback may reach (fraction of the full load).
 pub const MIN_INCREMENT: f64 = 1e-4;
 /// Newton iterations allowed per increment.
@@ -516,13 +518,24 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
     if earlier.last().is_some_and(|f| f.load_factor == final_load_factor) {
         earlier.pop();
     }
-    for idx in thin_indices(earlier.len(), MAX_NONLINEAR_FRAMES - 1) {
+    // Frame `idx` of `earlier` is history point `idx` (and the final state the last point) when
+    // every converged increment kept its frame, as FieldCraft does.
+    let aligned = history.frames.len() > converged.len();
+    let picks = thin_indices(earlier.len(), MAX_NONLINEAR_FRAMES - 1);
+    let factors: Vec<f64> = picks.iter().filter_map(|&idx| earlier.get(idx).map(|f| f.load_factor)).chain([final_load_factor]).collect();
+    let decimals = label_decimals(&factors, LOAD_LABEL_DECIMALS);
+    for idx in picks {
         if let Some(frame) = earlier.get(idx) {
-            frames.push(increment_frame(&surface, &solver_idx, frame, has_contacts));
+            let mut f = increment_frame(&surface, &solver_idx, frame, has_contacts, decimals);
+            f.sample_index = u32::try_from(idx).ok().filter(|_| aligned);
+            frames.push(f);
         }
     }
     let mut last = surface_field.frames.pop().ok_or_else(|| WorkerError::Internal("the static results have no frame".into()))?;
-    last.label = load_label(final_load_factor);
+    last.label = load_label(final_load_factor, decimals);
+    last.value = Some(final_load_factor).filter(|v| v.is_finite());
+    last.sample_index =
+        summary.nonlinear.as_ref().and_then(|nl| nl.history.len().checked_sub(1)).and_then(|k| u32::try_from(k).ok()).filter(|_| aligned);
     if plastic {
         let values = surface.mesh_node.iter().map(|&n| peeq.get(n as usize).copied().unwrap_or(0.0) as f32).collect();
         last.fields.push(scalar_field(FIELD_PLASTIC_STRAIN, "", FieldLocation::Node, values));
@@ -581,8 +594,24 @@ fn load_factor_warning(arc_length: Option<&WireArcLength>, final_load_factor: f6
 }
 
 /// `λ = 0.25`: the label of a frame at load factor `lf`.
-pub fn load_label(lf: f64) -> String {
-    format!("λ = {lf:.2}")
+pub fn load_label(lf: f64, decimals: usize) -> String {
+    format!("λ = {lf:.decimals$}")
+}
+
+/// Most decimals a series' frame labels are printed with.
+pub const MAX_LABEL_DECIMALS: usize = 12;
+
+/// The fewest decimals, at least `min` (and at most [`MAX_LABEL_DECIMALS`] unless `min` is
+/// more), that print any two different values of `values` differently, so no two frames of a
+/// series share a label: a sweep at 100.01–100.04 Hz needs 2 where 1 prints every point as
+/// `100.0 Hz`. Equal values always share their text.
+pub fn label_decimals(values: &[f64], min: usize) -> usize {
+    let cap = MAX_LABEL_DECIMALS.max(min);
+    let distinct = |decimals: usize| {
+        let mut seen: BTreeMap<String, u64> = BTreeMap::new();
+        values.iter().all(|v| *seen.entry(format!("{v:.decimals$}")).or_insert(v.to_bits()) == v.to_bits())
+    };
+    (min..=cap).find(|&d| distinct(d)).unwrap_or(cap)
 }
 
 /// At most `max` indices of `0..n`, evenly spread and always including the last.
@@ -611,7 +640,7 @@ fn increment_point(frame: &Frame, iterations: usize) -> WireIncrementPoint {
 
 /// The surface frame of a converged increment: displacements, `von_mises_avg` (when the frame
 /// kept its stress), `disp_*` and, with contact pairs, `contact_pressure`.
-fn increment_frame(surface: &SurfaceMesh, solver_idx: &BTreeMap<u32, usize>, frame: &Frame, has_contacts: bool) -> SurfaceFrame {
+fn increment_frame(surface: &SurfaceMesh, solver_idx: &BTreeMap<u32, usize>, frame: &Frame, has_contacts: bool, decimals: usize) -> SurfaceFrame {
     let nv = surface.mesh_node.len();
     let mut displacements_m = Vec::with_capacity(nv);
     let mut vm = Vec::with_capacity(nv);
@@ -638,7 +667,14 @@ fn increment_frame(surface: &SurfaceMesh, solver_idx: &BTreeMap<u32, usize>, fra
         let values = surface.mesh_node.iter().map(|&n| p.get(n as usize).copied().unwrap_or(0.0) as f32).collect();
         fields.push(scalar_field(FIELD_CONTACT_PRESSURE, "Pa", FieldLocation::Node, values));
     }
-    SurfaceFrame { label: load_label(frame.load_factor), displacements_m, max_displacement_m, fields }
+    SurfaceFrame {
+        label: load_label(frame.load_factor, decimals),
+        displacements_m,
+        max_displacement_m,
+        fields,
+        value: Some(frame.load_factor).filter(|v| v.is_finite()),
+        sample_index: None,
+    }
 }
 
 /// Per mesh node (0-based, `n` nodes): the largest contact pressure any contact puts on it (zero
@@ -985,10 +1021,11 @@ pub fn preload_blocks_job() -> WireJob {
     job
 }
 
-/// Mean value of node field `name` over CAD face `face` in the frame labelled `label`.
-fn frame_face_mean(field: &WireSurfaceField, label: &str, name: &str, face: &str) -> OracleResult<f64> {
-    let k = field.frames.iter().position(|f| f.label == label).ok_or_else(|| format!("no frame labelled '{label}'"))?;
-    let f = field.field(k, name).ok_or_else(|| format!("frame '{label}' has no '{name}'"))?;
+/// Mean value of node field `name` over CAD face `face` in the frame at load factor `lf` (found
+/// by its exact value, not its rounded label).
+fn frame_face_mean(field: &WireSurfaceField, lf: f64, name: &str, face: &str) -> OracleResult<f64> {
+    let k = field.frames.iter().position(|f| f.value.is_some_and(|v| (v - lf).abs() < 1e-9)).ok_or_else(|| format!("no frame at λ = {lf}"))?;
+    let f = field.field(k, name).ok_or_else(|| format!("frame at λ = {lf} has no '{name}'"))?;
     Ok(mean(face_vertices(field, face)?.into_iter().filter_map(|v| f.values.get(v).map(|x| f64::from(*x)))))
 }
 
@@ -1002,7 +1039,7 @@ pub fn preload_oracle() -> OracleResult<Vec<Check>> {
     let half = at(PRELOAD_FRACTION).ok_or("no increment ends at t = 0.5")?;
     let full = at(1.0).ok_or("no increment ends at t = 1")?;
     let c = contact_of(nl)?;
-    let half_pressure = frame_face_mean(&out.surface_field, &load_label(PRELOAD_FRACTION), FIELD_CONTACT_PRESSURE, "B::X_MIN")?;
+    let half_pressure = frame_face_mean(&out.surface_field, PRELOAD_FRACTION, FIELD_CONTACT_PRESSURE, "B::X_MIN")?;
     let full_pressure = final_face_mean(&out.surface_field, FIELD_CONTACT_PRESSURE, "B::X_MIN")?;
     let area = BLOCK_MM * BLOCK_MM * 1e-6;
     Ok(vec![
@@ -1096,11 +1133,19 @@ mod tests {
         assert!(nl.history.len() >= 2, "{} history points", nl.history.len());
         let last = out.surface_field.frames.last().expect("frames");
         assert!(last.fields.iter().any(|f| f.name == FIELD_PLASTIC_STRAIN), "no plastic strain in the final frame");
-        assert_eq!(last.label, "λ = 1.00");
-        // The FXSF round trip keeps every frame.
+        assert!(last.label.starts_with("λ = 1.00"), "{}", last.label);
+        // Every frame carries its exact load factor and its history point; labels never repeat.
+        assert_eq!((last.value, last.sample_index), (Some(1.0), Some(nl.history.len() as u32 - 1)));
+        for f in &out.surface_field.frames {
+            let point = &nl.history[f.sample_index.expect("sample index") as usize];
+            assert_eq!(f.value, Some(point.load_factor), "{}", f.label);
+        }
+        let labels: BTreeSet<&str> = out.surface_field.frames.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels.len(), out.surface_field.frames.len(), "{labels:?}");
+        // The FXSF round trip keeps every frame and its identity.
         let bytes = out.surface_field.to_bytes().expect("encode");
         let back = WireSurfaceField::from_bytes(&bytes).expect("decode");
-        assert_eq!(back.frames.len(), out.surface_field.frames.len());
+        assert_eq!(back, out.surface_field);
         assert_checks(&plastic_bar_oracle().expect("oracle"));
     }
 
@@ -1312,7 +1357,23 @@ mod tests {
             assert!(picks.windows(2).all(|w| w[0] < w[1]), "n = {n}: {picks:?}");
         }
         assert_eq!(thin_indices(10, 1), vec![9]);
-        assert_eq!(load_label(0.25), "λ = 0.25");
+        assert_eq!(load_label(0.25, LOAD_LABEL_DECIMALS), "λ = 0.25");
+    }
+
+    #[test]
+    fn series_labels_get_the_decimals_that_keep_them_apart() {
+        // Already distinct at the minimum: unchanged.
+        assert_eq!(label_decimals(&[170.0, 172.0, 250.0], 1), 1);
+        assert_eq!(label_decimals(&[], 2), 2);
+        // A close sweep: 100.01–100.04 Hz all print as 100.0 at one decimal.
+        assert_eq!(label_decimals(&[100.01, 100.02, 100.03, 100.04], 1), 2);
+        // Short transient times: 0, 0.0005 and 0.001 s all print as 0.00 at two decimals.
+        assert_eq!(label_decimals(&[0.0, 0.0005, 0.001], 2), 4);
+        // Repeated values share their text without forcing more decimals.
+        assert_eq!(label_decimals(&[0.5, 0.5, 0.75], 2), 2);
+        // Values closer than the cap can show stop at the cap.
+        assert_eq!(label_decimals(&[1.0, 1.0 + 1e-15], 2), MAX_LABEL_DECIMALS);
+        assert_eq!(label_decimals(&[1.0, 2.0], MAX_LABEL_DECIMALS + 3), MAX_LABEL_DECIMALS + 3);
     }
 
     #[test]

@@ -41,7 +41,7 @@ use fx_sim_wire::{
 
 use crate::assembly::Assembly;
 use crate::errors::WorkerError;
-use crate::nonlinear::thin_indices;
+use crate::nonlinear::{label_decimals, thin_indices};
 use crate::oracles::{self, Check, OracleResult};
 use crate::{
     HARMONIC_STEP, Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_loads, count_body_summaries, diagnostics, label_index, scalar_field,
@@ -388,9 +388,12 @@ fn coarse_sweep_warnings(sweep: &[SweepSample], damping_ratio: f64) -> Vec<Strin
     warnings
 }
 
-/// `204.0 Hz`: the label of a frame at `frequency_hz`.
-pub fn frequency_label(frequency_hz: f64) -> String {
-    format!("{frequency_hz:.1} Hz")
+/// Fewest decimals of a frequency label ([`label_decimals`] raises it as a sweep needs).
+pub const FREQUENCY_LABEL_DECIMALS: usize = 1;
+
+/// `204.0 Hz`: the label of a frame at `frequency_hz`, printed with `decimals` decimals.
+pub fn frequency_label(frequency_hz: f64, decimals: usize) -> String {
+    format!("{frequency_hz:.decimals$} Hz")
 }
 
 /// At most `max` indices of `0..n`, evenly spread, always keeping the first, the last and `keep`.
@@ -414,7 +417,7 @@ pub fn frame_picks(n: usize, keep: usize, max: usize) -> Vec<usize> {
 
 /// The surface frame of one frequency: the response at the peak node's phase, `|U|` and the
 /// component amplitudes.
-fn harmonic_frame(surface: &SurfaceMesh, frequency_hz: f64, response: &NodalResponse, phi: f64) -> SurfaceFrame {
+fn harmonic_frame(surface: &SurfaceMesh, frequency_hz: f64, response: &NodalResponse, phi: f64, decimals: usize) -> SurfaceFrame {
     let nodes: Vec<usize> = surface.mesh_node.iter().map(|&n| n as usize).collect();
     let displacements_m: Vec<[f32; 3]> = nodes.iter().map(|&i| response.at_phase(i, phi).map(|c| c as f32)).collect();
     let amps: Vec<[f64; 3]> = nodes.iter().map(|&i| response.component_amplitudes(i)).collect();
@@ -422,7 +425,7 @@ fn harmonic_frame(surface: &SurfaceMesh, frequency_hz: f64, response: &NodalResp
     let max_displacement_m = magnitude.iter().copied().filter(|v| v.is_finite()).fold(0.0, f32::max);
     let comp = |c: usize| amps.iter().map(|a| a[c] as f32).collect::<Vec<f32>>();
     SurfaceFrame {
-        label: frequency_label(frequency_hz),
+        label: frequency_label(frequency_hz, decimals),
         displacements_m,
         max_displacement_m,
         fields: vec![
@@ -431,6 +434,8 @@ fn harmonic_frame(surface: &SurfaceMesh, frequency_hz: f64, response: &NodalResp
             scalar_field("disp_y", "m", FieldLocation::Node, comp(1)),
             scalar_field("disp_z", "m", FieldLocation::Node, comp(2)),
         ],
+        value: Some(frequency_hz).filter(|f| f.is_finite()),
+        sample_index: None,
     }
 }
 
@@ -500,9 +505,15 @@ pub fn solve_harmonic_job(
 
     let surface = SurfaceMesh::new(&qmesh);
     let mut frames = Vec::new();
-    for k in frame_picks(responses.len(), peak, MAX_HARMONIC_FRAMES) {
+    let picks = frame_picks(responses.len(), peak, MAX_HARMONIC_FRAMES);
+    let frequencies: Vec<f64> = picks.iter().filter_map(|&k| res.frames.get(k).map(|f| f.frequency)).collect();
+    let decimals = label_decimals(&frequencies, FREQUENCY_LABEL_DECIMALS);
+    for k in picks {
         if let (Some(response), Some(frame), Some(&phi)) = (responses.get(k), res.frames.get(k), phases.get(k)) {
-            frames.push(harmonic_frame(&surface, frame.frequency, response, phi));
+            let mut f = harmonic_frame(&surface, frame.frequency, response, phi, decimals);
+            // Frame `k` of the solve is sweep point `k`.
+            f.sample_index = u32::try_from(k).ok();
+            frames.push(f);
         }
     }
     let surface_field = surface.into_field(&layout.faces, frames);
@@ -637,11 +648,12 @@ pub fn harmonic_cantilever_oracle() -> OracleResult<Vec<Check>> {
     let amplification = h.peak_amplitude_m / static_tip;
     let q = 1.0 / (2.0 * HARMONIC_ZETA);
     let frames = &out.surface_field.frames;
-    let peak_label = frequency_label(h.peak_frequency_hz);
-    let has_peak = frames.iter().any(|f| f.label == peak_label);
-    let first_last =
-        frames.first().is_some_and(|f| f.label == frequency_label(170.0)) && frames.last().is_some_and(|f| f.label == frequency_label(250.0));
-    let peak_frame_max = frames.iter().find(|f| f.label == peak_label).map_or(f64::NAN, |f| f64::from(f.max_displacement_m));
+    // Frames are found by their exact frequency, never by their rounded label.
+    let at = |hz: f64| frames.iter().find(|f| f.value == Some(hz));
+    let has_peak = at(h.peak_frequency_hz).is_some();
+    let first_last = frames.first().is_some_and(|f| f.value == Some(170.0) && f.label == frequency_label(170.0, FREQUENCY_LABEL_DECIMALS))
+        && frames.last().is_some_and(|f| f.value == Some(250.0) && f.label == frequency_label(250.0, FREQUENCY_LABEL_DECIMALS));
+    let peak_frame_max = at(h.peak_frequency_hz).map_or(f64::NAN, |f| f64::from(f.max_displacement_m));
     Ok(vec![
         Check::new("harmonic peak frequency (Hz) vs modal mode 1", h.peak_frequency_hz, f1, 0.02),
         Check::new("harmonic amplification |U|max / δ_static vs Q = 1/(2ζ)", amplification, q, 0.2),
@@ -750,8 +762,9 @@ mod tests {
         let h = out.summary.harmonic.as_ref().expect("harmonic");
         assert_eq!(h.sweep.len(), 12);
         assert_eq!(out.surface_field.frames.len(), 12);
-        for (frame, point) in out.surface_field.frames.iter().zip(&h.sweep) {
-            assert_eq!(frame.label, frequency_label(point.frequency_hz));
+        for (k, (frame, point)) in out.surface_field.frames.iter().zip(&h.sweep).enumerate() {
+            assert_eq!(frame.label, frequency_label(point.frequency_hz, FREQUENCY_LABEL_DECIMALS));
+            assert_eq!((frame.value, frame.sample_index), (Some(point.frequency_hz), Some(k as u32)));
             let names: Vec<&str> = frame.fields.iter().map(|f| f.name.as_str()).collect();
             assert_eq!(names, ["disp_mag", "disp_x", "disp_y", "disp_z"]);
             assert!(frame.fields.iter().all(|f| f.unit == "m" && f.location == FieldLocation::Node));
@@ -762,10 +775,35 @@ mod tests {
             assert!(shape_max >= 0.9 * frame.max_displacement_m, "{shape_max} vs {}", frame.max_displacement_m);
         }
         // The tip moves along Y: |U_y| dominates.
-        let peak = out.surface_field.frames.iter().find(|f| f.label == frequency_label(h.peak_frequency_hz)).expect("peak frame");
+        let peak = out.surface_field.frames.iter().find(|f| f.value == Some(h.peak_frequency_hz)).expect("peak frame");
         assert!(peak.fields[2].max_val > 10.0 * peak.fields[3].max_val.max(peak.fields[1].max_val));
         let bytes = out.surface_field.to_bytes().expect("encode");
         assert_eq!(WireSurfaceField::from_bytes(&bytes).expect("FXSF"), out.surface_field);
+    }
+
+    /// Audit D1: a sweep 100.01–100.04 Hz used to label every frame `100.0 Hz`, so a lookup by
+    /// label found frame 0. Below the first bending resonance (about 200 Hz) the amplitude
+    /// `1 / √((1 − r²)² + (2ζr)²)` rises with `r = f / f₁`, so the peak is the last point; its
+    /// frame is found by value and the labels are now distinct.
+    #[test]
+    fn a_close_sweep_keeps_each_frame_identity() {
+        let out = solve(&with_sweep(100.01, 100.04, 4, 0.01)).expect("solves");
+        let h = out.summary.harmonic.as_ref().expect("harmonic");
+        let frames = &out.surface_field.frames;
+        let labels: Vec<&str> = frames.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, ["100.01 Hz", "100.02 Hz", "100.03 Hz", "100.04 Hz"]);
+        for (k, (f, p)) in frames.iter().zip(&h.sweep).enumerate() {
+            assert_eq!((f.value, f.sample_index), (Some(p.frequency_hz), Some(k as u32)));
+        }
+        let peak_index = h.sweep.iter().enumerate().max_by(|a, b| a.1.max_amplitude_m.total_cmp(&b.1.max_amplitude_m)).map(|(k, _)| k);
+        assert_eq!(peak_index, Some(3));
+        assert_eq!(h.peak_frequency_hz, h.sweep[3].frequency_hz);
+        let peak = frames.iter().position(|f| f.value == Some(h.peak_frequency_hz)).expect("peak frame");
+        assert_eq!(peak, 3);
+        assert!((f64::from(frames[peak].max_displacement_m) / h.peak_amplitude_m - 1.0).abs() < 1e-5);
+        // FXSF v3 keeps the identity through the file.
+        let back = WireSurfaceField::from_bytes(&out.surface_field.to_bytes().expect("encode")).expect("decode");
+        assert_eq!(back, out.surface_field);
     }
 
     #[test]

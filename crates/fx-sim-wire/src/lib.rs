@@ -219,7 +219,7 @@ pub enum WireAnalysisType {
         /// Total simulated duration in seconds (default `0.002`).
         #[serde(default = "default_drop_duration_s")]
         duration_s: f64,
-        /// Output frames written to `FXSF` v2 in `2..=60` (default `20`).
+        /// Output frames written to `FXSF` in `2..=60` (default `20`).
         #[serde(default = "default_drop_frames")]
         frames: u32,
         /// Fraction of stable CFL time step in `(0.1, 1.0]` (default `0.85`).
@@ -293,12 +293,24 @@ pub enum WireAnalysisType {
         /// Add a subgrid (large-eddy) turbulence model (default `false`).
         #[serde(default)]
         turbulence: bool,
-        /// Optional CAD face names designating the fluid inlet in `internal` mode (empty = infer from `flow_axis`).
+        /// Optional CAD face names designating the fluid inlet in `internal` mode (empty = infer from `flow_axis`,
+        /// the whole box face). Named faces must all look out of one side of the bodies' box; the flow
+        /// enters only over their outline there, and other openings on that side are closed.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         inlet_faces: Vec<String>,
-        /// Optional CAD face names designating the fluid outlet in `internal` mode (empty = infer from `flow_axis`).
+        /// Optional CAD face names designating the fluid outlet in `internal` mode (empty = infer from `flow_axis`,
+        /// the whole box face). Named faces must all look out of one side of the bodies' box; the flow
+        /// leaves only over their outline there, and other openings on that side are closed.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         outlet_faces: Vec<String>,
+        /// Body-qualified inlet faces in `internal` mode; when not empty they replace
+        /// `inlet_faces` (whose plain names resolve on body 0, or as `"<body id>::<face>"`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inlet_face_refs: Vec<WireFaceRef>,
+        /// Body-qualified outlet faces in `internal` mode; when not empty they replace
+        /// `outlet_faces` (whose plain names resolve on body 0, or as `"<body id>::<face>"`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outlet_face_refs: Vec<WireFaceRef>,
     },
 }
 
@@ -1549,15 +1561,33 @@ pub struct WireTimeTempPoint {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireTransientThermalSummary {
     pub end_time_s: f64,
+    /// The time increment the study asked for in seconds (`TransientThermal::dt_s`). The solver
+    /// divides the end time into `step_count` equal increments, so the increment it actually
+    /// took is [`Self::actual_dt_s`].
     pub dt_s: f64,
     pub initial_temp_c: f64,
     /// Number of time increments solved.
     pub step_count: usize,
-    /// Temperature range at the end time.
+    /// Lowest temperature in °C at the end time (the final state only, not over the history).
     pub min_temperature_c: f64,
+    /// Highest temperature in °C at the end time (the final state only, not over the history).
     pub max_temperature_c: f64,
-    /// One point per solved time, from `t = 0` to the end time.
+    /// One point per saved time, from `t = 0` to the end time: every solved increment when
+    /// `history.len() == step_count + 1`, otherwise the solver kept every few increments of a
+    /// large model (always the first and the last).
     pub history: Vec<WireTimeTempPoint>,
+    /// The time increment the solver actually took in seconds: `end_time_s / step_count`, equal
+    /// steps (absent from older workers, which also stepped this way).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_dt_s: Option<f64>,
+    /// Lowest temperature in °C at any saved time from `t = 0` to the end time (the minimum of
+    /// `history[..].min_temperature_c`, the initial state included). Absent from older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_min_temperature_c: Option<f64>,
+    /// Highest temperature in °C at any saved time from `t = 0` to the end time (the maximum of
+    /// `history[..].max_temperature_c`, the initial state included). Absent from older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_max_temperature_c: Option<f64>,
 }
 
 /// The peak response at one frequency of a harmonic sweep (Phase 4C).
@@ -1642,9 +1672,17 @@ pub struct WireThermalSummary {
     pub total_heat_out_w: f64,
     /// Relative steady heat imbalance `|applied + reaction| / max(|applied|, |reaction|)`.
     pub heat_balance_error_rel: f64,
-    /// Stress-free reference temperature of a thermal-stress solve (°C).
+    /// The study's stress-free reference temperature of a thermal-stress solve (°C): the
+    /// fallback for a body whose material sets no `reference_temp_c` of its own. The value each
+    /// body actually used is in [`Self::body_reference_temps_c`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_temp_c: Option<f64>,
+    /// The effective stress-free temperature of each body of a thermal-stress solve (°C), in
+    /// body order (`WireJob::bodies`, or one entry for a single-body job): the body material's
+    /// own `reference_temp_c` when set, otherwise the study's [`Self::reference_temp_c`]. Empty
+    /// for every other study and from older workers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_reference_temps_c: Vec<f64>,
 }
 
 /// One extracted natural mode of a modal analysis.
@@ -1753,9 +1791,15 @@ pub struct WireStressJumpStats {
 }
 
 pub const SURFACE_FIELD_MAGIC: [u8; 4] = *b"FXSF";
-/// `FXSF` v2: named per-frame scalar fields, CAD face names and element perimeter edges.
-/// v1 blobs are refused (SolidCraft caches are keyed on the worker fingerprint and re-solve).
-pub const SURFACE_FIELD_VERSION: u32 = 2;
+/// The newest `FXSF` version, v3: v2 plus each frame's numeric [`SurfaceFrame::value`] and
+/// [`SurfaceFrame::sample_index`] (a flags byte, an `f64` and a `u32` after the frame label).
+/// [`WireSurfaceField::to_bytes`] writes v3 only when some frame carries either, and otherwise
+/// writes [`SURFACE_FIELD_VERSION_V2`] byte for byte as before. Both versions are read; v1 blobs
+/// are refused (SolidCraft caches are keyed on the worker fingerprint and re-solve).
+pub const SURFACE_FIELD_VERSION: u32 = 3;
+/// `FXSF` v2: named per-frame scalar fields, CAD face names and element perimeter edges, each
+/// frame identified by its text label only.
+pub const SURFACE_FIELD_VERSION_V2: u32 = 2;
 pub const MAX_SURFACE_VERTICES: usize = 10_000_000;
 pub const MAX_SURFACE_TRIANGLES: usize = 20_000_000;
 pub const MAX_SURFACE_EDGES: usize = 30_000_000;
@@ -1850,14 +1894,36 @@ pub struct NamedScalarField {
 }
 
 /// One result frame over the shared surface mesh.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SurfaceFrame {
+    /// Display text of the frame (`"204.0 Hz"`, `"t = 12.00 s"`, …): distinct within a series
+    /// but rounded, so identify a frame by [`Self::value`] or [`Self::sample_index`] when present.
     pub label: String,
     /// Nodal displacement vectors in SI metres (`[ux, uy, uz]`, len == `positions_m.len()`).
     pub displacements_m: Vec<[f32; 3]>,
     pub max_displacement_m: f32,
     pub fields: Vec<NamedScalarField>,
+    /// The frame's exact position in its series, in SI units (finite; `FXSF` v3): the frequency
+    /// in Hz of a harmonic sweep frame or the natural frequency in Hz of a modal mode; the time
+    /// in s of a transient thermal or drop-test frame; the load factor λ of a nonlinear
+    /// increment or the buckling load factor of a buckling mode (dimensionless); the iteration
+    /// number of a topology snapshot. `None` for a single-state frame (static, steady thermal,
+    /// thermal stress, CFD, the random-vibration σ levels, the final topology result) and in
+    /// every `FXSF` v2 blob.
+    pub value: Option<f64>,
+    /// 0-based index of the sample this frame shows in the study's full series, which differs
+    /// from the frame index once frames are thinned (`FXSF` v3): into
+    /// `WireHarmonicSummary::sweep`, `WireTransientThermalSummary::history`,
+    /// `WireNonlinearSummary::history`, `WireModalSummary::modes`, `WireBucklingSummary::modes`
+    /// or the drop test's saved samples. `None` when the frame has no such sample and in every
+    /// `FXSF` v2 blob.
+    pub sample_index: Option<u32>,
 }
+
+/// `FXSF` v3 frame flag bit: [`SurfaceFrame::value`] is present.
+const FRAME_HAS_VALUE: u8 = 1;
+/// `FXSF` v3 frame flag bit: [`SurfaceFrame::sample_index`] is present.
+const FRAME_HAS_SAMPLE_INDEX: u8 = 2;
 
 /// Compact exterior boundary surface mesh + FEA result frames in SI units (`surface_field.bin`).
 #[derive(Debug, Clone, PartialEq)]
@@ -1881,6 +1947,10 @@ fn put_u32(out: &mut Vec<u8>, v: u32) {
 }
 
 fn put_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_f64(out: &mut Vec<u8>, v: f64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
@@ -1935,6 +2005,13 @@ impl<'a> Reader<'a> {
 
     fn f32(&mut self, what: &str) -> Result<f32, String> {
         Ok(f32::from_le_bytes(self.word(what)?))
+    }
+
+    fn f64(&mut self, what: &str) -> Result<f64, String> {
+        let s = self.take(8, what)?;
+        let mut w = [0u8; 8];
+        w.copy_from_slice(s);
+        Ok(f64::from_le_bytes(w))
     }
 
     fn count(&mut self, what: &str, max: usize) -> Result<usize, String> {
@@ -2016,7 +2093,14 @@ impl WireSurfaceField {
         self.frame0().map_or(&[], |f| f.displacements_m.as_slice())
     }
 
-    /// Serialize to a deterministic little-endian binary blob (`FXSF` v2).
+    /// `true` when some frame carries a [`SurfaceFrame::value`] or a
+    /// [`SurfaceFrame::sample_index`], so [`Self::to_bytes`] writes `FXSF` v3.
+    pub fn has_frame_values(&self) -> bool {
+        self.frames.iter().any(|f| f.value.is_some() || f.sample_index.is_some())
+    }
+
+    /// Serialize to a deterministic little-endian binary blob: `FXSF` v3 when some frame carries
+    /// a value or a sample index ([`Self::has_frame_values`]), otherwise `FXSF` v2 (unchanged).
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let nv = self.positions_m.len();
         let nt = self.tri_indices.len();
@@ -2039,8 +2123,9 @@ impl WireSurfaceField {
         }
 
         let mut out = Vec::with_capacity(SURFACE_HEADER_BYTES + nv * 12 + nt * 16 + self.element_edges.len() * 8);
+        let v3 = self.has_frame_values();
         out.extend_from_slice(&SURFACE_FIELD_MAGIC);
-        put_u32(&mut out, SURFACE_FIELD_VERSION);
+        put_u32(&mut out, if v3 { SURFACE_FIELD_VERSION } else { SURFACE_FIELD_VERSION_V2 });
         for n in [nv32, nt32, ne32, nf32, nframes32] {
             put_u32(&mut out, n);
         }
@@ -2061,6 +2146,22 @@ impl WireSurfaceField {
         }
         for frame in &self.frames {
             put_str(&mut out, "frame label", &frame.label)?;
+            if v3 {
+                // The flags, then the value (0.0 when absent) and the sample index (0 when absent).
+                let mut flags = 0u8;
+                if let Some(v) = frame.value {
+                    if !v.is_finite() {
+                        return Err(format!("surface frame '{}' has a non-finite value {v}", frame.label));
+                    }
+                    flags |= FRAME_HAS_VALUE;
+                }
+                if frame.sample_index.is_some() {
+                    flags |= FRAME_HAS_SAMPLE_INDEX;
+                }
+                out.push(flags);
+                put_f64(&mut out, frame.value.unwrap_or(0.0));
+                put_u32(&mut out, frame.sample_index.unwrap_or(0));
+            }
             put_f32(&mut out, frame.max_displacement_m);
             if frame.displacements_m.len() != nv {
                 return Err(format!("surface frame '{}' has {} displacements for {nv} vertices", frame.label, frame.displacements_m.len()));
@@ -2091,7 +2192,10 @@ impl WireSurfaceField {
         Ok(out)
     }
 
-    /// Deserialize and validate a little-endian `FXSF` v2 binary blob.
+    /// Deserialize and validate a little-endian `FXSF` v2 or v3 binary blob. A v3 frame's flags
+    /// byte may set only the value and sample-index bits, a present value must be finite, and an
+    /// absent value or index must be stored as zero, so a v3 blob with at least one value or index
+    /// re-encodes to the same bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < SURFACE_HEADER_BYTES {
             return Err("surface field too short".into());
@@ -2101,9 +2205,12 @@ impl WireSurfaceField {
             return Err("invalid surface field magic".into());
         }
         let version = r.u32("version")?;
-        if version != SURFACE_FIELD_VERSION {
-            return Err(format!("unsupported surface field version {version} (expected {SURFACE_FIELD_VERSION})"));
+        if version != SURFACE_FIELD_VERSION && version != SURFACE_FIELD_VERSION_V2 {
+            return Err(format!(
+                "unsupported surface field version {version} (expected {SURFACE_FIELD_VERSION}, or {SURFACE_FIELD_VERSION_V2} without frame values)"
+            ));
         }
+        let v3 = version == SURFACE_FIELD_VERSION;
         let nv = r.count("vertex count", MAX_SURFACE_VERTICES)?;
         let nt = r.count("triangle count", MAX_SURFACE_TRIANGLES)?;
         let ne = r.count("edge count", MAX_SURFACE_EDGES)?;
@@ -2153,6 +2260,7 @@ impl WireSurfaceField {
         let mut frames = Vec::with_capacity(nframes);
         for _ in 0..nframes {
             let label = r.string("frame label")?;
+            let (value, sample_index) = if v3 { frame_values(&mut r, &label)? } else { (None, None) };
             let max_displacement_m = r.f32("frame max displacement")?;
             let displacements_m = r.vec3s(nv, "frame displacements")?;
             let nfields = r.count("field count", MAX_SURFACE_FIELDS)?;
@@ -2173,7 +2281,7 @@ impl WireSurfaceField {
                 let values = r.f32s(nvals, "field values")?;
                 fields.push(NamedScalarField { name, unit, location, min_val, max_val, values });
             }
-            frames.push(SurfaceFrame { label, displacements_m, max_displacement_m, fields });
+            frames.push(SurfaceFrame { label, displacements_m, max_displacement_m, fields, value, sample_index });
         }
 
         if r.remaining() != 0 {
@@ -2181,6 +2289,35 @@ impl WireSurfaceField {
         }
         Ok(Self { positions_m, tri_indices, tri_face, face_names, element_edges, frames })
     }
+}
+
+/// Reads an `FXSF` v3 frame's flags byte, value and sample index (see
+/// [`WireSurfaceField::from_bytes`] for what is refused).
+fn frame_values(r: &mut Reader<'_>, label: &str) -> Result<(Option<f64>, Option<u32>), String> {
+    let flags = r.u8("frame flags")?;
+    if flags & !(FRAME_HAS_VALUE | FRAME_HAS_SAMPLE_INDEX) != 0 {
+        return Err(format!("surface frame '{label}' has unknown flags {flags:#04x}"));
+    }
+    let value = r.f64("frame value")?;
+    let index = r.u32("frame sample index")?;
+    let value = if flags & FRAME_HAS_VALUE != 0 {
+        if !value.is_finite() {
+            return Err(format!("surface frame '{label}' has a non-finite value"));
+        }
+        Some(value)
+    } else if value.to_bits() != 0 {
+        return Err(format!("surface frame '{label}' stores a value its flags mark absent"));
+    } else {
+        None
+    };
+    let index = if flags & FRAME_HAS_SAMPLE_INDEX != 0 {
+        Some(index)
+    } else if index != 0 {
+        return Err(format!("surface frame '{label}' stores a sample index its flags mark absent"));
+    } else {
+        None
+    };
+    Ok((value, index))
 }
 
 pub const VOLUME_FIELD_MAGIC: [u8; 4] = *b"FXVF";

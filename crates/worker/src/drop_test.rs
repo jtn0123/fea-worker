@@ -980,9 +980,11 @@ peak needs a coarser mesh",
     kept.dedup();
     let frames: Vec<SurfaceFrame> = kept
         .into_iter()
-        .filter_map(|k| nodal.get(k))
-        .map(|f| {
+        .filter_map(|k| nodal.get(k).map(|f| (k, f)))
+        .map(|(k, f)| {
             let mut frame = nodal_frame(&surface, &time_label(f.time), &f.displacement, &f.von_mises);
+            frame.value = Some(f.time).filter(|t| t.is_finite());
+            frame.sample_index = u32::try_from(k).ok();
             if plastic && let Some(p) = &f.plastic_strain {
                 let values = surface.mesh_node.iter().map(|&m| p.get(m as usize).copied().unwrap_or(0.0) as f32).collect();
                 frame.fields.push(scalar_field(FIELD_PLASTIC_STRAIN, "", FieldLocation::Node, values));
@@ -1180,6 +1182,9 @@ pub fn drop_block_checks(out: &SolveOutput) -> OracleResult<Vec<Check>> {
     let surface = WireSurfaceField::from_bytes(&out.surface_field.to_bytes()?)?;
     let volume = WireVolumeField::from_bytes(&out.volume_field.as_ref().ok_or("no volume field")?.to_bytes()?)?;
     let frames_ok = surface.frames.iter().all(|f| f.fields.iter().any(|x| x.name == volume_field::VON_MISES));
+    // Each frame carries its exact time and saved-sample index, both rising.
+    let identity_ok = surface.frames.iter().all(|f| f.value.is_some() && f.sample_index.is_some())
+        && surface.frames.windows(2).all(|w| w[0].value < w[1].value && w[0].sample_index < w[1].sample_index);
     let volume_ok = volume.field(volume_field::VON_MISES).is_some() && volume.tet_corners.len() == out.summary.element_count;
     let first_ke = d.history.first().map_or(0.0, |p| p.kinetic_energy_j);
     let last_ke = d.history.last().map_or(0.0, |p| p.kinetic_energy_j);
@@ -1196,8 +1201,9 @@ pub fn drop_block_checks(out: &SolveOutput) -> OracleResult<Vec<Check>> {
         Check::at_most("energy balance (relative) < 5%", d.energy_balance_rel, 0.05),
         Check::new("impact velocity (m/s) ≈ 2.0", d.impact_velocity_m_s, ORACLE_SPEED_M_S, 0.01),
         Check::at_least("rebound keeps kinetic energy (KE_end / KE_0)", last_ke / first_ke.max(f64::MIN_POSITIVE), 0.5),
-        Check::at_least("FXSF v2 frames (≥ 5)", surface.frames.len() as f64, 5.0),
+        Check::at_least("FXSF frames (≥ 5)", surface.frames.len() as f64, 5.0),
         Check::new("FXSF frames carry von_mises_avg", f64::from(u8::from(frames_ok)), 1.0, 0.0),
+        Check::new("FXSF frames carry rising times and sample indices", f64::from(u8::from(identity_ok)), 1.0, 0.0),
         Check::new("FXVF v1 peak-stress field decodes", f64::from(u8::from(volume_ok)), 1.0, 0.0),
     ])
 }

@@ -122,7 +122,8 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
     }
 
     progress(WireStage::RecoveringStress, "Normalizing mode shapes", 0.85);
-    let ModeShapes { surface_field, volume_vtu, max_displacement_m } = mode_shapes(job, &qmesh, &layout, &freq.nodes, &freq.modes, mode_label)?;
+    let ModeShapes { surface_field, volume_vtu, max_displacement_m } =
+        mode_shapes(job, &qmesh, &layout, &freq.nodes, &freq.modes, mode_label, |m| m.frequency)?;
 
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
@@ -184,8 +185,8 @@ pub struct ModeShapes {
 }
 
 /// Scale each of `modes` (shapes per node in `solver_nodes` order) to unit peak surface
-/// amplitude and build its `FXSF` frame (labelled by `label(index, mode)`), plus the volume
-/// export when the job asks for it.
+/// amplitude and build its `FXSF` frame (labelled by `label(index, mode)`, identified by
+/// `value(mode)` and its index in `modes`), plus the volume export when the job asks for it.
 pub fn mode_shapes(
     job: &WireJob,
     qmesh: &QualityMesh,
@@ -193,6 +194,7 @@ pub fn mode_shapes(
     solver_nodes: &[u32],
     modes: &[Mode],
     label: impl Fn(usize, &Mode) -> String,
+    value: impl Fn(&Mode) -> f64,
 ) -> Result<ModeShapes, WorkerError> {
     let solver_idx = label_index(solver_nodes);
     // Mesh node `i` is solver node label `i + 1`.
@@ -206,7 +208,10 @@ pub fn mode_shapes(
         let shape: Vec<[f64; 3]> = surface.mesh_node.iter().map(|&n| shape_at(mode, n as usize)).collect();
         let peak = shape.iter().map(|u| vec3_norm(*u)).filter(|v| v.is_finite()).fold(0.0, f64::max);
         let scale = if peak > 0.0 { 1.0 / peak } else { 1.0 };
-        frames.push(mode_frame(label(k, mode), &shape, scale, peak > 0.0));
+        let mut frame = mode_frame(label(k, mode), &shape, scale, peak > 0.0);
+        frame.value = Some(value(mode)).filter(|v| v.is_finite());
+        frame.sample_index = u32::try_from(k).ok();
+        frames.push(frame);
         if job.export_volume_vtu {
             volume_shapes.push((0..qmesh.points.len()).map(|i| shape_at(mode, i).map(|c| c * scale)).collect::<Vec<_>>());
         }
@@ -234,6 +239,8 @@ pub fn mode_frame(label: String, shape: &[[f64; 3]], scale: f64, nonzero: bool) 
             scalar_field("disp_y", "", FieldLocation::Node, comp(1)),
             scalar_field("disp_z", "", FieldLocation::Node, comp(2)),
         ],
+        value: None,
+        sample_index: None,
     }
 }
 
@@ -471,6 +478,7 @@ mod tests {
         for (k, m) in modal.modes.iter().enumerate() {
             let frame = field.frame(k).expect("mode frame");
             assert_eq!(frame.label, format!("Mode {} ({:.2} Hz)", k + 1, m.frequency_hz));
+            assert_eq!((frame.value, frame.sample_index), (Some(m.frequency_hz), Some(k as u32)));
             assert_eq!(frame.max_displacement_m, 1.0);
             let names: Vec<&str> = frame.fields.iter().map(|f| f.name.as_str()).collect();
             assert_eq!(names, ["disp_mag", "disp_x", "disp_y", "disp_z"]);

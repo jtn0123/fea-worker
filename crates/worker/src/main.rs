@@ -1587,7 +1587,7 @@ fn static_frame(surface: &SurfaceMesh, res: &fieldcraft_solver::StaticResult, la
         scalar_field("disp_y", "m", FieldLocation::Node, comp(1)),
         scalar_field("disp_z", "m", FieldLocation::Node, comp(2)),
     ];
-    SurfaceFrame { label: label.into(), displacements_m, max_displacement_m: max_displacement_m.max(0.0), fields }
+    SurfaceFrame { label: label.into(), displacements_m, max_displacement_m: max_displacement_m.max(0.0), fields, value: None, sample_index: None }
 }
 
 /// 1-based solver node label -> its index in a solver result's per-node arrays.

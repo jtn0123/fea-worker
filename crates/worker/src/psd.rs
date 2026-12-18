@@ -244,6 +244,8 @@ pub fn nodal_frame(surface: &SurfaceMesh, label: &str, displacement: &[[f64; 3]]
             scalar_field("disp_y", "m", FieldLocation::Node, comp(1)),
             scalar_field("disp_z", "m", FieldLocation::Node, comp(2)),
         ],
+        value: None,
+        sample_index: None,
     }
 }
 
