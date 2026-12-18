@@ -1167,7 +1167,10 @@ fn solve_modal(job: &WireJob, built: ShellModel, progress: ProgressSink<'_>) -> 
             .collect();
         let peak = shape.iter().map(|d| vec3_norm(*d)).filter(|v| v.is_finite()).fold(0.0, f64::max);
         let scale = if peak > 0.0 { 1.0 / peak } else { 1.0 };
-        frames.push(modal::mode_frame(modal::mode_label(k, mode), &shape, scale, peak > 0.0));
+        let mut frame = modal::mode_frame(modal::mode_label(k, mode), &shape, scale, peak > 0.0);
+        frame.value = Some(mode.frequency).filter(|v| v.is_finite());
+        frame.sample_index = u32::try_from(k).ok();
+        frames.push(frame);
     }
     let mut summary = base_summary(job, sh, &mesh, &freq.stats, warnings, mesh_elapsed_ms, solve_elapsed_ms);
     summary.max_displacement_m = if frames.iter().any(|f| f.max_displacement_m > 0.0) { 1.0 } else { 0.0 };
@@ -1706,6 +1709,10 @@ mod tests {
         let got = modal.modes.first().expect("a mode").frequency_hz;
         assert!((got - f1).abs() / f1 < 0.03, "f1 {got} vs {f1}");
         assert_eq!(out.surface_field.frames.len(), 1);
+        // The frame carries its exact frequency and mode index, not only the rounded label.
+        let frame = out.surface_field.frames.first().expect("a frame");
+        assert_eq!(frame.value, Some(got));
+        assert_eq!(frame.sample_index, Some(0));
     }
 
     #[test]
