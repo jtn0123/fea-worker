@@ -441,8 +441,32 @@ fn validate_common(job: &WireJob, asm: &Assembly<'_>) -> Result<(), WorkerError>
     for (owner, r) in job_face_refs(job, asm) {
         asm.resolve(owner, std::slice::from_ref(&r))?;
     }
+    validate_distinct_load_faces(job, asm)?;
     validate_ties(job, asm)?;
     nonlinear::validate_contacts(job, asm)
+}
+
+/// Refuses a load that names one face twice (by name or by body reference): a force is spread
+/// over its faces' summed area, so a repeated face would halve it, and a shell pressure would act
+/// twice on that face. Separate loads on one face still add up.
+fn validate_distinct_load_faces(job: &WireJob, asm: &Assembly<'_>) -> Result<(), WorkerError> {
+    for l in active_loads(job) {
+        let refs = l.resolved_face_refs();
+        let mut seen = BTreeSet::new();
+        for (r, fid) in refs.iter().zip(asm.resolve(l.name(), &refs)?) {
+            if !seen.insert(fid) {
+                return Err(WorkerError::invalid_hint(
+                    Some(l.name()),
+                    format!(
+                        "face '{}' is listed more than once in this load, so it would count twice and the load would act at the wrong strength",
+                        asm.ref_label(r)
+                    ),
+                    "List each face once; to load a face harder, raise the load's value or add a separate load on it.",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The (point, direction) pairs the supports of one body hold.
@@ -3029,6 +3053,47 @@ mod tests {
         let mut job = axial_bar_job();
         job.material.young_pa = f64::NAN;
         assert_eq!(run(&job).0.err().map(|e| e.to_wire().code), Some(WireErrorCode::InvalidInput));
+    }
+
+    /// A force spreads over its faces' summed area, so naming `X_MAX` twice in one 1000 N pull
+    /// once applied 500 N. A face repeated in one load is refused before meshing, by name, by
+    /// body reference, and on an assembly body; two separate loads on one face still add.
+    #[test]
+    fn a_face_repeated_in_one_load_is_refused_before_meshing() {
+        let pull = |face_names: Vec<String>, face_refs: Vec<WireFaceRef>| WireLoad::ForceOnFaces {
+            name: "Pull".into(),
+            face_refs,
+            face_names,
+            force_n: [1000.0, 0.0, 0.0],
+        };
+        let r = |body: u32, f: &str| WireFaceRef { body, face: f.into() };
+        let mut by_name = axial_bar_job();
+        by_name.loads = vec![pull(vec!["X_MAX".into(), "X_MAX".into()], Vec::new())];
+        let mut by_ref = axial_bar_job();
+        by_ref.loads = vec![pull(Vec::new(), vec![r(0, "X_MAX"), r(0, "X_MAX")])];
+        let mut on_assembly = crate::tied::composite_bar_job();
+        on_assembly.loads = vec![pull(Vec::new(), vec![r(1, "X_MAX"), r(1, "X_MAX")])];
+        for (job, label) in [(by_name, "'X_MAX'"), (by_ref, "'X_MAX'"), (on_assembly, "'Aluminium::X_MAX'")] {
+            let (out, stages) = run(&job);
+            let wire = out.err().map(|e| e.to_wire()).expect("a repeated face is refused");
+            assert_eq!(wire.code, WireErrorCode::InvalidInput, "{wire:?}");
+            assert_eq!(wire.owner.as_deref(), Some("Pull"));
+            assert!(wire.message.contains(&format!("{label} is listed more than once")), "{}", wire.message);
+            assert!(wire.hint.as_deref().is_some_and(|h| h.contains("List each face once")), "{wire:?}");
+            assert!(!stages.contains(&WireStage::Meshing), "refused before meshing: {stages:?}");
+        }
+        // Two 500 N loads on X_MAX pull with 1000 N: δ = F L / E A = 1000 · 0.1 / (200e9 · 1e-4).
+        let mut job = axial_bar_job();
+        let half = |name: &str| WireLoad::ForceOnFaces {
+            name: name.into(),
+            face_refs: Vec::new(),
+            face_names: vec!["X_MAX".into()],
+            force_n: [500.0, 0.0, 0.0],
+        };
+        job.loads = vec![half("A"), half("B")];
+        let (summary, _) = run(&job).0.expect("two loads solve");
+        assert!((summary.applied_force_n[0] - 1000.0).abs() < 1e-9, "{:?}", summary.applied_force_n);
+        assert!((summary.max_displacement_m - 5e-6).abs() < 5e-9, "{}", summary.max_displacement_m);
     }
 
     fn code_and_hint(job: &WireJob) -> (WireErrorCode, Option<String>, Option<String>) {

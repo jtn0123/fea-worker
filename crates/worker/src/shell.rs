@@ -19,7 +19,9 @@
 //! 3. Supports and loads keep naming CAD faces. A face's shell nodes are the shell nodes nearest
 //!    to it: the nodes on it (distance zero, e.g. the clamped edge of a sheet where its thin side
 //!    face `X_MIN` is fixed) or, for a face across the wall from the shell surface (distance up to
-//!    the thickness), the nodes facing it. A fixed support clamps the rotations too.
+//!    the thickness), the nodes facing it. A fixed support clamps the rotations too. A pressure
+//!    acts on each shell triangle along that triangle's own area vector (turned round for the
+//!    skin across the wall), so on a curved wall it pushes where each facet faces.
 //! 4. A static study recovers the shell's surface stresses at the bottom and top of the section
 //!    (`res.shells`); each node takes the larger von Mises stress of the two skins over the
 //!    elements around it, so the peak bending stress on either side is what the contour shows.
@@ -60,6 +62,9 @@ const MAX_REFINE_ROUNDS: usize = 64;
 const DEFAULT_SIZE_FRACTION: f64 = 1.0 / 25.0;
 /// A face this much further from the shell than its thickness has no shell nodes.
 const FACE_REACH: f64 = 1.01;
+/// A skin across the wall holds the shell nodes up to this many times its nearest node's
+/// distance: a curved wall's faceted skins are not one distance apart everywhere.
+const FACING_SPREAD: f64 = 1.1;
 
 const OWNER: &str = "shell";
 
@@ -487,6 +492,16 @@ pub struct FaceNodes {
     pub edges: Vec<(u32, u32)>,
     /// Area-weighted outward normal of the CAD face (unit, or zero).
     pub normal: [f64; 3],
+    /// Per node of `nodes`: the summed area vectors of the CAD face's triangles nearest to it
+    /// (the face's local outward direction there; not normalised, zero if none).
+    pub node_normals: BTreeMap<u32, [f64; 3]>,
+}
+
+impl FaceNodes {
+    /// The face's local outward direction at shell node `i` (not normalised), or its mean normal.
+    fn local_normal(&self, i: u32) -> [f64; 3] {
+        self.node_normals.get(&i).copied().unwrap_or(self.normal)
+    }
 }
 
 /// Finds the shell nodes of CAD faces by proximity.
@@ -504,11 +519,11 @@ impl FaceLocator<'_> {
         if tris.is_empty() {
             return Err(WorkerError::EmptyBoundaryFace { owner: owner.to_string(), face: label.to_string() });
         }
-        let mut normal = [0.0; 3];
+        let tri_av: Vec<[f64; 3]> = tris.iter().map(|[a, b, c]| area_vector(*a, *b, *c)).collect();
+        let normal = tri_av.iter().fold([0.0; 3], |acc, v| add(acc, *v));
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
         for [a, b, c] in &tris {
-            normal = add(normal, area_vector(*a, *b, *c));
             for p in [a, b, c] {
                 for k in 0..3 {
                     lo[k] = lo[k].min(p[k]);
@@ -517,28 +532,42 @@ impl FaceLocator<'_> {
             }
         }
         let reach = FACE_REACH * self.thickness + self.eps;
-        let near_box = |p: [f64; 3]| (0..3).all(|k| p[k] >= lo[k] - reach && p[k] <= hi[k] + reach);
-        let mut distance: Vec<(u32, f64)> = Vec::new();
+        // Candidates up to the spread a curved skin across the wall needs (see below).
+        let far = FACING_SPREAD * reach;
+        let near_box = |p: [f64; 3]| (0..3).all(|k| p[k] >= lo[k] - far && p[k] <= hi[k] + far);
+        // Per candidate node: its distance to the face and the face's local outward direction
+        // there (the area vectors of the face triangles at that distance).
+        let mut near: Vec<(u32, f64, [f64; 3])> = Vec::new();
+        let mut ds: Vec<f64> = Vec::with_capacity(tris.len());
         for (i, &p) in self.mesh.points.iter().enumerate() {
             if !near_box(p) {
                 continue;
             }
-            let d = tris.iter().map(|[a, b, c]| point_triangle_distance(p, *a, *b, *c)).fold(f64::INFINITY, f64::min);
-            if d <= reach
+            ds.clear();
+            ds.extend(tris.iter().map(|[a, b, c]| point_triangle_distance(p, *a, *b, *c)));
+            let d = ds.iter().copied().fold(f64::INFINITY, f64::min);
+            if d <= far
                 && let Ok(i) = u32::try_from(i)
             {
-                distance.push((i, d));
+                let local = ds.iter().zip(&tri_av).filter(|(di, _)| **di <= d + self.eps).fold([0.0; 3], |acc, (_, v)| add(acc, *v));
+                near.push((i, d, local));
             }
         }
-        let d_min = distance.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
-        if !d_min.is_finite() {
+        let d_min = near.iter().map(|(_, d, _)| *d).fold(f64::INFINITY, f64::min);
+        if !d_min.is_finite() || d_min > reach {
             return Err(WorkerError::invalid_hint(
                 Some(owner),
                 format!("face '{label}' does not touch the shell (no shell node within the wall thickness of it)"),
                 "Pick a face on the shell surface, an edge face of the wall, or the skin across the wall from it.",
             ));
         }
-        let nodes: BTreeSet<u32> = distance.iter().filter(|(_, d)| *d <= d_min + self.eps).map(|(i, _)| *i).collect();
+        // A face on the shell, or a thin side face meeting it along a line, holds the nodes on it.
+        // A skin across the wall holds every node facing it: on a curved wall the shell's nodes sit
+        // between about `t cos(π/n)` and `t` from the faceted skin, not all at one distance.
+        let keep = |d: f64| if d_min <= self.eps { d <= d_min + self.eps } else { d <= FACING_SPREAD * d_min + self.eps };
+        let kept: Vec<&(u32, f64, [f64; 3])> = near.iter().filter(|(_, d, _)| keep(*d)).collect();
+        let nodes: BTreeSet<u32> = kept.iter().map(|(i, _, _)| *i).collect();
+        let node_normals: BTreeMap<u32, [f64; 3]> = kept.iter().map(|(i, _, v)| (*i, *v)).collect();
         let on = |i: u32| nodes.contains(&i);
         let face_tris: Vec<usize> = self.mesh.tris.iter().enumerate().filter(|(_, t)| t.iter().all(|&i| on(i))).map(|(k, _)| k).collect();
         let edges: Vec<(u32, u32)> = if face_tris.is_empty() {
@@ -547,14 +576,59 @@ impl FaceLocator<'_> {
             Vec::new()
         };
         let n = vec3_norm(normal);
-        Ok(FaceNodes { nodes: nodes.into_iter().collect(), tris: face_tris, edges, normal: if n > 0.0 { scale(normal, 1.0 / n) } else { [0.0; 3] } })
+        Ok(FaceNodes {
+            nodes: nodes.into_iter().collect(),
+            tris: face_tris,
+            edges,
+            normal: if n > 0.0 { scale(normal, 1.0 / n) } else { [0.0; 3] },
+            node_normals,
+        })
     }
 }
 
+/// Consistent nodal forces of a uniform pressure `pressure_pa` on CAD face `on` (positive pushes
+/// into the part, against the face's outward normal), added to `forces`. Each shell triangle on
+/// the face carries `−p · s · A⃗` for its own area vector `A⃗` (a third to each corner), with
+/// `s = ±1` from the face's local outward direction at its corners, so a skin across the wall
+/// pushes the other way and a closed tube's pressure sums to zero. A thin side face meeting the
+/// shell along a line carries `−p · t · L · n` per shell edge, `n` the side face's local outward
+/// normal. Returns `false` (and adds nothing) when the face meets the shell at single nodes only.
+fn pressure_forces(mesh: &ShellMesh, on: &FaceNodes, pressure_pa: f64, thickness: f64, forces: &mut BTreeMap<u32, [f64; 3]>) -> bool {
+    let mut push = |i: u32, f: [f64; 3]| {
+        let slot = forces.entry(i).or_insert([0.0; 3]);
+        *slot = add(*slot, f);
+    };
+    if !on.tris.is_empty() {
+        for &k in &on.tris {
+            let Some(&t) = mesh.tris.get(k) else { continue };
+            let [a, b, c] = mesh.corners(t);
+            let av = area_vector(a, b, c);
+            let local = t.iter().fold([0.0; 3], |acc, &i| add(acc, on.local_normal(i)));
+            let side = if dot(av, local) < 0.0 { -1.0 } else { 1.0 };
+            let f = scale(av, -pressure_pa * side / 3.0);
+            for i in t {
+                push(i, f);
+            }
+        }
+    } else if !on.edges.is_empty() {
+        for &(a, b) in &on.edges {
+            let len = mesh.edge_len(a, b);
+            let local = add(on.local_normal(a), on.local_normal(b));
+            let n = vec3_norm(local);
+            let dir = if n > 0.0 { scale(local, 1.0 / n) } else { on.normal };
+            let f = scale(dir, -pressure_pa * thickness * len / 2.0);
+            push(a, f);
+            push(b, f);
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
 /// Per-node shares (summing to 1) of a total force spread uniformly over a face's shell area
-/// (triangles), its shell line (edges) or, failing both, its nodes alike. Also returns the
-/// measure (area or length, `None` for bare nodes) the shares came from.
-fn shares(mesh: &ShellMesh, on: &FaceNodes) -> (BTreeMap<u32, f64>, Option<f64>) {
+/// (triangles), its shell line (edges) or, failing both, its nodes alike.
+fn shares(mesh: &ShellMesh, on: &FaceNodes) -> BTreeMap<u32, f64> {
     let mut w: BTreeMap<u32, f64> = BTreeMap::new();
     let mut total = 0.0;
     if !on.tris.is_empty() {
@@ -576,11 +650,10 @@ fn shares(mesh: &ShellMesh, on: &FaceNodes) -> (BTreeMap<u32, f64>, Option<f64>)
         }
     }
     if total > 0.0 && total.is_finite() {
-        let measure = Some(total);
-        (w.into_iter().map(|(i, x)| (i, x / total)).collect(), measure)
+        w.into_iter().map(|(i, x)| (i, x / total)).collect()
     } else {
         let n = on.nodes.len().max(1) as f64;
-        (on.nodes.iter().map(|&i| (i, 1.0 / n)).collect(), None)
+        on.nodes.iter().map(|&i| (i, 1.0 / n)).collect()
     }
 }
 
@@ -650,8 +723,6 @@ struct ShellModel {
     mesh: ShellMesh,
     model: Model,
     warnings: Vec<String>,
-    /// The applied nodal forces (0-based shell node -> N), for the strain energy.
-    nodal_forces: BTreeMap<u32, [f64; 3]>,
     mesh_elapsed_ms: u64,
 }
 
@@ -825,7 +896,7 @@ fn build_model(job: &WireJob, sh: &WireShellSection, progress: ProgressSink<'_>)
                     if all.tris.is_empty() {
                         all.edges = edge_seen.into_iter().collect();
                     }
-                    let (w, _) = shares(&mesh, &all);
+                    let w = shares(&mesh, &all);
                     for (i, s) in w {
                         let f = nodal_forces.entry(i).or_insert([0.0; 3]);
                         *f = add(*f, scale(*force_n, s));
@@ -833,21 +904,12 @@ fn build_model(job: &WireJob, sh: &WireShellSection, progress: ProgressSink<'_>)
                 }
                 WireLoad::Pressure { pressure_pa, .. } => {
                     for (_, on) in nodes_of(name, &l.resolved_face_refs())? {
-                        // Positive pressure pushes into the part: against the face's outward normal.
-                        let (w, measure) = shares(&mesh, &on);
-                        let Some(measure) = measure else {
+                        if !pressure_forces(&mesh, &on, *pressure_pa, sh.thickness_m, &mut nodal_forces) {
                             return Err(WorkerError::invalid_hint(
                                 Some(name),
                                 "the pressure's face meets the shell at single nodes only, so it has no area to act on",
                                 "Apply the pressure on a face of the shell surface or on an edge face of the wall.",
                             ));
-                        };
-                        // A side face meets the shell along a line: its area is length × thickness.
-                        let area = if on.tris.is_empty() { measure * sh.thickness_m } else { measure };
-                        let total = scale(on.normal, -pressure_pa * area);
-                        for (i, s) in w {
-                            let f = nodal_forces.entry(i).or_insert([0.0; 3]);
-                            *f = add(*f, scale(total, s));
                         }
                     }
                 }
@@ -865,7 +927,7 @@ fn build_model(job: &WireJob, sh: &WireShellSection, progress: ProgressSink<'_>)
             model.set_load_active(step.0, &load_name, true)?;
         }
     }
-    Ok(ShellModel { mesh, model, warnings, nodal_forces, mesh_elapsed_ms })
+    Ok(ShellModel { mesh, model, warnings, mesh_elapsed_ms })
 }
 
 /// The 1-based FieldCraft label of 0-based index `i`.
@@ -997,8 +1059,33 @@ fn skin_stress(mesh: &ShellMesh, res: &fieldcraft_solver::StaticResult) -> SkinS
     SkinStress { node_vm, node_p_max: finite_or_zero(node_p_max), node_p_min: finite_or_zero(node_p_min), corner_vm }
 }
 
+/// The shell's strain energy `U = ½ Σₑ uₑᵀ Kₑ uₑ` (J) from each element's stiffness and its
+/// nodes' displacements `u` and rotations `rot` (0-based shell nodes). Summed element by element
+/// it counts every load alike, gravity and other body loads included, not only the nodal forces
+/// the worker applied.
+fn strain_energy(mesh: &ShellMesh, job: &WireJob, sh: &WireShellSection, u: &[[f64; 3]], rot: &[[f64; 3]]) -> Result<f64, WorkerError> {
+    let elastic = Elastic::Isotropic { young: job.material.young_pa, poisson: job.material.poisson };
+    let section = fieldcraft_fem::shell::ShellSection::new(sh.thickness_m, sh.offset, &elastic)
+        .map_err(|e| WorkerError::Internal(format!("the shell section for the strain energy: {e}")))?;
+    let mut energy = 0.0;
+    for (k, &t) in mesh.tris.iter().enumerate() {
+        let element = |e| fieldcraft_solver::Error::element(u32::try_from(k + 1).unwrap_or(u32::MAX), e);
+        let kmat = fieldcraft_fem::shell::Shell::new(ElementKind::Tri3, &mesh.corners(t), section).and_then(|s| s.stiffness()).map_err(element)?;
+        let ue: Vec<f64> = t
+            .iter()
+            .flat_map(|&i| {
+                let d = u.get(i as usize).copied().unwrap_or_default();
+                let r = rot.get(i as usize).copied().unwrap_or_default();
+                [d[0], d[1], d[2], r[0], r[1], r[2]]
+            })
+            .collect();
+        energy += 0.5 * kmat.mul_vec(&ue).iter().zip(&ue).map(|(f, x)| f * x).sum::<f64>();
+    }
+    Ok(if energy.is_finite() { energy } else { 0.0 })
+}
+
 fn solve_static_shell(job: &WireJob, sh: &WireShellSection, built: ShellModel, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let ShellModel { mesh, model, mut warnings, nodal_forces, mesh_elapsed_ms } = built;
+    let ShellModel { mesh, model, mut warnings, mesh_elapsed_ms } = built;
     progress(WireStage::Solving, "Solving the shell", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
@@ -1020,15 +1107,8 @@ fn solve_static_shell(job: &WireJob, sh: &WireShellSection, built: ShellModel, p
     let imbalance = vec3_norm(add(applied, reaction));
     let applied_norm = vec3_norm(applied);
     let equilibrium_error_rel = if applied_norm > 1e-12 { imbalance / applied_norm } else { imbalance };
-    // Linear: U = ½ Σ f·u over the applied nodal forces and the reactions at prescribed motions.
-    let mut work = 0.0;
-    for (&i, f) in &nodal_forces {
-        work += dot(*f, u.get(i as usize).copied().unwrap_or_default());
-    }
-    for (k, r) in res.reaction.iter().enumerate() {
-        work += dot(*r, res.displacement.get(k).copied().unwrap_or_default());
-    }
-    let strain_energy_j = 0.5 * work;
+    let rot: Vec<[f64; 3]> = (0..n).map(|i| at(i).and_then(|k| res.rotation.get(k)).copied().unwrap_or_default()).collect();
+    let strain_energy_j = strain_energy(&mesh, job, sh, &u, &rot)?;
 
     let as_f32 = |v: &[f64]| v.iter().map(|x| *x as f32).collect::<Vec<f32>>();
     let displacements_m: Vec<[f32; 3]> = u.iter().map(|d| d.map(|c| c as f32)).collect();
@@ -1336,6 +1416,279 @@ mod tests {
         let expected = 1000.0 * b * l.powi(4) / (8.0 * 200e9 * b * t.powi(3) / 12.0);
         let tip = tip_mean(&out.surface_field, "disp_z").expect("tip");
         assert!((tip + expected).abs() / expected < 0.03, "tip {tip} vs {expected}");
+    }
+
+    /// Pressure from the skin across the wall (`Z_MIN`, outward `−z`) pushes the shell on `Z_MAX`
+    /// up: `+p a b`.
+    #[test]
+    fn pressure_on_the_skin_across_a_flat_wall_pushes_up() {
+        let mut job = cantilever_shell_job();
+        job.loads = vec![WireLoad::Pressure { name: "Under".into(), face_refs: Vec::new(), face_names: vec!["Z_MIN".into()], pressure_pa: 1000.0 }];
+        let out = solve(&job).expect("solves");
+        assert!((out.summary.applied_force_n[2] - 2.0).abs() < 1e-9, "{:?}", out.summary.applied_force_n);
+        assert!(out.summary.equilibrium_error_rel < 1e-6);
+    }
+
+    // ------------------------------------------------------------ curved walls
+
+    /// Radius, height (m) and facets of the test cylinders.
+    const TUBE_R: f64 = 0.010;
+    const TUBE_H: f64 = 0.030;
+    const TUBE_FACETS: usize = 48;
+    const TUBE_T: f64 = 0.001;
+
+    /// A cylinder sector about `z` (angles `0..span`, `span = 2π` closes it) of outer radius `r`,
+    /// an optional bore of radius `r_in` and height `h`, faceted into `n` segments. Faces: `OUTER`
+    /// (radially out), `INNER` (towards the axis, with a bore), `BOTTOM` (`−z`), `TOP` (`+z`)
+    /// and, for an open sector, the flat cuts `CUT0` (at angle 0) and `CUT1` (at `span`).
+    /// Every triangle is wound to its face's outward side.
+    fn sector_geometry(r: f64, r_in: Option<f64>, h: f64, span: f64, n: usize) -> WireGeometry {
+        let full = (span - std::f64::consts::TAU).abs() < 1e-12;
+        let ring = |rad: f64, z: f64, k: usize| {
+            let a = span * k as f64 / n as f64;
+            [rad * a.cos(), rad * a.sin(), z]
+        };
+        let mut g = WireGeometry {
+            positions_m: Vec::new(),
+            triangles: Vec::new(),
+            tri_face: Vec::new(),
+            faces: Vec::new(),
+            cad_volume_m3: None,
+            weld_distance_m: 1e-9,
+        };
+        // Adds triangle pqr to face f, wound so its normal agrees with `out`.
+        let tri = |g: &mut WireGeometry, f: u32, p: [f64; 3], q: [f64; 3], s: [f64; 3], out: [f64; 3]| {
+            let (q, s) = if dot(area_vector(p, q, s), out) >= 0.0 { (q, s) } else { (s, q) };
+            let base = g.positions_m.len() as u32;
+            g.positions_m.extend([p, q, s]);
+            g.triangles.push([base, base + 1, base + 2]);
+            g.tri_face.push(f);
+        };
+        let mut names = vec!["OUTER", "BOTTOM", "TOP"];
+        if r_in.is_some() {
+            names.push("INNER");
+        }
+        if !full {
+            names.extend(["CUT0", "CUT1"]);
+        }
+        let id = |name: &str| names.iter().position(|x| *x == name).unwrap() as u32;
+        let inner = r_in.unwrap_or(0.0);
+        for k in 0..n {
+            let mid = span * (k as f64 + 0.5) / n as f64;
+            let radial = [mid.cos(), mid.sin(), 0.0];
+            let (a0, a1, b0, b1) = (ring(r, 0.0, k), ring(r, 0.0, k + 1), ring(r, h, k), ring(r, h, k + 1));
+            tri(&mut g, id("OUTER"), a0, a1, b1, radial);
+            tri(&mut g, id("OUTER"), a0, b1, b0, radial);
+            let (c0, c1, d0, d1) = (ring(inner, 0.0, k), ring(inner, 0.0, k + 1), ring(inner, h, k), ring(inner, h, k + 1));
+            if r_in.is_some() {
+                let towards = radial.map(|c| -c);
+                tri(&mut g, id("INNER"), c0, c1, d1, towards);
+                tri(&mut g, id("INNER"), c0, d1, d0, towards);
+                tri(&mut g, id("BOTTOM"), a0, a1, c1, [0.0, 0.0, -1.0]);
+                tri(&mut g, id("BOTTOM"), a0, c1, c0, [0.0, 0.0, -1.0]);
+                tri(&mut g, id("TOP"), b0, b1, d1, [0.0, 0.0, 1.0]);
+                tri(&mut g, id("TOP"), b0, d1, d0, [0.0, 0.0, 1.0]);
+            } else {
+                tri(&mut g, id("BOTTOM"), [0.0; 3], a0, a1, [0.0, 0.0, -1.0]);
+                tri(&mut g, id("TOP"), [0.0, 0.0, h], b0, b1, [0.0, 0.0, 1.0]);
+            }
+        }
+        if !full {
+            for (name, k, sign) in [("CUT0", 0, -1.0), ("CUT1", n, 1.0)] {
+                let a = span * k as f64 / n as f64;
+                let out = [-a.sin() * sign, a.cos() * sign, 0.0];
+                let (p0, p1, q0, q1) = (ring(inner, 0.0, k), ring(r, 0.0, k), ring(inner, h, k), ring(r, h, k));
+                tri(&mut g, id(name), p0, p1, q1, out);
+                tri(&mut g, id(name), p0, q1, q0, out);
+            }
+        }
+        g.faces = names
+            .iter()
+            .map(|n| fx_sim_wire::WireFace { persistent_name: (*n).into(), inferred: false, cad_area_m2: None, analytic: None })
+            .collect();
+        g
+    }
+
+    /// A shell of `OUTER` (1 mm steel), clamped along its top edge and pressed by `p` on `faces`.
+    fn tube_shell_job(g: WireGeometry, faces: &[&str], p: f64) -> WireJob {
+        let mut job = crate::oracles::job(
+            "tube-shell",
+            g,
+            crate::oracles::mesh(0.0025),
+            vec![crate::oracles::fixed("Clamp", &["TOP"])],
+            vec![WireLoad::Pressure {
+                name: "P".into(),
+                face_refs: Vec::new(),
+                face_names: faces.iter().map(|f| (*f).into()).collect(),
+                pressure_pa: p,
+            }],
+        );
+        job.material = crate::steel_no_poisson();
+        job.material.poisson = 0.3;
+        job.shell = Some(WireShellSection { face_names: vec!["OUTER".into()], thickness_m: TUBE_T, offset: 0.0 });
+        job
+    }
+
+    /// Radial displacement and von Mises stress at the shell node nearest mid-height on the `+x`
+    /// side.
+    fn mid_wall(out: &SolveOutput) -> (f64, f64) {
+        let sf = &out.surface_field;
+        let target = [TUBE_R, 0.0, 0.5 * TUBE_H];
+        let d2 = |p: &[f32; 3]| (0..3).map(|k| (f64::from(p[k]) - target[k]).powi(2)).sum::<f64>();
+        let k = (0..sf.positions_m.len()).min_by(|&i, &j| d2(&sf.positions_m[i]).total_cmp(&d2(&sf.positions_m[j]))).unwrap();
+        let frame = sf.frame0().unwrap();
+        let p = sf.positions_m[k].map(f64::from);
+        let u = frame.displacements_m[k].map(f64::from);
+        let radial = (u[0] * p[0] + u[1] * p[1]) / (p[0] * p[0] + p[1] * p[1]).sqrt();
+        (radial, f64::from(sf.field(0, "von_mises_avg").unwrap().values[k]))
+    }
+
+    /// Uniform pressure around a closed tube has no resultant: each facet pushes along its own
+    /// area vector and those sum to zero round the tube. (One summed face normal, normalised and
+    /// scaled by the whole area, once gave this tube a 1.875 N side push.) Locally it still acts:
+    /// far from the clamp the wall carries the hoop stress `p R / t` (von Mises `p R / t` with no
+    /// axial stress, the ends being open), up to the facets' own bending.
+    #[test]
+    fn uniform_pressure_round_a_closed_tube_has_no_resultant() {
+        let p = 1000.0;
+        let out = solve(&tube_shell_job(sector_geometry(TUBE_R, None, TUBE_H, std::f64::consts::TAU, TUBE_FACETS), &["OUTER"], p)).expect("solves");
+        let gross = p * std::f64::consts::TAU * TUBE_R * TUBE_H;
+        assert!(vec3_norm(out.summary.applied_force_n) < 1e-12 * gross, "{:?}", out.summary.applied_force_n);
+        assert!(vec3_norm(out.summary.reaction_force_n) < 1e-9 * gross, "{:?}", out.summary.reaction_force_n);
+        let (radial, vm) = mid_wall(&out);
+        let hoop = p * TUBE_R / TUBE_T;
+        assert!((vm - hoop).abs() < 0.15 * hoop, "mid-wall von Mises {vm} vs p R / t = {hoop}");
+        // Outside pressure squeezes the tube in: u_r = −p R² / (E t).
+        let expected = -p * TUBE_R * TUBE_R / (200e9 * TUBE_T);
+        assert!((radial - expected).abs() < 0.1 * expected.abs(), "u_r {radial} vs {expected}");
+    }
+
+    /// Uniform pressure on half a tube pushes with `p` times its projected area `2 R H`, towards
+    /// the axis (`−y`): the facets' area vectors sum exactly to the chord's.
+    #[test]
+    fn pressure_on_a_half_tube_pushes_its_projected_area() {
+        let p = 1000.0;
+        let out = solve(&tube_shell_job(sector_geometry(TUBE_R, None, TUBE_H, std::f64::consts::PI, TUBE_FACETS), &["OUTER"], p)).expect("solves");
+        let expected = [0.0, -p * 2.0 * TUBE_R * TUBE_H, 0.0];
+        let f = out.summary.applied_force_n;
+        assert!(vec3_norm(sub(f, expected)) < 1e-9 * expected[1].abs(), "{f:?} vs {expected:?}");
+        assert!(out.summary.equilibrium_error_rel < 1e-6, "{}", out.summary.equilibrium_error_rel);
+    }
+
+    /// The bore of a tube is the skin across the wall from the `OUTER` shell: each shell facet
+    /// takes the bore's pressure the other way round, so a full tube still has no resultant but
+    /// swells (`u_r = +p R² / E t` on the shell's radius), and a half tube is pushed out with
+    /// `+p 2 R H` (the shell's projected area). Both skins pressed at once cancel.
+    #[test]
+    fn pressure_in_the_bore_pushes_each_facet_outwards() {
+        let p = 1000.0;
+        let bore = Some(TUBE_R - TUBE_T);
+        let tube = sector_geometry(TUBE_R, bore, TUBE_H, std::f64::consts::TAU, TUBE_FACETS);
+        let out = solve(&tube_shell_job(tube.clone(), &["INNER"], p)).expect("solves");
+        assert!(vec3_norm(out.summary.applied_force_n) < 1e-12 * p * TUBE_R * TUBE_H, "{:?}", out.summary.applied_force_n);
+        let (radial, vm) = mid_wall(&out);
+        let expected = p * TUBE_R * TUBE_R / (200e9 * TUBE_T);
+        assert!((radial - expected).abs() < 0.1 * expected, "u_r {radial} vs {expected}");
+        assert!(vm > 0.5 * p * TUBE_R / TUBE_T, "{vm}");
+
+        let half = sector_geometry(TUBE_R, bore, TUBE_H, std::f64::consts::PI, TUBE_FACETS);
+        let out = solve(&tube_shell_job(half.clone(), &["INNER"], p)).expect("solves");
+        let expected = [0.0, p * 2.0 * TUBE_R * TUBE_H, 0.0];
+        let f = out.summary.applied_force_n;
+        assert!(vec3_norm(sub(f, expected)) < 1e-9 * expected[1], "{f:?} vs {expected:?}");
+
+        let out = solve(&tube_shell_job(half, &["INNER", "OUTER"], p)).expect("solves");
+        assert!(vec3_norm(out.summary.applied_force_n) < 1e-12 * p * TUBE_R * TUBE_H, "{:?}", out.summary.applied_force_n);
+        assert!(out.summary.max_displacement_m < 1e-15, "{}", out.summary.max_displacement_m);
+    }
+
+    // ------------------------------------------------------------ repeated faces and energy
+
+    /// A face named twice in one load (by name or by body reference) is refused: it once doubled
+    /// a shell pressure. Two loads on the same face still add.
+    #[test]
+    fn a_face_repeated_in_one_shell_load_is_refused() {
+        let base = clamped_plate_job();
+        let press = |face_names: Vec<String>, face_refs: Vec<fx_sim_wire::WireFaceRef>| WireLoad::Pressure {
+            name: "Twice".into(),
+            face_refs,
+            face_names,
+            pressure_pa: 1000.0,
+        };
+        let r = |f: &str| fx_sim_wire::WireFaceRef { body: 0, face: f.into() };
+        for load in [press(vec!["Z_MAX".into(), "Z_MAX".into()], Vec::new()), press(Vec::new(), vec![r("Z_MAX"), r("Z_MAX")])] {
+            let mut job = base.clone();
+            job.loads = vec![load];
+            let err = solve(&job).err().expect("a repeated face is refused").to_wire();
+            assert_eq!(err.code, fx_sim_wire::WireErrorCode::InvalidInput, "{err:?}");
+            assert!(err.message.contains("'Z_MAX' is listed more than once"), "{}", err.message);
+            assert!(err.hint.as_deref().is_some_and(|h| h.contains("List each face once")), "{err:?}");
+        }
+        // Two separate 1 kPa loads on Z_MAX push 2 q a².
+        let mut job = base.clone();
+        let one = press(vec!["Z_MAX".into()], Vec::new());
+        job.loads = vec![
+            one.clone(),
+            WireLoad::Pressure { name: "Again".into(), face_refs: Vec::new(), face_names: vec!["Z_MAX".into()], pressure_pa: 1000.0 },
+        ];
+        let out = solve(&job).expect("two loads solve");
+        let (a, _, _, q) = CLAMPED_PLATE;
+        assert!((out.summary.applied_force_n[2] + 2.0 * q * a * a).abs() < 1e-9, "{:?}", out.summary.applied_force_n);
+    }
+
+    /// Independent work `½ Σ f·u` of a cantilever plate's self-weight (each triangle's
+    /// `ρ t A g` a third to each corner: the consistent load of a flat three-node element with
+    /// no offset) and of a `+z` force `F` spread along its tip edge by length.
+    fn plate_work(out: &SolveOutput, g: f64, tip_force: f64) -> f64 {
+        let sf = &out.surface_field;
+        let (l, b, t) = PLATE;
+        let u: Vec<[f64; 3]> = sf.frame0().unwrap().displacements_m.iter().map(|d| d.map(f64::from)).collect();
+        let at = |i: u32| sf.positions_m[i as usize].map(f64::from);
+        let mut work = 0.0;
+        for tri in &sf.tri_indices {
+            let [p, q, s] = tri.map(at);
+            let weight = 7850.0 * t * vec3_norm(area_vector(p, q, s)) * g / 3.0;
+            work += tri.iter().map(|&i| -weight * u[i as usize][2]).sum::<f64>();
+        }
+        for e in &sf.element_edges {
+            let (p, q) = (at(e[0]), at(e[1]));
+            if (p[0] - l).abs() < 1e-7 && (q[0] - l).abs() < 1e-7 {
+                work += tip_force * vec3_norm(sub(p, q)) / b * 0.5 * (u[e[0] as usize][2] + u[e[1] as usize][2]);
+            }
+        }
+        0.5 * work
+    }
+
+    /// The plate under its own weight stores energy (it once reported exactly 0 J, gravity not
+    /// being a nodal force the worker applied): `U = ½ Σ f·u` over the consistent gravity loads,
+    /// and close to the beam's `q² L⁵ / 40 E I` with `q = ρ g b t`. With a tip force on top, `U`
+    /// counts both loads' work.
+    #[test]
+    fn shell_strain_energy_counts_gravity() {
+        let g = 9.81;
+        let mut job = cantilever_shell_job();
+        job.loads = vec![WireLoad::Gravity { name: "Weight".into(), acceleration_m_s2: [0.0, 0.0, -g] }];
+        let out = solve(&job).expect("gravity solves");
+        let u = out.summary.strain_energy_j;
+        let work = plate_work(&out, g, 0.0);
+        assert!(u > 0.0 && (u - work).abs() < 1e-5 * work, "U {u} vs ½ f·u {work}");
+        let (l, b, t) = PLATE;
+        let q = 7850.0 * g * b * t;
+        let beam = q * q * l.powi(5) / (40.0 * 200e9 * b * t.powi(3) / 12.0);
+        assert!((u - beam).abs() < 0.03 * beam, "U {u} vs beam {beam}");
+
+        let mut job = cantilever_shell_job();
+        job.loads.push(WireLoad::Gravity { name: "Weight".into(), acceleration_m_s2: [0.0, 0.0, -g] });
+        let out = solve(&job).expect("gravity and tip force solve");
+        let u = out.summary.strain_energy_j;
+        let work = plate_work(&out, g, TIP_FORCE_N);
+        assert!((u - work).abs() < 1e-5 * work, "U {u} vs ½ f·u {work}");
+        // The tip force alone: U = F² L³ / 6 E I for the beam.
+        let out = solve(&cantilever_shell_job()).expect("tip force solves");
+        let alone = out.summary.strain_energy_j;
+        assert!((alone - plate_work(&out, 0.0, TIP_FORCE_N)).abs() < 1e-5 * alone);
+        let beam = TIP_FORCE_N * TIP_FORCE_N * l.powi(3) / (6.0 * 200e9 * b * t.powi(3) / 12.0);
+        assert!((alone - beam).abs() < 0.03 * beam, "U {alone} vs beam {beam}");
     }
 
     #[test]
