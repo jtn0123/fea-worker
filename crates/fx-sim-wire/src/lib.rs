@@ -1513,9 +1513,12 @@ pub struct WireFatigueConfig {
 pub struct WireFatigueSummary {
     pub load_ratio: f64,
     pub mean_stress: WireMeanStressCorrection,
-    /// Shortest life over the part in cycles (`1e9` = infinite life).
+    /// Shortest life over the part in cycles (`1e9` = infinite life: a display cap, set when
+    /// `infinite_life`; a finite life is reported as computed and can exceed it only when the
+    /// endurance knee `N_e` does).
     pub min_life_cycles: f64,
-    /// Largest Miner damage `design_cycles / life`.
+    /// Largest Miner damage `design_cycles / life` (`0` for an infinite life, whatever the
+    /// design life).
     pub max_damage: f64,
     /// Smallest fatigue safety factor `S_e / σ_eq`.
     pub min_fatigue_sf: f64,
