@@ -42,3 +42,39 @@ jobs:
 
       - name: Self-test oracle gates
         run: cargo run --release -- self-test
+
+  macos:
+    name: Tests and self-test (macOS Apple Silicon)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the channel, components and the wasm32 target.
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests (release)
+        run: cargo test --locked --release
+
+      - name: Self-test oracle gates
+        run: cargo run --locked --release -- self-test
+
+      - name: Verify worker version JSON
+        run: |
+          out="$(./target/release/fea-worker version --json)"
+          printf '%s\n' "$out"
+          python3 - "$out" "$GITHUB_SHA" <<'PY'
+          import json
+          import sys
+
+          info = json.loads(sys.argv[1])
+          sha = sys.argv[2]
+          assert info.get("protocol_version") == 3, f"expected protocol_version 3, got {info!r}"
+          rev = info.get("worker_git_rev", "")
+          assert isinstance(rev, str) and len(rev) >= 8, f"expected >=8-char worker_git_rev, got {rev!r}"
+          assert "-dirty" not in rev, f"unexpected dirty worker_git_rev: {rev!r}"
+          assert sha.startswith(rev), f"worker_git_rev {rev!r} does not match GITHUB_SHA {sha!r}"
+          PY
