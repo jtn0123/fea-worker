@@ -1267,6 +1267,9 @@ fn phase_5a_cfd_flow_and_summary_round_trip() {
         assert_eq!(axis.unit()[index], sign);
     }
     assert_eq!((FIELD_VELOCITY_MAG, FIELD_PRESSURE), ("velocity_mag", "pressure"));
+    // The components pair into one vector as `<base>_x/_y/_z`, as the heat flux's do.
+    assert_eq!((FIELD_VELOCITY_X, FIELD_VELOCITY_Y, FIELD_VELOCITY_Z), ("velocity_x", "velocity_y", "velocity_z"));
+    assert_eq!((FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z), ("heat_flux_x", "heat_flux_y", "heat_flux_z"));
 
     let mut summary = golden_bundle().summary;
     assert!(!serde_json::to_string(&summary).expect("summary").contains("\"cfd\""), "absent CFD results are left out");

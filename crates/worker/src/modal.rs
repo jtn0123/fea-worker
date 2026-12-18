@@ -170,7 +170,7 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
         psd: None,
         cfd: None,
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field: None })
+    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field: None })
 }
 
 /// The normalized mode shapes of an eigen solve (modal or buckling), ready to write.

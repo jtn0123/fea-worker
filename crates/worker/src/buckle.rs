@@ -172,7 +172,7 @@ pub fn solve_buckle_job(job: &WireJob, prepared: Prepared, progress: ProgressSin
         psd: None,
         cfd: None,
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field: None })
+    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field: None })
 }
 
 /// Solve the buckling step, turning a part the loads only stiffen into a result with no

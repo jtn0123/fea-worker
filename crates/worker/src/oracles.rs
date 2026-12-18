@@ -738,9 +738,12 @@ pub fn topology_cantilever_job(quadratic: bool) -> WireJob {
 /// - the grey measure `M_n = 4 mean ρ(1 − ρ)` at most `0.10`: the grey-edged SIMP leaves
 ///   `M_n ≈ 0.45`; at `β = 64` only elements whose filtered density lies within
 ///   `atanh(0.9) / 64 ≈ 0.023` of `η = 0.5` are grey, about `2 / β ≈ 3%` of the filter's
-///   transition band (measured `0.035`);
+///   transition band (measured `0.008`: with the adaptive move limits the boundary settles
+///   instead of flipping between updates, so few filtered densities are left near `η`; `0.035`
+///   with a fixed move limit);
 /// - `C_final / C_initial ≤ 0.194`, no more than 10% above the grey-edged design's `0.1757` on the
-///   same mesh (measured `0.1325`: a 0/1 design wastes no penalized half-dense material);
+///   same mesh (measured `0.1287`, `0.1325` with a fixed move limit: a 0/1 design wastes no
+///   penalized half-dense material);
 /// - `β` at the cap and the FXVF filtered density `ρ̃` for the STL export;
 /// - a minimum member thickness of 8 mm raises the filter radius from the automatic ≈ 5.6 mm to
 ///   `8 mm` (radius = thickness × 1.0: a design bar at least one radius wide keeps its full

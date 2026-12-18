@@ -65,8 +65,9 @@ type ProgressSink<'a> = &'a mut dyn FnMut(WireStage, &str, f32);
 struct SolveOutput {
     summary: WireResultSummary,
     surface_field: WireSurfaceField,
-    /// The volumetric VTK XML document, when [`WireJob::export_volume_vtu`] asked for it.
-    volume_vtu: Option<String>,
+    /// The volumetric VTK XML document's bytes, when [`WireJob::export_volume_vtu`] asked for it
+    /// (ASCII text, or a CFD lattice's appended raw binary).
+    volume_vtu: Option<Vec<u8>>,
     /// The `FXVF` section-cut field of a solid static, thermal, thermal-stress or nonlinear
     /// static solve (Phase 5C); `None` for every other study or a mesh past the `FXVF` limits.
     volume_field: Option<fx_sim_wire::WireVolumeField>,
@@ -1287,7 +1288,7 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
     let (mut summary, surface_field) = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
     let volume_vtu = if job.export_volume_vtu { Some(vtu::volume_vtu(&qmesh, &res, &layout.cell_body_ids())?) } else { None };
     let volume_field = volume_field::from_static(&qmesh, &res, &[], &mut summary.warnings);
-    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
+    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
 }
 
 /// How long meshing and solving took, and how far the mesh volume is from the CAD volume.
@@ -2648,7 +2649,7 @@ fn run_job_folder(dir: &Path, max_threads_override: Option<usize>) -> Result<(),
     let vtu_path = results_dir.join(VOLUME_VTU_FILE);
     match volume_vtu {
         Some(doc) => {
-            write_atomic(&vtu_path, doc.as_bytes())?;
+            write_atomic(&vtu_path, &doc)?;
             summary.volume_vtu_file = Some(VOLUME_VTU_FILE.into());
         }
         // A rerun without the export must not leave an older run's volume behind.
@@ -3376,7 +3377,7 @@ mod tests {
             job.export_volume_vtu = true;
             job.mesh.quadratic = quadratic;
             let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("bar solves");
-            let doc = out.volume_vtu.expect("volume exported");
+            let doc = String::from_utf8(out.volume_vtu.expect("volume exported")).expect("ASCII mesh.vtu");
             let (nodes, cells) = (out.summary.node_count, out.summary.element_count);
             assert!(doc.starts_with("<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">"));
             assert!(doc.contains(&format!("<Piece NumberOfPoints=\"{nodes}\" NumberOfCells=\"{cells}\">")));

@@ -363,7 +363,7 @@ pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'
         psd: Some(psd),
         cfd: None,
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
+    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
 }
 
 // ---------------------------------------------------------------- analytical oracle

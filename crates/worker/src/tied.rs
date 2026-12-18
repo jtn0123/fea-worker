@@ -363,7 +363,7 @@ mod tests {
         assert!(names.iter().any(|n| n == "Steel::X_MAX") && names.iter().any(|n| n == "Aluminium::X_MIN"), "{names:?}");
         assert!(names.iter().all(|n| n.contains("::")));
         // The volume export tags every cell with its body.
-        let vtu = out.volume_vtu.expect("vtu asked for");
+        let vtu = String::from_utf8(out.volume_vtu.expect("vtu asked for")).expect("ASCII mesh.vtu");
         assert!(vtu.contains("Name=\"body_id\""), "no body_id in the VTU");
         // Strain energy: F δ / 2 with per-body materials.
         let expected = 0.5 * BAR_FORCE_N * composite_bar_delta();

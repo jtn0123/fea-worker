@@ -578,7 +578,7 @@ pub fn solve_harmonic_job(
         psd: None,
         cfd: None,
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field: None })
+    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field: None })
 }
 
 // ---------------------------------------------------------------- oracles (self-test Gate 11)

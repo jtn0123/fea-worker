@@ -69,10 +69,16 @@
 //! - `volume_field.bin` (`FXVF` v1), for SolidCraft's live section-cut plane: a regular grid of
 //!   at most 22 × 18 × 18 vertices over the box, each grid cube split into five tetrahedra
 //!   (alternating with the parity of `i + j + k`, so neighbouring cubes share their face
-//!   diagonals and the mesh has no cracks), with the same fields sampled trilinearly from the
-//!   lattice. A wind tunnel keeps the whole box, its bodies included; internal flow keeps only
+//!   diagonals and the mesh has no cracks), with the same fields and the velocity components
+//!   `velocity_x`, `velocity_y`, `velocity_z` (m/s, zero inside solids) sampled trilinearly from
+//!   the lattice. A wind tunnel keeps the whole box, its bodies included; internal flow keeps only
 //!   the cubes that reach into the fluid (or, with heat, a conducting wall), so a cut through a
 //!   bend shows the duct and not the empty corner of its box.
+//! - `mesh.vtu`, when the job asks for the volume export: the full-resolution lattice, one
+//!   `VTK_VOXEL` per cell (fluid and solid), with the velocity, speed, pressure and (with heat)
+//!   temperature of the summary's frame and the `solid` and `body_id` cell markers
+//!   ([`vtu::lattice_volume_vtu`]); a lattice over [`VOLUME_VTU_MAX_CELLS`] cells is left out with
+//!   a warning, and the export falls back to the section field.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
@@ -92,15 +98,15 @@ use fieldcraft_model::{
     Procedure, Profile, Steady, Step, Turbulence,
 };
 use fx_sim_wire::{
-    FIELD_PRESSURE, FIELD_TEMPERATURE, FIELD_VELOCITY_MAG, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireCfdConvergence,
-    WireCfdResidual, WireCfdStopReason, WireCfdSummary, WireFlowAxis, WireFlowMode, WireGeometry, WireJob, WireMaterial, WireResultSummary,
-    WireStage, WireStreamline, WireSurfaceField, WireVolumeField, WireVolumeScalar,
+    FIELD_PRESSURE, FIELD_TEMPERATURE, FIELD_VELOCITY_MAG, FIELD_VELOCITY_X, FIELD_VELOCITY_Y, FIELD_VELOCITY_Z, FieldLocation, PROTOCOL_VERSION,
+    SurfaceFrame, WireAnalysisType, WireCfdConvergence, WireCfdResidual, WireCfdStopReason, WireCfdSummary, WireFlowAxis, WireFlowMode, WireGeometry,
+    WireJob, WireMaterial, WireResultSummary, WireStage, WireStreamline, WireSurfaceField, WireVolumeField, WireVolumeScalar,
 };
 
 use crate::assembly::Assembly;
 use crate::errors::WorkerError;
 use crate::oracles::{Check, OracleResult};
-use crate::{ProgressSink, SolveOutput, scalar_field, worker_info};
+use crate::{ProgressSink, SolveOutput, scalar_field, vtu, worker_info};
 
 /// The owner named in a CFD study's input errors.
 const OWNER: &str = "CFD study";
@@ -200,6 +206,14 @@ pub const SLICE_FACE: &str = "cfd_mid_plane";
 const VOLUME_LONG_VERTICES: usize = 22;
 const VOLUME_SHORT_VERTICES: usize = 18;
 const VOLUME_MAX_TETS: usize = 25_000;
+/// Most lattice cells the volume export (`mesh.vtu`) writes. The appended binary voxel costs
+/// about 79 bytes (eight `Int32` connectivity indices, its offset and type, five or six `Float32`
+/// values, its `solid` and `body_id` markers, and a `Float32` corner point; measured: the CFD
+/// demo's 152 064 cells write 12.0 MB in a few milliseconds), so this cap keeps the document
+/// under about 80 MB, a sixth of the app's 512 MiB result cache, and far inside the `Int32`
+/// indices; a finer lattice than that is a study whose volume is better cut than exported. The
+/// automatic grid ([`AUTO_MAX_CELLS`]) always fits.
+const VOLUME_VTU_MAX_CELLS: usize = 1_000_000;
 
 /// A CFD study's inputs, read from [`WireAnalysisType::CfdFlow`].
 #[derive(Debug, Clone, Copy)]
@@ -856,6 +870,9 @@ struct Built {
     averaged: bool,
     /// Whether Smagorinsky's subgrid turbulence model is enabled.
     les: bool,
+    /// Per lattice cell: the 0-based body whose volume holds it (the first, where bodies
+    /// overlap), `-1` for none.
+    body_cell: Vec<i32>,
 }
 
 /// Extract the steady (or second-half time-averaged, when `averaged == true`) cell-centered
@@ -992,6 +1009,7 @@ fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOu
     }
     let surface_field = surface_field(&p, &asm.geometry, &result, &post, cht_out.as_ref())?;
     let volume_field = volume_field(&p, &plan, &result, &post, cht_out.as_ref())?;
+    let volume_vtu = if job.export_volume_vtu { volume_vtu(&p, &result, &built, &post, cht_out.as_ref(), &mut warnings)? } else { None };
     let fluid_volume = post.fluid_cells as f64 * plan.spacing.powi(3);
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
@@ -1039,7 +1057,7 @@ fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOu
         cfd: Some(post.summary),
     };
     progress(WireStage::WritingResults, "Flow results ready", 1.0);
-    Ok((SolveOutput { summary, surface_field, volume_vtu: None, volume_field: Some(volume_field) }, cht_out))
+    Ok((SolveOutput { summary, surface_field, volume_vtu, volume_field: Some(volume_field) }, cht_out))
 }
 
 /// Voxelise the bodies, decide the layout and build the FieldCraft model and its obstacles.
@@ -1069,8 +1087,13 @@ fn build_model(
         Ok(mine)
     })?;
     let mut inside = vec![false; n];
-    for mine in &body_masks {
-        for (all, m) in inside.iter_mut().zip(mine) {
+    let mut body_cell = vec![-1i32; n];
+    for (b, mine) in body_masks.iter().enumerate() {
+        let id = i32::try_from(b).unwrap_or(i32::MAX);
+        for ((all, owner), m) in inside.iter_mut().zip(body_cell.iter_mut()).zip(mine) {
+            if *m && !*all {
+                *owner = id;
+            }
             *all |= *m;
         }
     }
@@ -1247,7 +1270,7 @@ fn build_model(
             lattice.speed / 3f64.sqrt().recip()
         ));
     }
-    Ok(Built { model, obstacles, layout, conducting, conducting_bodies, length, monitors, window_steps, averaged, les: lattice.les })
+    Ok(Built { model, obstacles, layout, conducting, conducting_bodies, length, monitors, window_steps, averaged, les: lattice.les, body_cell })
 }
 
 /// The box's length along the flow: along the inlet's axis, plus along the outlet's when the
@@ -1779,7 +1802,8 @@ const ODD_TETS: [[usize; 4]; 5] = [[0, 3, 5, 6], [1, 0, 3, 5], [2, 0, 3, 6], [4,
 
 /// The `FXVF` v1 field for section cuts: a regular grid of tetrahedra over the box (internal
 /// flow: only the cubes that reach into a fluid or conducting cell, with no unused vertices)
-/// with the final frame's speed, pressure and (with heat) temperature, sampled trilinearly from
+/// with the final frame's speed, velocity components (`velocity_x`, `velocity_y`, `velocity_z`,
+/// zero inside solids), pressure and (with heat) temperature, sampled trilinearly from
 /// the lattice (fluid cells for the flow, fluid and conducting cells for the heat), and zero
 /// displacements.
 fn volume_field(
@@ -1800,6 +1824,7 @@ fn volume_field(
     let vertex = |i: usize, j: usize, k: usize| i + nx * (j + ny * k);
     let mut positions = Vec::with_capacity(nx * ny * nz);
     let (mut speed, mut pressure, mut temperature) = (Vec::new(), Vec::new(), Vec::new());
+    let mut velocity: [Vec<f32>; 3] = Default::default();
     for k in 0..nz {
         for j in 0..ny {
             for i in 0..nx {
@@ -1809,14 +1834,17 @@ fn volume_field(
                 let flow = st.as_ref().and_then(|st| {
                     let v = [0, 1, 2].map(|a| masked(st, &post.fluid, |c| frame.velocity.get(c).map(|v| f64::from(v[a]))));
                     let pr = masked(st, &post.fluid, |c| frame.pressure.get(c).map(|v| f64::from(*v)))?;
-                    Some((norm(v.map(|x| x.unwrap_or(0.0))), pr))
+                    Some((v.map(|x| x.unwrap_or(0.0)), pr))
                 });
                 // Inside a solid: no flow, and the nearest fluid cell's pressure.
-                let (s, pr) = flow.unwrap_or_else(|| {
+                let (v, pr) = flow.unwrap_or_else(|| {
                     let near = nearest_cell(grid, x, is_fluid);
-                    (0.0, near.and_then(|c| frame.pressure.get(c)).map_or(p.outlet_pressure, |v| f64::from(*v)))
+                    ([0.0; 3], near.and_then(|c| frame.pressure.get(c)).map_or(p.outlet_pressure, |v| f64::from(*v)))
                 });
-                speed.push(s as f32);
+                speed.push(norm(v) as f32);
+                for (component, value) in velocity.iter_mut().zip(v) {
+                    component.push(value as f32);
+                }
                 pressure.push(pr as f32);
                 if p.thermal {
                     let t = st.as_ref().and_then(|st| masked(st, &heat_cells, celsius));
@@ -1865,8 +1893,14 @@ fn volume_field(
             }
         }
     }
-    let mut fields =
-        vec![WireVolumeScalar { name: FIELD_VELOCITY_MAG.into(), values: speed }, WireVolumeScalar { name: FIELD_PRESSURE.into(), values: pressure }];
+    let [vx, vy, vz] = velocity;
+    let mut fields = vec![
+        WireVolumeScalar { name: FIELD_VELOCITY_MAG.into(), values: speed },
+        WireVolumeScalar { name: FIELD_VELOCITY_X.into(), values: vx },
+        WireVolumeScalar { name: FIELD_VELOCITY_Y.into(), values: vy },
+        WireVolumeScalar { name: FIELD_VELOCITY_Z.into(), values: vz },
+        WireVolumeScalar { name: FIELD_PRESSURE.into(), values: pressure },
+    ];
     if p.thermal {
         fields.push(WireVolumeScalar { name: FIELD_TEMPERATURE.into(), values: temperature });
     }
@@ -1899,6 +1933,54 @@ fn volume_field(
         tet_corners: tets,
         fields,
     })
+}
+
+/// The warning when a lattice of `cells` cells is over [`VOLUME_VTU_MAX_CELLS`] for `mesh.vtu`.
+fn lattice_too_large_warning(cells: usize) -> Option<String> {
+    (cells > VOLUME_VTU_MAX_CELLS).then(|| {
+        format!(
+            "The flow lattice has {cells} cells, above the {VOLUME_VTU_MAX_CELLS} of a volume export: too large for a volume .vtu; export uses the \
+coarse section field (a larger cell size gives the full lattice)"
+        )
+    })
+}
+
+/// The volume export (`mesh.vtu`): the whole lattice at the summary's frame, one voxel per cell
+/// ([`vtu::lattice_volume_vtu`]), solid cells with zero velocity and the outlet's reference
+/// pressure (their lattice pressure is not a flow value). A lattice over
+/// [`VOLUME_VTU_MAX_CELLS`] is left out with a warning.
+fn volume_vtu(
+    p: &CfdParams,
+    result: &FluidResult,
+    built: &Built,
+    post: &Post,
+    cht_out: Option<&cht::ChtOutput>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<Vec<u8>>, WorkerError> {
+    let grid = &result.grid;
+    let n = grid.len();
+    if let Some(w) = lattice_too_large_warning(n) {
+        warnings.push(w);
+        return Ok(None);
+    }
+    let frame = result.frames.get(post.frame).ok_or_else(|| WorkerError::Internal("the flow solve wrote no frame".into()))?;
+    let solid: Vec<bool> = post.fluid.iter().map(|f| !f).collect();
+    let reference = p.outlet_pressure as f32;
+    let pressure: Vec<f32> = (0..n)
+        .map(|c| if post.fluid.get(c).copied().unwrap_or(false) { frame.pressure.get(c).copied().unwrap_or(reference) } else { reference })
+        .collect();
+    let temperature = if p.thermal { cht_out.map(|c| c.temperature_c.as_slice()) } else { None };
+    let doc = vtu::lattice_volume_vtu(&vtu::LatticeCells {
+        origin: grid.origin,
+        spacing: grid.spacing,
+        cells: grid.cells,
+        velocity_m_s: &frame.velocity,
+        pressure_pa: &pressure,
+        temperature_c: temperature,
+        solid: &solid,
+        body_id: &built.body_cell,
+    })?;
+    Ok(Some(doc))
 }
 
 // ---------------------------------------------------------------- Gate 15 oracles
@@ -2084,7 +2166,7 @@ pub fn cfd_duct_oracle() -> OracleResult<Vec<Check>> {
     let c = out.summary.cfd.as_ref().ok_or("the CFD study wrote no CFD summary")?;
     let re = 1.204 * DUCT_VELOCITY * 0.02 / 1.825e-5;
     let fxsf = fxsf_has(&out, &[FIELD_VELOCITY_MAG, FIELD_PRESSURE])?;
-    let fxvf = fxvf_has(&out, &[FIELD_VELOCITY_MAG, FIELD_PRESSURE])?;
+    let fxvf = fxvf_has(&out, &[FIELD_VELOCITY_MAG, FIELD_VELOCITY_X, FIELD_VELOCITY_Y, FIELD_VELOCITY_Z, FIELD_PRESSURE])?;
     let compressible = out.summary.warnings.iter().filter(|w| ["Mach", "density varies", "envelope"].iter().any(|k| w.contains(k))).count();
     let peak = c.max_velocity_m_s / DUCT_VELOCITY;
     let mut checks = if cfg!(debug_assertions) {
@@ -2108,7 +2190,7 @@ pub fn cfd_duct_oracle() -> OracleResult<Vec<Check>> {
         Check::at_most("compressibility warnings (Mach, density spread)", compressible as f64, 0.0),
         Check::at_least("streamlines traced", c.streamlines.len() as f64, 1.0),
         Check::new("FXSF v2 velocity_mag + pressure decode", f64::from(u8::from(fxsf)), 1.0, 0.0),
-        Check::new("FXVF v1 velocity_mag + pressure decode", f64::from(u8::from(fxvf)), 1.0, 0.0),
+        Check::new("FXVF v1 velocity_mag + velocity_x/y/z + pressure decode", f64::from(u8::from(fxvf)), 1.0, 0.0),
     ]);
     Ok(checks)
 }
@@ -2167,7 +2249,7 @@ pub fn cfd_heated_block_oracle() -> OracleResult<Vec<Check>> {
     let ceiling = cube_conduction_rise_ceiling(BLOCK_POWER_W, side, AIR_CONDUCTIVITY, solid_k);
     let fields = [FIELD_VELOCITY_MAG, FIELD_PRESSURE, FIELD_TEMPERATURE];
     let fxsf = fxsf_has(&out, &fields)?;
-    let fxvf = fxvf_has(&out, &fields)?;
+    let fxvf = fxvf_has(&out, &[FIELD_VELOCITY_MAG, FIELD_VELOCITY_X, FIELD_VELOCITY_Y, FIELD_VELOCITY_Z, FIELD_PRESSURE, FIELD_TEMPERATURE])?;
     let mach_warnings = out.summary.warnings.iter().filter(|w| w.contains("Mach")).count();
     // The heated cube's grid runs the inlet at the preferred lattice speed (Mach = u_lat √3).
     let local_mach = c.max_velocity_m_s / BLOCK_VELOCITY * LATTICE_SPEED * 3f64.sqrt();
@@ -2193,7 +2275,7 @@ pub fn cfd_heated_block_oracle() -> OracleResult<Vec<Check>> {
         Check::at_most("compressibility (Mach) warnings", mach_warnings as f64, 0.0),
         Check::at_least("streamlines traced", c.streamlines.len() as f64, 1.0),
         Check::new("FXSF v2 velocity_mag + pressure + temperature decode", f64::from(u8::from(fxsf)), 1.0, 0.0),
-        Check::new("FXVF v1 velocity_mag + pressure + temperature decode", f64::from(u8::from(fxvf)), 1.0, 0.0),
+        Check::new("FXVF v1 velocity_mag + velocity_x/y/z + pressure + temperature decode", f64::from(u8::from(fxvf)), 1.0, 0.0),
     ]);
     Ok(checks)
 }
@@ -2504,9 +2586,11 @@ mod tests {
             *p.cell = 0.004;
             *p.steps = 60;
         });
+        job.export_volume_vtu = true;
         let out = solve(&job).unwrap();
         let c = out.summary.cfd.as_ref().unwrap();
         assert_eq!(c.grid_dims[2], 8 + 5 + 15);
+        assert_lattice_vtu(out.volume_vtu.as_deref().unwrap(), c, true);
         let field = WireSurfaceField::from_bytes(&out.surface_field.to_bytes().unwrap()).unwrap();
         assert_eq!(field.face_names.last().map(String::as_str), Some(SLICE_FACE));
         let frame = field.frames.first().unwrap();
@@ -2524,11 +2608,25 @@ mod tests {
         let volume = WireVolumeField::from_bytes(&bytes).unwrap();
         assert!(volume.tet_corners.len() <= VOLUME_MAX_TETS);
         assert!(volume.displacements_m.iter().all(|d| *d == [0.0; 3]));
-        for name in [FIELD_VELOCITY_MAG, FIELD_PRESSURE, FIELD_TEMPERATURE] {
+        for name in [FIELD_VELOCITY_MAG, FIELD_VELOCITY_X, FIELD_VELOCITY_Y, FIELD_VELOCITY_Z, FIELD_PRESSURE, FIELD_TEMPERATURE] {
             let f = volume.field(name).unwrap();
             assert_eq!(f.values.len(), volume.positions_m.len());
             assert!(f.values.iter().all(|v| v.is_finite()));
         }
+        // The components make up the speed at every vertex (zero inside the block), and the
+        // flow runs along −Z.
+        let component = |name: &str| &volume.field(name).unwrap().values;
+        let (speed, vx, vy, vz) =
+            (component(FIELD_VELOCITY_MAG), component(FIELD_VELOCITY_X), component(FIELD_VELOCITY_Y), component(FIELD_VELOCITY_Z));
+        for (((s, x), y), z) in speed.iter().zip(vx).zip(vy).zip(vz) {
+            let from_components = (x * x + y * y + z * z).sqrt();
+            assert!((from_components - s).abs() <= 1e-5 * (1.0 + s), "|({x}, {y}, {z})| = {from_components} against {s}");
+            if *s == 0.0 {
+                assert_eq!([*x, *y, *z], [0.0; 3]);
+            }
+        }
+        assert!(speed.contains(&0.0), "some vertices lie inside the block");
+        assert!(vz.iter().sum::<f32>() < 0.0, "the flow runs along −Z");
         let at = |v: u32| volume.positions_m[v as usize].map(f64::from);
         let mut total = 0.0;
         for t in &volume.tet_corners {
@@ -2550,6 +2648,85 @@ mod tests {
         }
         assert!(c.streamlines.len() <= SEEDS_PER_SIDE * SEEDS_PER_SIDE);
     }
+    /// The CFD `mesh.vtu` (appended raw binary, decoded by [`vtu::appended::read`], which also
+    /// checks that every array sits at the offset its XML names): one `VTK_VOXEL` per lattice cell
+    /// in lattice order on the shared corner points, its corners in VTK's x-fastest order, the
+    /// speed the velocity's magnitude, solid cells (the block's, every one inside body 0) still
+    /// with zero velocity, and the fluid cells those of the summary.
+    fn assert_lattice_vtu(bytes: &[u8], c: &WireCfdSummary, thermal: bool) {
+        let [nx, ny, nz] = c.grid_dims;
+        let (cells, points) = (nx * ny * nz, (nx + 1) * (ny + 1) * (nz + 1));
+        let doc = vtu::appended::read(bytes);
+        assert_eq!((doc.points, doc.cells), (points, cells));
+        assert!(doc.xml.starts_with("<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\""));
+        assert!(doc.xml.contains("<CellData Vectors=\"Velocity_m_s\" Scalars=\"Speed_m_s\">"));
+        assert_eq!(doc.get("Points").ty, "Float32", "a lattice near the origin writes single-precision points");
+        let floats = |name: &str| -> Vec<f64> { doc.get(name).values.clone() };
+        let ints = |name: &str| -> Vec<i64> { doc.get(name).values.iter().map(|v| *v as i64).collect() };
+        let (velocity, speed, pressure) = (floats("Velocity_m_s"), floats("Speed_m_s"), floats("Pressure_Pa"));
+        let (solid, body, conn, offsets, types) = (ints("solid"), ints("body_id"), ints("connectivity"), ints("offsets"), ints("types"));
+        let xyz = floats("Points");
+        assert_eq!((velocity.len(), speed.len(), pressure.len(), solid.len(), body.len()), (3 * cells, cells, cells, cells, cells));
+        assert_eq!((xyz.len(), conn.len(), offsets.len(), types.len()), (3 * points, 8 * cells, cells, cells));
+        assert!(types.iter().all(|t| *t == i64::from(vtu::VTK_VOXEL)));
+        assert!(offsets.iter().enumerate().all(|(k, o)| *o == 8 * (k as i64 + 1)));
+        assert_eq!(doc.arrays.contains_key("Temperature_C"), thermal);
+        if thermal {
+            let t = floats("Temperature_C");
+            assert!(t.len() == cells && t.iter().all(|t| t.is_finite()));
+            assert!(t.iter().copied().fold(f64::NEG_INFINITY, f64::max) > BLOCK_INLET_C, "the heated block is warmer than the inlet");
+        }
+        let h = c.cell_size_m;
+        let point = |p: i64| -> [f64; 3] { std::array::from_fn(|a| xyz[3 * p as usize + a]) };
+        let origin = point(conn[0]);
+        for cell in 0..cells {
+            let corners: Vec<[f64; 3]> = conn[8 * cell..8 * cell + 8].iter().map(|p| point(*p)).collect();
+            // Lattice order: cell (i, j, k) at index i + nx (j + ny k), its lowest corner first.
+            let ijk = [cell % nx, cell / nx % ny, cell / (nx * ny)];
+            for a in 0..3 {
+                assert!((corners[0][a] - origin[a] - ijk[a] as f64 * h).abs() < 1e-4 * h, "cell {cell} {ijk:?}");
+            }
+            // VTK_VOXEL: corner m is the lowest corner moved by bit 0 along x, 1 along y, 2 along z.
+            for (m, q) in corners.iter().enumerate() {
+                for a in 0..3 {
+                    let step = if m >> a & 1 == 1 { h } else { 0.0 };
+                    assert!((q[a] - corners[0][a] - step).abs() < 1e-4 * h, "cell {cell} corner {m}: {q:?} from {:?}", corners[0]);
+                }
+            }
+        }
+        // The shared corner points are distinct, so neighbours share faces and there are no cracks.
+        let mut seen = std::collections::HashSet::new();
+        for p in 0..points as i64 {
+            assert!(seen.insert(point(p).map(|v| (v / h).round() as i64)), "point {p} repeats");
+        }
+        let mut solids = 0;
+        for cell in 0..cells {
+            let v = &velocity[3 * cell..3 * cell + 3];
+            let magnitude = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            assert!((magnitude - speed[cell]).abs() <= 1e-6 * (1.0 + speed[cell]), "cell {cell}: |{v:?}| against {}", speed[cell]);
+            assert!(pressure[cell].is_finite());
+            match solid[cell] {
+                1 => {
+                    solids += 1;
+                    assert_eq!((v, speed[cell]), (&[0.0; 3][..], 0.0), "solid cell {cell}");
+                    assert_eq!(body[cell], 0, "a wind tunnel's solid cells are the block's");
+                }
+                0 => assert_eq!(body[cell], -1, "the air is in no body"),
+                other => panic!("solid = {other}"),
+            }
+        }
+        assert_eq!(cells - solids, c.fluid_cells);
+        assert!(solids > 0 && velocity.chunks(3).map(|v| v[2]).sum::<f64>() < 0.0, "the block is solid and the flow runs along −Z");
+    }
+
+    #[test]
+    fn only_a_lattice_over_the_cap_skips_its_volume_export() {
+        assert!(lattice_too_large_warning(VOLUME_VTU_MAX_CELLS).is_none());
+        assert!(lattice_too_large_warning(AUTO_MAX_CELLS).is_none(), "an automatic grid always exports");
+        let w = lattice_too_large_warning(VOLUME_VTU_MAX_CELLS + 1).unwrap();
+        assert!(w.contains("1000001 cells") && w.contains("too large for a volume .vtu; export uses the coarse section field"), "{w}");
+    }
+
     #[test]
     fn the_volume_grid_keeps_to_its_budget_and_splits_cubes_without_cracks() {
         // Gate 15's wind tunnel: 22 vertices along, the same spacing across. A cube would need

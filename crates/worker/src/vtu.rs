@@ -5,7 +5,9 @@
 //! stresses of a thermal stress study ([`thermal_volume_vtu`]); a nonlinear static study adds
 //! its plastic strain and contact pressure ([`nonlinear_volume_vtu`]); a transient thermal study
 //! exports its final temperature and heat flux ([`thermal_volume_vtu`]); a harmonic study exports
-//! its peak frequency's response ([`harmonic_volume_vtu`]).
+//! its peak frequency's response ([`harmonic_volume_vtu`]); a CFD study exports its flow lattice,
+//! one voxel per cell, with the velocity, speed, pressure and temperature, in VTK XML's appended
+//! raw binary form ([`lattice_volume_vtu`]).
 //!
 //! # Node order
 //! FieldCraft's Tet10 node order is the four corners, then the mid-side nodes of edges
@@ -26,6 +28,11 @@ use crate::errors::WorkerError;
 pub const VTK_TETRA: u8 = 10;
 /// `VTK_QUADRATIC_TETRA`.
 pub const VTK_QUADRATIC_TETRA: u8 = 24;
+/// `VTK_VOXEL`: an axis-aligned brick.
+pub const VTK_VOXEL: u8 = 11;
+/// The corner offsets `(i, j, k)` of a `VTK_VOXEL`'s eight points, in VTK's order: `x` fastest,
+/// then `y`, then `z` (not `VTK_HEXAHEDRON`'s order, which runs round each face).
+pub const VTK_VOXEL_CORNERS: [[usize; 3]; 8] = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]];
 
 /// VTK slot `k` of a quadratic tetrahedron takes FieldCraft node `FC_TO_VTK_TET10[k]`.
 pub const FC_TO_VTK_TET10: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -396,6 +403,275 @@ pub fn fields_volume_vtu(
     })
 }
 
+/// A CFD flow lattice and its values, one per cell; cell `(i, j, k)` (`i < cells[0]` and so on)
+/// is index `i + cells[0] (j + cells[1] k)` and spans `origin + (i, j, k) spacing` to
+/// `origin + (i + 1, j + 1, k + 1) spacing`.
+pub struct LatticeCells<'a> {
+    pub origin: [f64; 3],
+    pub spacing: f64,
+    pub cells: [usize; 3],
+    /// Velocity in m/s (written as zero in solid cells).
+    pub velocity_m_s: &'a [[f32; 3]],
+    /// Gauge pressure in Pa.
+    pub pressure_pa: &'a [f32],
+    /// Temperature in °C, for a study with heat.
+    pub temperature_c: Option<&'a [f64]>,
+    /// Whether the flow may not enter the cell (a body, or outside an internal flow's passage).
+    pub solid: &'a [bool],
+    /// The 0-based body whose volume holds the cell, `-1` for none.
+    pub body_id: &'a [i32],
+}
+
+/// Largest `|coordinate| / spacing` of a lattice whose corner points are written in single
+/// precision. A coordinate `x` rounds to `f32` within `|x| 2⁻²⁴`, so within `2¹²` cells of the
+/// origin a corner moves by at most `2⁻¹²` of a cell: each voxel edge stays within `2⁻¹¹` (0.05%)
+/// of the spacing and its volume within about 0.15% of `h³`. A lattice is planned round the
+/// parts, so it reaches tens of cells from the origin (the CFD demo: under 50, a few millionths of
+/// a cell); one farther out (a fine lattice round a part placed far from the origin) writes
+/// `Float64` points instead.
+const F32_POINTS_REACH: f64 = 4096.0;
+
+/// Where a lattice array goes in the document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    CellData,
+    Points,
+    Cells,
+}
+
+/// One array of the appended block: its XML attributes, its byte length and how to write its
+/// little-endian bytes.
+struct Appended<'a> {
+    section: Section,
+    ty: &'static str,
+    name: &'static str,
+    components: usize,
+    bytes: usize,
+    fill: Fill<'a>,
+}
+
+/// Appends an array's little-endian bytes.
+type Fill<'a> = Box<dyn Fn(&mut Vec<u8>) + 'a>;
+
+/// A CFD flow lattice as a VTK XML UnstructuredGrid document (SI units, temperatures in °C): one
+/// `VTK_VOXEL` per lattice cell, fluid and solid, on points at the cell corners (shared between
+/// neighbouring cells, `x` fastest, then `y`, then `z`).
+///
+/// Cell data: `Velocity_m_s` (vector, the default; zero in solid cells), `Speed_m_s` (its
+/// magnitude, the default scalar), `Pressure_Pa`, with heat `Temperature_C` (all `Float32`, as the
+/// lattice holds them), then `solid` (`Int8`: `1` where the flow may not enter, `0` in the fluid)
+/// and `body_id` (`Int32`, as in the other volume exports, so an assembly of any size fits: the
+/// 0-based body whose volume holds the cell, `-1` for none).
+///
+/// Unlike the other volume exports (ASCII), the lattice is written in VTK XML's appended raw
+/// binary form, as it has several times more cells than a solid mesh: the XML part (version
+/// `1.0`, `header_type="UInt64"`) names every array with `format="appended"` and its `offset`,
+/// then `<AppendedData encoding="raw">_` is followed by each array in turn, a `UInt64` byte count
+/// and its little-endian values. The `_` right after that tag is the only marker; the XML before
+/// it is ordinary text. The points are `Float32` (exact to a small share of a cell, see
+/// [`F32_POINTS_REACH`]) or else `Float64`; `connectivity` and `offsets` are `Int32`, `types`
+/// `UInt8`. About 80 bytes a cell.
+pub fn lattice_volume_vtu(l: &LatticeCells<'_>) -> Result<Vec<u8>, WorkerError> {
+    let [nx, ny, nz] = l.cells;
+    let too_large = || WorkerError::Internal("the lattice is too large for mesh.vtu".into());
+    let cells = nx.checked_mul(ny).and_then(|c| c.checked_mul(nz)).ok_or_else(too_large)?;
+    let points = (nx + 1).checked_mul(ny + 1).and_then(|c| c.checked_mul(nz + 1)).ok_or_else(too_large)?;
+    if !(l.spacing.is_finite() && l.spacing > 0.0 && l.origin.iter().all(|v| v.is_finite())) {
+        return Err(WorkerError::Internal(format!("a lattice spacing of {} m at {:?} in mesh.vtu", l.spacing, l.origin)));
+    }
+    // `Int32` connectivity and offsets: every point index and the last offset `8 · cells` fit.
+    let int32 = |n: usize| i32::try_from(n).ok();
+    let (Some(_), Some(_)) = (int32(points), cells.checked_mul(8).and_then(int32)) else {
+        return Err(WorkerError::Internal(format!("{cells} cells and {points} points are past the Int32 indices of mesh.vtu")));
+    };
+    let lengths = [l.velocity_m_s.len(), l.pressure_pa.len(), l.solid.len(), l.body_id.len(), l.temperature_c.map_or(cells, <[f64]>::len)];
+    if lengths.iter().any(|&n| n != cells) {
+        return Err(WorkerError::Internal(format!("{lengths:?} lattice values for {cells} cells in mesh.vtu")));
+    }
+
+    let coordinate = move |a: usize, i: usize| l.origin[a] + i as f64 * l.spacing;
+    let reach = (0..3).map(|a| coordinate(a, 0).abs().max(coordinate(a, l.cells[a]).abs())).fold(0.0, f64::max);
+    let f32_points = reach / l.spacing <= F32_POINTS_REACH;
+    let corners = move |out: &mut Vec<u8>, write: &dyn Fn(&mut Vec<u8>, f64)| {
+        for k in 0..=nz {
+            for j in 0..=ny {
+                for i in 0..=nx {
+                    write(out, coordinate(0, i));
+                    write(out, coordinate(1, j));
+                    write(out, coordinate(2, k));
+                }
+            }
+        }
+    };
+    let velocity =
+        move |c: usize| if l.solid.get(c).copied().unwrap_or(true) { [0.0; 3] } else { l.velocity_m_s.get(c).copied().unwrap_or_default() };
+    let f32s = |out: &mut Vec<u8>, v: f32| out.extend_from_slice(&v.to_le_bytes());
+    let i32s = |out: &mut Vec<u8>, v: usize| out.extend_from_slice(&i32::try_from(v).unwrap_or(i32::MAX).to_le_bytes());
+
+    let mut arrays: Vec<Appended<'_>> = vec![
+        Appended {
+            section: Section::CellData,
+            ty: "Float32",
+            name: "Velocity_m_s",
+            components: 3,
+            bytes: 12 * cells,
+            fill: Box::new(move |out| (0..cells).flat_map(velocity).for_each(|v| f32s(out, v))),
+        },
+        Appended {
+            section: Section::CellData,
+            ty: "Float32",
+            name: "Speed_m_s",
+            components: 1,
+            bytes: 4 * cells,
+            fill: Box::new(move |out| {
+                for c in 0..cells {
+                    let v = velocity(c).map(f64::from);
+                    f32s(out, (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() as f32);
+                }
+            }),
+        },
+        Appended {
+            section: Section::CellData,
+            ty: "Float32",
+            name: "Pressure_Pa",
+            components: 1,
+            bytes: 4 * cells,
+            fill: Box::new(move |out| l.pressure_pa.iter().for_each(|&v| f32s(out, v))),
+        },
+    ];
+    if let Some(t) = l.temperature_c {
+        arrays.push(Appended {
+            section: Section::CellData,
+            ty: "Float32",
+            name: "Temperature_C",
+            components: 1,
+            bytes: 4 * cells,
+            fill: Box::new(move |out| t.iter().for_each(|&v| f32s(out, v as f32))),
+        });
+    }
+    arrays.extend([
+        Appended {
+            section: Section::CellData,
+            ty: "Int8",
+            name: "solid",
+            components: 1,
+            bytes: cells,
+            fill: Box::new(move |out| out.extend(l.solid.iter().map(|&s| u8::from(s)))),
+        },
+        Appended {
+            section: Section::CellData,
+            ty: "Int32",
+            name: "body_id",
+            components: 1,
+            bytes: 4 * cells,
+            fill: Box::new(move |out| l.body_id.iter().for_each(|&b| out.extend_from_slice(&b.to_le_bytes()))),
+        },
+        if f32_points {
+            Appended {
+                section: Section::Points,
+                ty: "Float32",
+                name: "Points",
+                components: 3,
+                bytes: 12 * points,
+                fill: Box::new(move |out| corners(out, &|out, x| f32s(out, x as f32))),
+            }
+        } else {
+            Appended {
+                section: Section::Points,
+                ty: "Float64",
+                name: "Points",
+                components: 3,
+                bytes: 24 * points,
+                fill: Box::new(move |out| corners(out, &|out, x| out.extend_from_slice(&x.to_le_bytes()))),
+            }
+        },
+        Appended {
+            section: Section::Cells,
+            ty: "Int32",
+            name: "connectivity",
+            components: 1,
+            bytes: 32 * cells,
+            fill: Box::new(move |out| {
+                let point = |i: usize, j: usize, k: usize| i + (nx + 1) * (j + (ny + 1) * k);
+                for k in 0..nz {
+                    for j in 0..ny {
+                        for i in 0..nx {
+                            for [di, dj, dk] in VTK_VOXEL_CORNERS {
+                                i32s(out, point(i + di, j + dj, k + dk));
+                            }
+                        }
+                    }
+                }
+            }),
+        },
+        Appended {
+            section: Section::Cells,
+            ty: "Int32",
+            name: "offsets",
+            components: 1,
+            bytes: 4 * cells,
+            fill: Box::new(move |out| (1..=cells).for_each(|c| i32s(out, 8 * c))),
+        },
+        Appended {
+            section: Section::Cells,
+            ty: "UInt8",
+            name: "types",
+            components: 1,
+            bytes: cells,
+            fill: Box::new(move |out| out.resize(out.len() + cells, VTK_VOXEL)),
+        },
+    ]);
+
+    let mut xml = String::new();
+    lattice_xml(&mut xml, &arrays, points, cells).map_err(|e| WorkerError::Internal(format!("could not format mesh.vtu: {e}")))?;
+    let block: usize = arrays.iter().map(|a| 8 + a.bytes).sum();
+    let mut out = Vec::with_capacity(xml.len() + block + 32);
+    out.extend_from_slice(xml.as_bytes());
+    for a in &arrays {
+        out.extend_from_slice(&(a.bytes as u64).to_le_bytes());
+        let start = out.len();
+        (a.fill)(&mut out);
+        if out.len() - start != a.bytes {
+            return Err(WorkerError::Internal(format!("mesh.vtu array {} wrote {} bytes, not {}", a.name, out.len() - start, a.bytes)));
+        }
+    }
+    out.extend_from_slice(b"\n  </AppendedData>\n</VTKFile>\n");
+    Ok(out)
+}
+
+/// The XML part of [`lattice_volume_vtu`]'s document, up to and including the `_` that starts
+/// the appended block; each array's `offset` counts the bytes of the arrays before it, each with
+/// its 8-byte count.
+fn lattice_xml(out: &mut String, arrays: &[Appended<'_>], points: usize, cells: usize) -> std::fmt::Result {
+    out.write_str("<?xml version=\"1.0\"?>\n")?;
+    out.write_str("<VTKFile type=\"UnstructuredGrid\" version=\"1.0\" byte_order=\"LittleEndian\" header_type=\"UInt64\">\n")?;
+    out.write_str("  <UnstructuredGrid>\n")?;
+    writeln!(out, "    <Piece NumberOfPoints=\"{points}\" NumberOfCells=\"{cells}\">")?;
+    let mut offset = 0usize;
+    for (section, open, close) in [
+        (Section::CellData, "      <CellData Vectors=\"Velocity_m_s\" Scalars=\"Speed_m_s\">\n", "      </CellData>\n"),
+        (Section::Points, "      <Points>\n", "      </Points>\n"),
+        (Section::Cells, "      <Cells>\n", "      </Cells>\n"),
+    ] {
+        out.write_str(open)?;
+        for a in arrays {
+            // The arrays are listed section by section, so the XML order is the block order.
+            if a.section == section {
+                write!(out, "        <DataArray type=\"{}\" Name=\"{}\"", a.ty, a.name)?;
+                if a.components > 1 {
+                    write!(out, " NumberOfComponents=\"{}\"", a.components)?;
+                }
+                writeln!(out, " format=\"appended\" offset=\"{offset}\"/>")?;
+                offset += 8 + a.bytes;
+            }
+        }
+        out.write_str(close)?;
+    }
+    out.write_str("    </Piece>\n")?;
+    out.write_str("  </UnstructuredGrid>\n")?;
+    out.write_str("  <AppendedData encoding=\"raw\">_")
+}
+
 /// A whole `.vtu` document of `qmesh`; `data` writes its `<PointData>` / `<CellData>` sections.
 fn document(qmesh: &QualityMesh, data: impl FnOnce(&mut String) -> std::fmt::Result) -> Result<String, WorkerError> {
     let (cell_type, map) = cell_layout(qmesh.kind)?;
@@ -466,6 +742,88 @@ fn write_document(
     out.write_str("</VTKFile>\n")
 }
 
+/// A test-only reader of [`lattice_volume_vtu`]'s appended raw binary documents.
+#[cfg(test)]
+pub(crate) mod appended {
+    use std::collections::BTreeMap;
+
+    /// One decoded array: its VTK type, its components and its values.
+    pub struct Array {
+        pub ty: String,
+        pub components: usize,
+        pub values: Vec<f64>,
+    }
+
+    /// A decoded document: the XML part, the `Piece`'s counts and every array by name.
+    pub struct Document {
+        pub xml: String,
+        pub points: usize,
+        pub cells: usize,
+        pub arrays: BTreeMap<String, Array>,
+    }
+
+    impl Document {
+        pub fn get(&self, name: &str) -> &Array {
+            self.arrays.get(name).unwrap_or_else(|| panic!("no array {name}"))
+        }
+    }
+
+    fn attribute<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+        let at = tag.find(&format!(" {key}=\""))? + key.len() + 3;
+        tag.get(at..).and_then(|rest| rest.split('"').next())
+    }
+
+    /// Decode `doc`, walking the arrays in XML order and checking that each `offset` is where the
+    /// block's previous array (its 8-byte count and its bytes) ends, and that the last one ends at
+    /// `</AppendedData>`.
+    pub fn read(doc: &[u8]) -> Document {
+        const MARKER: &[u8] = b"<AppendedData encoding=\"raw\">_";
+        const TAIL: &[u8] = b"\n  </AppendedData>\n</VTKFile>\n";
+        let at = doc.windows(MARKER.len()).position(|w| w == MARKER).expect("an appended block");
+        let xml = std::str::from_utf8(&doc[..at]).expect("the XML part is text").to_owned();
+        assert!(xml.contains("<VTKFile type=\"UnstructuredGrid\" version=\"1.0\" byte_order=\"LittleEndian\" header_type=\"UInt64\">"), "{xml}");
+        assert!(doc.ends_with(TAIL));
+        let (base, end) = (at + MARKER.len(), doc.len() - TAIL.len());
+        let piece = xml.split("<Piece").nth(1).expect("a piece");
+        let count = |key: &str| attribute(piece, key).and_then(|v| v.parse().ok()).expect("a piece count");
+        let (points, cells) = (count("NumberOfPoints"), count("NumberOfCells"));
+        let mut arrays = BTreeMap::new();
+        let mut next = 0usize;
+        for tag in xml.split("<DataArray").skip(1) {
+            let tag = &tag[..tag.find("/>").expect("an empty DataArray element")];
+            let (name, ty) = (attribute(tag, "Name").expect("a name"), attribute(tag, "type").expect("a type"));
+            assert_eq!(attribute(tag, "format"), Some("appended"), "{name}");
+            let offset: usize = attribute(tag, "offset").and_then(|v| v.parse().ok()).expect("an offset");
+            assert_eq!(offset, next, "{name}: its offset is where the previous array ends");
+            let start = base + offset;
+            let bytes = u64::from_le_bytes(doc[start..start + 8].try_into().expect("8 bytes")) as usize;
+            let data = &doc[start + 8..start + 8 + bytes];
+            let width = match ty {
+                "Float64" => 8,
+                "Float32" | "Int32" => 4,
+                "Int8" | "UInt8" => 1,
+                other => panic!("type {other}"),
+            };
+            let components = attribute(tag, "NumberOfComponents").map_or(1, |v| v.parse().expect("components"));
+            assert_eq!(bytes % (width * components), 0, "{name}");
+            let values = data
+                .chunks_exact(width)
+                .map(|b| match ty {
+                    "Float64" => f64::from_le_bytes(b.try_into().expect("8")),
+                    "Float32" => f64::from(f32::from_le_bytes(b.try_into().expect("4"))),
+                    "Int32" => f64::from(i32::from_le_bytes(b.try_into().expect("4"))),
+                    "Int8" => f64::from(b[0] as i8),
+                    _ => f64::from(b[0]),
+                })
+                .collect();
+            arrays.insert(name.to_owned(), Array { ty: ty.to_owned(), components, values });
+            next = offset + 8 + bytes;
+        }
+        assert_eq!(base + next, end, "the last array ends at </AppendedData>");
+        Document { xml, points, cells, arrays }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +844,95 @@ mod tests {
         }
         assert_eq!(ElementKind::Tet10.node_count(), FC_TO_VTK_TET10.len());
         assert_eq!(ElementKind::Tet4.node_count(), FC_TO_VTK_TET4.len());
+    }
+
+    /// A two-cell lattice along x: twelve shared corner points, x fastest, and each voxel's
+    /// corners in VTK's order; the solid cell's velocity is written as zero whatever it held. The
+    /// appended block holds every array at the offset its XML names, in the declared types.
+    #[test]
+    fn a_lattice_writes_shared_voxel_corners_in_vtk_order() {
+        let lattice = |origin: [f64; 3]| LatticeCells {
+            origin,
+            spacing: 0.5,
+            cells: [2, 1, 1],
+            velocity_m_s: &[[3.0, 4.0, 0.0], [9.0, 9.0, 9.0]],
+            pressure_pa: &[12.5, 0.0],
+            temperature_c: Some(&[20.0, 85.25]),
+            solid: &[false, true],
+            body_id: &[-1, 0],
+        };
+        let doc = appended::read(&lattice_volume_vtu(&lattice([1.0, 2.0, 3.0])).expect("lattice document"));
+        assert_eq!((doc.points, doc.cells), (12, 2));
+        assert!(doc.xml.contains("<CellData Vectors=\"Velocity_m_s\" Scalars=\"Speed_m_s\">"));
+        let values = |name: &str| doc.get(name).values.clone();
+        let types: Vec<(&str, &str, usize)> = doc.arrays.iter().map(|(n, a)| (n.as_str(), a.ty.as_str(), a.components)).collect();
+        assert_eq!(
+            types,
+            [
+                ("Points", "Float32", 3),
+                ("Pressure_Pa", "Float32", 1),
+                ("Speed_m_s", "Float32", 1),
+                ("Temperature_C", "Float32", 1),
+                ("Velocity_m_s", "Float32", 3),
+                ("body_id", "Int32", 1),
+                ("connectivity", "Int32", 1),
+                ("offsets", "Int32", 1),
+                ("solid", "Int8", 1),
+                ("types", "UInt8", 1),
+            ]
+        );
+        assert_eq!(values("connectivity"), [0, 1, 3, 4, 6, 7, 9, 10, 1, 2, 4, 5, 7, 8, 10, 11].map(f64::from));
+        assert_eq!(values("offsets"), [8.0, 16.0]);
+        assert_eq!(values("types"), [11.0, 11.0]);
+        let corner = |x: f64, y: f64, z: f64| [x, y, z];
+        let expected: Vec<f64> = (0..2)
+            .flat_map(|k| (0..2).flat_map(move |j| (0..3).map(move |i| corner(1.0 + 0.5 * i as f64, 2.0 + 0.5 * j as f64, 3.0 + 0.5 * k as f64))))
+            .flatten()
+            .collect();
+        assert_eq!(values("Points"), expected);
+        assert_eq!(values("Velocity_m_s"), [3.0, 4.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(values("Speed_m_s"), [5.0, 0.0]);
+        assert_eq!(values("Pressure_Pa"), [12.5, 0.0]);
+        assert_eq!(values("Temperature_C"), [20.0, 85.25]);
+        assert_eq!(values("solid"), [0.0, 1.0]);
+        assert_eq!(values("body_id"), [-1.0, 0.0]);
+        for (k, [i, j, l]) in VTK_VOXEL_CORNERS.iter().enumerate() {
+            assert_eq!(i + 2 * j + 4 * l, k, "x fastest, then y, then z");
+        }
+        // Far from the origin (10⁴ cells out) single precision is too coarse: double points.
+        let far = appended::read(&lattice_volume_vtu(&lattice([5000.0, 2.0, 3.0])).expect("far lattice"));
+        assert_eq!(far.get("Points").ty, "Float64");
+        assert_eq!(far.get("Points").values.first(), Some(&5000.0));
+        let short = LatticeCells {
+            origin: [0.0; 3],
+            spacing: 1.0,
+            cells: [2, 1, 1],
+            velocity_m_s: &[],
+            pressure_pa: &[],
+            temperature_c: None,
+            solid: &[],
+            body_id: &[],
+        };
+        assert!(lattice_volume_vtu(&short).is_err(), "missing values are an error");
+    }
+
+    /// A lattice whose point indices or offsets would pass `Int32` is refused, not wrapped.
+    #[test]
+    fn a_lattice_past_int32_indices_is_refused() {
+        let huge = LatticeCells {
+            origin: [0.0; 3],
+            spacing: 1.0,
+            cells: [1 << 11, 1 << 11, 1 << 10],
+            velocity_m_s: &[],
+            pressure_pa: &[],
+            temperature_c: None,
+            solid: &[],
+            body_id: &[],
+        };
+        // 2³² cells: the last offset 2³⁵ (and the point count) is past `Int32`; refused before the
+        // (empty) values are looked at.
+        let err = lattice_volume_vtu(&huge).expect_err("refused");
+        assert!(err.to_string().contains("past the Int32 indices"), "{err}");
     }
 
     #[test]

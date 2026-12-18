@@ -14,6 +14,19 @@
 //!   as constant forces. Supports are ignored: the floor is the body's only support.
 //! - With a yield stress and a hardening modulus the material is bilinear J2 plastic.
 //!
+//! Warnings that keep the peak stress honest:
+//!
+//! - an elastic material (a yield stress but no hardening modulus) whose peak von Mises stress is
+//!   above its yield stress: the model cannot yield, so stress above yield is not physical;
+//! - a point contact ([`point_contact`]): the part first meets the floor at a corner (at most
+//!   [`POINT_CONTACT_NODES`] lowest nodes), at the peak stress at most that many nodes touch the
+//!   floor, and the peak-stress node is next to them, so the whole floor force passes through one
+//!   point and the elastic stress there is a singularity that keeps rising as the mesh is refined
+//!   (with plasticity, the struck body's plastic strain there depends on the mesh);
+//! - a time-step collapse: the smallest stable increment below [`DT_COLLAPSE_RATIO`] of the first,
+//!   an element squashed to a fraction of its size. The final increment of a run, cut short to
+//!   land on the step's end, is left out of the smallest increment ([`smallest_increment`]).
+//!
 //! Results: `surface_field.bin` (`FXSF` v2) has up to `frames` frames labelled by time with
 //! `von_mises_avg`, `disp_mag`, `disp_x/y/z` and, when plastic, `plastic_strain`;
 //! `volume_field.bin` (`FXVF` v1) holds the frame of the peak stress; [`WireDropSummary`] has the
@@ -26,7 +39,7 @@ use fieldcraft_explicit::{ExplicitResult, Frame, Limits as ExplicitLimits, solve
 use fieldcraft_model::{ExplicitDynamic, Friction, InitialVelocity, Load, Procedure, RigidWall, Set};
 use fx_sim_wire::{
     FIELD_PLASTIC_STRAIN, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireConstraint, WireDropHistoryPoint,
-    WireDropSummary, WireJob, WireLoad, WireResultSummary, WireStage, WireSurfaceField, WireVolumeField,
+    WireDropSummary, WireJob, WireLoad, WireMaterial, WireResultSummary, WireStage, WireSurfaceField, WireVolumeField,
 };
 
 use crate::assembly::Assembly;
@@ -59,6 +72,30 @@ const HISTORY_SAMPLES: f64 = 2_000.0;
 /// Numbers the impact pass may keep in its frames together (8 bytes each): its frame spacing
 /// grows past one time step only when every step's frame would not fit.
 pub const IMPACT_OUTPUT_VALUES: usize = 12_000_000;
+/// The stable time increment of a run falling below this share of its first one means an element
+/// was squashed to a fraction of its size. A linear tetrahedron's critical increment is its
+/// smallest height over the dilatational wave speed (Belytschko et al. 2014, §6.3), and the wave
+/// speed of an elastic or hardening material does not rise under load, so a quarter means an
+/// element compressed to a quarter of its height: 75% strain, far past what a small-strain
+/// material law represents. The bulk viscosity alone takes the increment to about 0.94 of its
+/// value at rest in a compression wave, and the 2% squeeze of a corner element under a 3 m/s
+/// impact moves it by about as much, so the threshold sits well clear of an undistorted run.
+pub const DT_COLLAPSE_RATIO: f64 = 0.25;
+/// At the peak stress, a floor contact through at most this many mesh nodes is a point contact:
+/// a corner (one node), or a corner meshed across an element face or a short edge of a coarse
+/// mesh (two or three); a longer edge or a face touching puts a row or a patch of nodes on the
+/// floor.
+pub const POINT_CONTACT_NODES: usize = 3;
+/// A point contact's peak-stress node lies within this many local element sizes (the longest edge
+/// of the elements at the touching nodes) of a touching node. A node's von Mises stress is the
+/// mean of its elements', so the singular stress of the elements at the contact node shows at
+/// every node of those elements, one element size away; the second size allows for the next ring
+/// of a graded mesh and for the stress wave spreading from the contact between output frames.
+/// A peak farther away is not the contact's.
+const PEAK_NEAR_CONTACT_SIZES: f64 = 2.0;
+/// A node within this share of the mesh's bounding-box diagonal of the floor plane is on it (the
+/// kinematic wall lands a node exactly on the plane, to round-off).
+const ON_FLOOR_TOLERANCE: f64 = 1e-6;
 /// Warning when a quadratic mesh setting is replaced by linear tetrahedra.
 pub const LINEAR_MESH_WARNING: &str = "The drop test meshes with linear tetrahedra (Tet4): the explicit solver integrates average-nodal-pressure Tet4 elements, so the quadratic element setting is ignored";
 
@@ -399,12 +436,7 @@ fn drop_model(
 ) -> Result<[f64; 3], WorkerError> {
     let n_unit = s.unit_normal().ok_or_else(|| WorkerError::invalid(Some("analysis"), "the floor normal must not be zero"))?;
     let v0 = s.initial_velocity();
-    // The floor: `floor_offset_m` below the lowest node along the normal.
-    let min_proj = qmesh.points.iter().map(|p| p[0] * n_unit[0] + p[1] * n_unit[1] + p[2] * n_unit[2]).fold(f64::INFINITY, f64::min);
-    if !min_proj.is_finite() {
-        return Err(WorkerError::Internal("the drop test mesh has no nodes".into()));
-    }
-    let wall_point = n_unit.map(|c| (min_proj - s.floor_offset_m) * c);
+    let wall_point = floor_point(s, qmesh, n_unit).ok_or_else(|| WorkerError::Internal("the drop test mesh has no nodes".into()))?;
     let labels: Vec<u32> = (1..=qmesh.points.len()).filter_map(|i| u32::try_from(i).ok()).collect();
     model.add_set(ALL_NODES_SET, Set { nodes: labels, ..Set::default() })?;
 
@@ -436,6 +468,146 @@ fn drop_model(
     }];
     model.replace_step(step)?;
     Ok(gravity)
+}
+
+/// A point on the floor: `floor_offset_m` below the lowest node along the unit normal `n`.
+fn floor_point(s: &DropSettings, qmesh: &fieldcraft_mesh::tet::QualityMesh, n: [f64; 3]) -> Option<[f64; 3]> {
+    let min_proj = qmesh.points.iter().map(|p| p[0] * n[0] + p[1] * n[1] + p[2] * n[2]).fold(f64::INFINITY, f64::min);
+    min_proj.is_finite().then(|| n.map(|c| (min_proj - s.floor_offset_m) * c))
+}
+
+/// The smallest time increment of a run's history (`initial` its first increment), leaving out
+/// the last sample: the solver cuts the final increment short to land exactly on the step's end,
+/// so it can be any sliver of a stable step and says nothing about the elements.
+fn smallest_increment(increments: &[f64], initial: f64) -> f64 {
+    let stable = increments.split_last().map_or(increments, |(_, rest)| rest);
+    stable.iter().copied().filter(|d| d.is_finite() && *d > 0.0).fold(initial, f64::min)
+}
+
+/// The warning when the stable time increment fell below [`DT_COLLAPSE_RATIO`] of the first one.
+fn time_step_collapse_warning(min_dt_s: f64, initial_dt_s: f64) -> Option<String> {
+    (initial_dt_s > 0.0 && min_dt_s.is_finite() && min_dt_s < DT_COLLAPSE_RATIO * initial_dt_s).then(|| {
+        format!(
+            "The stable time step fell to {:.2}% of its starting value during the impact ({:.3e} µs from {:.3e} µs): an element was squashed \
+to a fraction of its size, most likely at the contact, so the peak stress there is unreliable; refine the mesh at the contact (+ Refine Face in \
+the Mesh section) or round the corner or edge that strikes first",
+            100.0 * min_dt_s / initial_dt_s,
+            min_dt_s * 1e6,
+            initial_dt_s * 1e6
+        )
+    })
+}
+
+/// The plane tolerance for `points`: [`ON_FLOOR_TOLERANCE`] of their bounding-box diagonal.
+fn floor_tolerance(points: &[[f64; 3]]) -> f64 {
+    let (lo, hi) = points.iter().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(lo, hi), p| {
+        (std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k])))
+    });
+    ON_FLOOR_TOLERANCE * vec3_norm(std::array::from_fn(|k| hi[k] - lo[k]))
+}
+
+/// A floor contact through at most [`POINT_CONTACT_NODES`] nodes that carries the peak stress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointContact {
+    /// Mesh nodes on the floor at the peak stress.
+    touching: usize,
+    /// The touching node nearest the peak-stress node (0-based).
+    node: usize,
+}
+
+/// The point contact at the peak stress, if there is one, of a mesh with node `points` and
+/// element connectivity `elements` (0-based), displaced by `displacement` with nodal von Mises
+/// stress `von_mises`, against the floor plane through `wall_point` with unit normal `n`. All of:
+///
+/// - the part first meets the floor at no more than [`POINT_CONTACT_NODES`] nodes: its lowest
+///   nodes along the normal (the drop is a translation until it strikes), so a flat face that
+///   lands level never counts, whatever few nodes still touch as it rebounds;
+/// - at the peak stress 1 to [`POINT_CONTACT_NODES`] nodes touch the floor;
+/// - the peak-stress node lies within [`PEAK_NEAR_CONTACT_SIZES`] local element sizes of one of
+///   them, so the peak is the contact's and not one elsewhere in the part.
+fn point_contact(
+    points: &[[f64; 3]],
+    elements: &[Vec<u32>],
+    frame: (&[[f64; 3]], &[f64]),
+    wall_point: [f64; 3],
+    n: [f64; 3],
+) -> Option<PointContact> {
+    let (displacement, von_mises) = frame;
+    let tolerance = floor_tolerance(points);
+    let along = |p: [f64; 3]| (0..3).map(|k| p[k] * n[k]).sum::<f64>();
+    let lowest = points.iter().map(|&p| along(p)).fold(f64::INFINITY, f64::min);
+    if !lowest.is_finite() || points.iter().filter(|&&p| along(p) <= lowest + tolerance).count() > POINT_CONTACT_NODES {
+        return None;
+    }
+    let deformed = |i: usize| -> Option<[f64; 3]> {
+        let (p, u) = (points.get(i)?, displacement.get(i)?);
+        Some(std::array::from_fn(|k| p[k] + u[k]))
+    };
+    let floor = along(wall_point);
+    let touching: Vec<usize> = (0..points.len()).filter(|&i| deformed(i).is_some_and(|q| along(q) - floor <= tolerance)).collect();
+    if !(1..=POINT_CONTACT_NODES).contains(&touching.len()) {
+        return None;
+    }
+    let peak = von_mises.iter().enumerate().filter(|(_, v)| v.is_finite()).max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i)?;
+    // The local element size: the longest edge of the elements at the touching nodes.
+    let mut size = 0.0f64;
+    for conn in elements.iter().filter(|c| c.iter().any(|&v| touching.contains(&(v as usize)))) {
+        for (a, &i) in conn.iter().enumerate() {
+            for &j in conn.iter().skip(a + 1) {
+                if let (Some(p), Some(q)) = (points.get(i as usize), points.get(j as usize)) {
+                    size = size.max(vec3_norm(std::array::from_fn(|k| p[k] - q[k])));
+                }
+            }
+        }
+    }
+    let at = deformed(peak)?;
+    let (distance, node) = touching
+        .iter()
+        .filter_map(|&i| deformed(i).map(|q| (vec3_norm(std::array::from_fn(|k| q[k] - at[k])), i)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    (size > 0.0 && distance <= PEAK_NEAR_CONTACT_SIZES * size).then_some(PointContact { touching: touching.len(), node })
+}
+
+/// The warning for a point contact through `touching` nodes; `plastic` when the struck body's
+/// material can yield.
+fn point_contact_warning(touching: usize, plastic: bool) -> Option<String> {
+    let consequence = if plastic {
+        "the plastic strain there gathers in the few elements at that point and changes with the mesh size"
+    } else {
+        "in an elastic model the stress under a point load has no finite limit and keeps rising as the mesh is refined, so the peak stress at the \
+contact is not a reliable value"
+    };
+    // One node is a corner; two or three can be a corner meshed across an element face or a
+    // short edge of a coarse mesh.
+    let (struck, through, round) = if touching == 1 {
+        ("a corner struck first", "one point", "the corner")
+    } else {
+        ("a corner or a short edge struck first", "a point or a short edge", "the corner or edge")
+    };
+    (1..=POINT_CONTACT_NODES).contains(&touching).then(|| {
+        format!(
+            "At the peak stress only {touching} mesh node{} touched the floor, next to the most stressed point ({struck}), so the whole floor force \
+went through {through}: {consequence}; refine the mesh at the contact (+ Refine Face in the Mesh section) to see the trend, or round {round} so \
+the load spreads over an area",
+            if touching == 1 { "" } else { "s" }
+        )
+    })
+}
+
+/// The warning when the peak von Mises stress `peak_pa` of an elastic material `m` (a yield stress
+/// but no hardening modulus) is above its yield stress.
+fn elastic_above_yield_warning(m: &WireMaterial, peak_pa: f64) -> Option<String> {
+    let yield_pa = m.yield_pa.filter(|y| y.is_finite() && *y > 0.0)?;
+    (m.hardening_modulus_pa.is_none() && peak_pa.is_finite() && peak_pa > yield_pa).then(|| {
+        format!(
+            "The peak von Mises stress in '{}' ({:.0} MPa) is above its yield strength ({:.0} MPa), but the material is elastic in this drop test \
+(it has a yield strength and no hardening modulus), so stress above yield is not physical: the real part would yield locally, which caps the \
+stress near the yield strength and absorbs energy; give the material a hardening modulus (0 for perfectly plastic) to model yielding",
+            m.name,
+            peak_pa * 1e-6,
+            yield_pa * 1e-6
+        )
+    })
 }
 
 /// What the impact pass found: the peak at (nearly) every explicit time step through the impact,
@@ -663,7 +835,7 @@ fn impact_pass(
         nf
     });
     let at = frame.as_ref().and_then(|f| nearest_sample(&times, f.time));
-    let min_dt_s = oh.increment.iter().copied().filter(|d| d.is_finite() && *d > 0.0).fold(out.initial_increment, f64::min);
+    let min_dt_s = smallest_increment(&oh.increment, out.initial_increment);
     Ok(Some(ImpactPeak {
         frame,
         contact_force_n: at.and_then(|k| contact.get(k)).copied().unwrap_or(0.0),
@@ -710,8 +882,9 @@ fn finish(
     }
     let mass = res.total_mass;
     let peak_deceleration_g = if mass > 0.0 { peak_contact_force_n / (mass * G0) } else { 0.0 };
-    let min_dt_s = h.increment.iter().copied().filter(|d| d.is_finite() && *d > 0.0).fold(res.initial_increment, f64::min);
+    let min_dt_s = smallest_increment(&h.increment, res.initial_increment);
     let min_dt_s = impact.as_ref().map_or(min_dt_s, |p| p.min_dt_s.min(min_dt_s));
+    warnings.extend(time_step_collapse_warning(min_dt_s, res.initial_increment));
     let mut history: Vec<WireDropHistoryPoint> = nodal
         .iter()
         .map(|f| {
@@ -780,6 +953,13 @@ peak needs a coarser mesh",
     let peak_frame = peak.and_then(|k| nodal.get(k)).ok_or_else(|| WorkerError::Internal("the drop test wrote no frames".into()))?;
     let peak_von_mises_pa = peak_frame.max_von_mises();
     let peak_displacement_m = nodal.iter().map(NodalFrame::max_displacement).fold(0.0, f64::max);
+    if let Some(wall) = floor_point(s, qmesh, n_unit)
+        && let Some(c) = point_contact(&qmesh.points, &qmesh.elements, (&peak_frame.displacement, &peak_frame.von_mises), wall, n_unit)
+    {
+        // The struck body's material says whether the contact yields.
+        let struck = layout.node_ranges.iter().position(|r| r.contains(&c.node)).and_then(|b| layout.materials.get(b)).unwrap_or(&job.material);
+        warnings.extend(point_contact_warning(c.touching, nonlinear::fieldcraft_plastic(&job.analysis, struck).is_some()));
+    }
 
     // Clearance fallen under the gravity toward the floor before the impact.
     let toward = -(gravity[0] * n_unit[0] + gravity[1] * n_unit[1] + gravity[2] * n_unit[2]);
@@ -877,8 +1057,16 @@ peak needs a coarser mesh",
             .collect()
     };
     let min_safety_factor = if layout.is_multi() {
+        // One warning per material, at the highest peak of its bodies.
+        let mut peaks: BTreeMap<&str, (&WireMaterial, f64)> = BTreeMap::new();
+        for (b, m) in body_summaries.iter().zip(&layout.materials) {
+            let entry = peaks.entry(m.name.as_str()).or_insert((m, b.max_von_mises_pa));
+            entry.1 = max_preserving_nan(entry.1, b.max_von_mises_pa);
+        }
+        warnings.extend(peaks.values().filter_map(|(m, peak)| elastic_above_yield_warning(m, *peak)));
         crate::complete_safety_factor(body_summaries.iter().map(|b| (b.id.as_str(), b.max_von_mises_pa, b.min_safety_factor)), &mut warnings)
     } else {
+        warnings.extend(elastic_above_yield_warning(&job.material, peak_von_mises_pa));
         crate::body_safety_factor(job.material.yield_pa, peak_von_mises_pa)
     };
     let dofs = 3 * res.nodes.len();
@@ -927,7 +1115,7 @@ peak needs a coarser mesh",
         psd: None,
         cfd: None,
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
+    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
 }
 
 // ---------------------------------------------------------------- analytical oracle
@@ -1056,6 +1244,10 @@ mod tests {
         println!("warnings: {:?}", out.summary.warnings);
         assert_checks(&drop_block_checks(&out).expect("checks"));
         assert!(!out.summary.warnings.iter().any(|w| w == LINEAR_MESH_WARNING));
+        // A flat face lands on a patch of nodes, below yield, with a steady time step.
+        for quiet in ["touched the floor", "above its yield strength", "stable time step fell"] {
+            assert!(!out.summary.warnings.iter().any(|w| w.contains(quiet)), "{quiet}: {:?}", out.summary.warnings);
+        }
     }
 
     struct DropSummaryLine<'a>(&'a WireDropSummary);
@@ -1305,6 +1497,24 @@ mod tests {
         assert_eq!(out_low.summary.min_safety_factor, Some(sf_al));
     }
 
+    /// Two bodies on a floor tilted to `(0.35, 0.25, 1)`: the plastic Steel block's corner at the
+    /// origin strikes first, the elastic Aluminium block (no yield strength) never touches. The
+    /// point-contact warning speaks of the struck body's plastic strain, not of an elastic
+    /// singularity, though not every body can yield.
+    #[test]
+    fn a_multibody_point_contact_words_the_struck_bodys_material() {
+        let mut job = staggered_drop_assembly(0.2, None);
+        job.bodies[0].material.hardening_modulus_pa = Some(2e9);
+        if let WireAnalysisType::DropTest { floor_normal, duration_s, .. } = &mut job.analysis {
+            *floor_normal = [0.35, 0.25, 1.0];
+            *duration_s = 1.2e-4;
+        }
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("tilted two-body drop solves");
+        let w = &out.summary.warnings;
+        let contact = w.iter().find(|w| w.contains("touched the floor")).unwrap_or_else(|| panic!("{w:?}"));
+        assert!(contact.contains("plastic strain") && !contact.contains("elastic model"), "{contact}");
+    }
+
     #[test]
     fn mechanical_supports_on_drop_test_warn_and_still_solve() {
         let mut job = drop_block_job();
@@ -1325,6 +1535,137 @@ mod tests {
         let thermal_only =
             [WireConstraint::Temperature { name: "Hot Face".into(), face_names: vec!["Z_MAX".into()], face_refs: Vec::new(), temperature_c: 50.0 }];
         assert!(ignored_supports_warning(&thermal_only).is_none());
+    }
+
+    /// A `40 × 20 × 20 mm` elastic steel block (yield 250 MPa, no hardening modulus) dropped 0.5 m
+    /// onto a floor tilted to the normal `(0.35, 0.25, 1)`, so its corner at the origin strikes
+    /// first, on linear tetrahedra of `mesh_m`, for `duration_s` (the impact runs from about 32 to
+    /// 95 µs).
+    fn corner_job(mesh_m: f64, duration_s: f64) -> WireJob {
+        let mut job = oracles::job(
+            "corner-drop",
+            build_box_geometry_mm(40.0, 20.0, 20.0),
+            fx_sim_wire::WireMeshSettings { quadratic: false, ..oracles::mesh(mesh_m) },
+            Vec::new(),
+            Vec::new(),
+        );
+        job.analysis = WireAnalysisType::DropTest {
+            drop_height_m: 0.5,
+            initial_velocity_m_s: [0.0; 3],
+            floor_normal: [0.35, 0.25, 1.0],
+            floor_offset_m: 0.0001,
+            floor_friction: 0.0,
+            duration_s,
+            frames: 20,
+            dt_scale: 0.85,
+            nonlinear_geometry: true,
+        };
+        job
+    }
+
+    /// A corner impact goes through one node: the run warns that the point-load stress is not
+    /// reliable and that the elastic stress above yield is not physical. Its time step stays
+    /// steady (no element is crushed: the corner element is squeezed about 2%), and the reported
+    /// smallest step is a real one, not the sliver that lands the run on its end time.
+    #[test]
+    fn a_corner_drop_warns_about_its_point_contact_and_elastic_yield() {
+        let job = corner_job(0.005, 1.2e-4);
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("corner drop solves");
+        let d = out.summary.drop_test.clone().expect("drop summary");
+        let w = &out.summary.warnings;
+        assert!(w.iter().any(|w| w.starts_with("At the peak stress only 1 mesh node touched the floor") && w.contains("round the corner")), "{w:?}");
+        let yield_warning = w.iter().find(|w| w.contains("above its yield strength")).unwrap_or_else(|| panic!("{w:?}"));
+        assert!(yield_warning.contains("not physical") && yield_warning.contains("hardening modulus"), "{yield_warning}");
+        assert!(d.peak_von_mises_pa > 250e6, "{}", d.peak_von_mises_pa);
+        assert!(!w.iter().any(|w| w.contains("stable time step fell")), "{w:?}");
+        // Counting the sliver that lands the run on its end time made this as small as 1.7e-3 of
+        // the mean step (the 2.5 mm demo of this drop: 7.6e-11 s against 44 ns).
+        let mean_dt = d.duration_s / d.increments as f64;
+        assert!(d.min_dt_s > 0.5 * mean_dt, "min {} mean {mean_dt}", d.min_dt_s);
+
+        // With a hardening modulus it yields: no elastic warning, and the point contact names the
+        // plastic strain instead.
+        let mut plastic = job;
+        plastic.material.hardening_modulus_pa = Some(2e9);
+        let out = FieldCraftBackend.solve(&plastic, &mut no_progress()).expect("plastic corner drop solves");
+        let w = &out.summary.warnings;
+        assert!(!w.iter().any(|w| w.contains("above its yield strength")), "{w:?}");
+        assert!(w.iter().any(|w| w.contains("touched the floor") && w.contains("plastic strain")), "{w:?}");
+    }
+
+    /// The point-contact test on a 10 mm cube of five tetrahedra (node `i + 2j + 4k` at
+    /// `(i, j, k) · 10 mm`) and one far node 100 mm out along x: a tilted floor that meets the
+    /// corner at the origin first is a point contact when the peak stress is at that corner or one
+    /// element away, not when the peak is at the far node; a level floor under the bottom face never
+    /// is, however few nodes touch at the peak.
+    #[test]
+    fn a_point_contact_needs_a_corner_strike_and_the_peak_beside_it() {
+        let a = 0.01;
+        let mut points: Vec<[f64; 3]> = (0..8).map(|i| [f64::from(i & 1) * a, f64::from((i >> 1) & 1) * a, f64::from((i >> 2) & 1) * a]).collect();
+        points.push([10.0 * a, 0.0, 0.0]);
+        let elements: Vec<Vec<u32>> =
+            vec![vec![0, 1, 2, 4], vec![3, 1, 2, 7], vec![5, 1, 4, 7], vec![6, 2, 4, 7], vec![1, 2, 4, 7], vec![1, 3, 5, 8]];
+        let at_rest = vec![[0.0; 3]; points.len()];
+        let peak_at = |node: usize| -> Vec<f64> { (0..points.len()).map(|i| if i == node { 300e6 } else { 10e6 }).collect() };
+        let len = (0.35f64 * 0.35 + 0.25 * 0.25 + 1.0).sqrt();
+        let tilted = [0.35 / len, 0.25 / len, 1.0 / len];
+        // The floor through the origin corner: only node 0 touches.
+        let contact = |vm: &[f64]| point_contact(&points, &elements, (&at_rest, vm), [0.0; 3], tilted);
+        assert_eq!(contact(&peak_at(0)), Some(PointContact { touching: 1, node: 0 }));
+        // Node 1 is one 10 mm edge away, within 2 × the √2 · 10 mm face diagonal of the corner tetrahedron.
+        assert_eq!(contact(&peak_at(1)), Some(PointContact { touching: 1, node: 0 }));
+        assert_eq!(contact(&peak_at(8)), None, "a peak 100 mm from the contact is not the contact's");
+        // A level floor under the bottom face (four lowest nodes): never a point contact, even when
+        // the part has tipped so that only one node still touches at the peak.
+        let level = [0.0, 0.0, 1.0];
+        assert_eq!(point_contact(&points, &elements, (&at_rest, &peak_at(0)), [0.0; 3], level), None);
+        let mut tipped = at_rest.clone();
+        for u in tipped.iter_mut().skip(1) {
+            u[2] = 1e-4;
+        }
+        assert_eq!(point_contact(&points, &elements, (&tipped, &peak_at(0)), [0.0; 3], level), None);
+        // Nothing on the floor at the peak (the part has bounced off): no contact.
+        let lifted = vec![[0.0, 0.0, 1e-3]; points.len()];
+        assert_eq!(contact(&peak_at(0)).map(|c| c.touching), Some(1));
+        assert_eq!(point_contact(&points, &elements, (&lifted, &peak_at(0)), [0.0; 3], tilted), None);
+        // Two or three nodes word the strike as a corner or a short edge.
+        let w = point_contact_warning(2, false).expect("two nodes warn");
+        assert!(w.starts_with("At the peak stress only 2 mesh nodes touched the floor") && w.contains("a corner or a short edge"), "{w}");
+        assert!(point_contact_warning(1, true).is_some_and(|w| w.contains("(a corner struck first)") && w.contains("plastic strain")));
+        assert!(point_contact_warning(4, false).is_none());
+    }
+
+    #[test]
+    fn the_smallest_increment_leaves_out_the_final_sliver() {
+        // The last increment lands the run on its end time.
+        assert_eq!(smallest_increment(&[5.0e-8, 4.7e-8, 5.0e-8, 1.0e-11], 5.2e-8), 4.7e-8);
+        assert_eq!(smallest_increment(&[1.0e-11], 5.2e-8), 5.2e-8);
+        assert_eq!(smallest_increment(&[], 5.2e-8), 5.2e-8);
+        assert_eq!(smallest_increment(&[f64::NAN, 0.0, 6.0e-8, 1.0e-11], 5.2e-8), 5.2e-8);
+    }
+
+    #[test]
+    fn a_collapsed_time_step_warns_with_its_ratio() {
+        let w = time_step_collapse_warning(0.1e-8, 5.0e-8).expect("a fall to 2% warns");
+        assert!(w.contains("2.00%") && w.contains("squashed") && w.contains("Refine Face") && w.contains("round the corner"), "{w}");
+        assert!(time_step_collapse_warning(0.94 * 5.0e-8, 5.0e-8).is_none(), "the bulk viscosity's dip is normal");
+        assert!(time_step_collapse_warning(0.3 * 5.0e-8, 5.0e-8).is_none());
+        assert!(time_step_collapse_warning(f64::NAN, 5.0e-8).is_none());
+        assert!(time_step_collapse_warning(1e-9, 0.0).is_none());
+    }
+
+    #[test]
+    fn only_an_elastic_material_above_yield_warns() {
+        let steel = oracles::job("m", build_box_geometry_mm(1.0, 1.0, 1.0), oracles::mesh(0.001), Vec::new(), Vec::new()).material;
+        assert_eq!((steel.yield_pa, steel.hardening_modulus_pa), (Some(250e6), None));
+        let w = elastic_above_yield_warning(&steel, 400e6).expect("400 MPa on an elastic 250 MPa steel warns");
+        assert!(w.contains("(400 MPa)") && w.contains("(250 MPa)") && w.contains("yield locally"), "{w}");
+        assert!(elastic_above_yield_warning(&steel, 200e6).is_none(), "below yield");
+        assert!(elastic_above_yield_warning(&steel, f64::NAN).is_none());
+        let plastic = WireMaterial { hardening_modulus_pa: Some(2e9), ..steel.clone() };
+        assert!(elastic_above_yield_warning(&plastic, 400e6).is_none(), "a plastic material yields");
+        let no_yield = WireMaterial { yield_pa: None, ..steel };
+        assert!(elastic_above_yield_warning(&no_yield, 400e6).is_none(), "no yield strength to compare");
     }
 
     #[test]

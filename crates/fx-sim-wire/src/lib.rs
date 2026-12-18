@@ -1440,9 +1440,13 @@ pub struct WireTopologySummary {
     pub compliance_final_j: f64,
     /// Optimality-criteria iterations run.
     pub iterations: u32,
-    /// `true` when the largest density change fell below the tolerance before the iteration cap.
+    /// `true` when the largest density change fell below the tolerance, or a crisp-edged
+    /// design's compliance stopped changing at full sharpness, before the iteration cap.
     pub converged: bool,
-    /// Compliance of every iteration's design, in joules (iteration 0 first).
+    /// Compliance of every iteration's design, in joules (iteration 0 first), up to the delivered
+    /// design: when a run that did not settle delivers an earlier, stiffer iterate (with a
+    /// warning), the history ends at that iterate, so it is shorter than `iterations + 1` and its
+    /// last value is `compliance_final_j`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compliance_history_j: Vec<f64>,
     /// Grey measure `M_n = 4 Σ V_e ρ_e (1 − ρ_e) / Σ V_e` of the final design over the optimized
@@ -1794,6 +1798,10 @@ pub const TOPOLOGY_PROJECTION_BETA_MAX: f64 = 64.0;
 pub const TOPOLOGY_THICKNESS_TO_RADIUS: f64 = 1.0;
 /// Fluid speed magnitude in m/s (Phase 5A CFD).
 pub const FIELD_VELOCITY_MAG: &str = "velocity_mag";
+/// Fluid velocity components in m/s (`"m/s"`, CFD `FXVF` only; zero inside solids).
+pub const FIELD_VELOCITY_X: &str = "velocity_x";
+pub const FIELD_VELOCITY_Y: &str = "velocity_y";
+pub const FIELD_VELOCITY_Z: &str = "velocity_z";
 /// Fluid gauge pressure in Pa (Phase 5A CFD).
 pub const FIELD_PRESSURE: &str = "pressure";
 

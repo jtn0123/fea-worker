@@ -535,7 +535,7 @@ pub fn solve_thermal_job(job: &WireJob, prepared: Prepared, progress: ProgressSi
         volume_field::build(&qmesh, &[], &[(FIELD_TEMPERATURE, &nodal.temperature_c), (FIELD_HEAT_FLUX_MAG, &flux_magnitude(&nodal))]),
         &mut summary.warnings,
     );
-    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
+    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
 }
 
 /// Solve a prepared thermal stress study: the steady heat step, then the coupled stress step.
@@ -590,7 +590,7 @@ pub fn solve_thermal_stress_job(
         &[(FIELD_TEMPERATURE, &nodal.temperature_c), (FIELD_HEAT_FLUX_MAG, &flux_magnitude(&nodal))],
         &mut summary.warnings,
     );
-    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
+    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
 }
 
 // ---------------------------------------------------------------- transient thermal (Phase 4C)
@@ -789,7 +789,7 @@ pub fn solve_transient_thermal_job(
         psd: None,
         cfd: None,
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field: None })
+    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field: None })
 }
 
 // ---------------------------------------------------------------- oracles (self-test Gate 9)

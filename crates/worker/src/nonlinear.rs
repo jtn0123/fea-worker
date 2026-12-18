@@ -541,7 +541,7 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
     };
     let plastic_field: Vec<(&str, &[f64])> = if plastic { vec![(FIELD_PLASTIC_STRAIN, &peeq)] } else { Vec::new() };
     let volume_field = volume_field::from_static(&qmesh, &res, &plastic_field, &mut summary.warnings);
-    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
+    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
 }
 
 /// Warning when the final converged load factor falls short of or overshoots the target load factor.
@@ -1115,7 +1115,7 @@ mod tests {
         job.export_volume_vtu = true;
         let out = solve(&job).expect("solve");
         assert!(out.surface_field.frames.iter().all(|f| f.fields.iter().any(|x| x.name == FIELD_CONTACT_PRESSURE)));
-        let doc = out.volume_vtu.as_deref().expect("volume export");
+        let doc = out.volume_vtu.as_deref().and_then(|d| std::str::from_utf8(d).ok()).expect("an ASCII volume export");
         assert!(doc.contains("Name=\"ContactPressure_Pa\"") && doc.contains("Name=\"PlasticStrain_PEEQ\""));
         assert!(doc.contains("Name=\"body_id\""));
         assert!(out.summary.warnings.iter().any(|w| w.contains("stabilizing springs")), "{:?}", out.summary.warnings);

@@ -19,6 +19,16 @@
 //!   `ρ_e ← clamp(ρ_e √(−dĉ_e / (λ V_e)), max(ρ_e − 0.2, 10⁻³), min(ρ_e + 0.2, 1))`, the Lagrange
 //!   multiplier `λ` found by bisection so the kept volume meets the target.
 //!
+//! With crisp edges (density filter, Heaviside projection, `β` continuation; see [`DesignMap`])
+//! the optimality-criteria update runs on the design variables with per-variable move limits
+//! that shrink when a variable's step reverses and grow back when it keeps its direction
+//! ([`MoveLimits`]), so the sharp projection's boundary settles instead of flipping every other
+//! update. Convergence is judged on the physical densities, or, at the final `β`, on a
+//! compliance that has stopped improving ([`compliance_stalled`]). A run that does not settle
+//! (it stalls or reaches its iteration limit) delivers its stiffest volume-feasible design at the
+//! last `β` it reached when its last design is clearly less stiff ([`stiffer_iterate`]), says so,
+//! and ends its compliance history at that design.
+//!
 //! The volume mesh, the load vector, every element's `K_e⁰`, volume and centroid, the reduced
 //! (free degree of freedom) sparse pattern with a nested-dissection order, and the filter's
 //! neighbour lists are built once; each iteration only re-scales the element matrices into that
@@ -43,7 +53,7 @@
 //!   then has exactly its mirror's density, and the averaging keeps each group's volume.
 //!
 //! Outputs: a multi-frame `FXSF` surface field (up to [`MAX_FRAMES`] evenly spaced iterations,
-//! always the first and the final one, labelled `"iter k"` and `"final"`) carrying
+//! always the first and the delivered one, labelled `"iter k"` and `"final"`) carrying
 //! [`FIELD_DENSITY`] (node-averaged, volume-weighted density), `disp_mag` and `von_mises_avg`
 //! (the density-scaled stress `s_e σ⁰`), the `FXVF` section-cut field of the final design with the
 //! same fields, and optionally the volume VTU with `Density` point and `Density_elem` cell data.
@@ -81,7 +91,7 @@ const E_MIN_RATIO: f64 = 1e-3;
 const MOVE_LIMIT: f64 = 0.2;
 /// Lowest density an element can take.
 const RHO_MIN: f64 = 1e-3;
-/// The design has converged when no density changes by more than this in one update...
+/// The design has converged when no (physical) density changes by more than this in one update...
 const CHANGE_TOLERANCE: f64 = 0.01;
 /// ...after at least this many updates.
 const MIN_ITERATIONS: u32 = 3;
@@ -126,6 +136,21 @@ const BETA_DOUBLINGS: u32 = 6;
 const CONTINUATION_SHARE: f64 = 0.6;
 /// Largest design-variable change of one crisp-edge update.
 const CRISP_MOVE_LIMIT: f64 = 0.1;
+/// Factor on a crisp-edge variable's move limit when its step reverses direction...
+const MOVE_SHRINK: f64 = 0.7;
+/// ...and when it keeps its direction (up to [`CRISP_MOVE_LIMIT`]).
+const MOVE_GROW: f64 = 1.2;
+/// Smallest move limit of a crisp-edge variable: a hundredth of [`CHANGE_TOLERANCE`]. The
+/// projection's steepest slope at `β = 64` is about `32` (see [`MoveLimits`]), so a variable damped
+/// to this limit moves its physical density by at most `0.0032`, under the convergence test.
+const MIN_MOVE_LIMIT: f64 = 0.01 * CHANGE_TOLERANCE;
+/// Updates at the final sharpness over which a crisp-edge design's compliance is compared...
+const STALL_WINDOW: u32 = 5;
+/// ...and the relative spread `(max − min) / C` below which it has stopped improving.
+const STALL_TOLERANCE: f64 = 1e-3;
+/// An unconverged crisp-edge run delivers its stiffest sharp iterate instead of its last one when
+/// the last is more than this relatively less stiff.
+const BEST_ITERATE_MARGIN: f64 = 0.005;
 
 /// The settings of a topology optimization study.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -342,6 +367,65 @@ struct Snapshot {
     /// The crisp-edge design variables (empty without crisp edges) and their sharpness `β`.
     design: Vec<f64>,
     beta: f64,
+}
+
+/// The stiffest volume-feasible crisp-edge design at the run's current sharpness (since `β` last
+/// rose).
+struct BestIterate {
+    iteration: u32,
+    rho: Vec<f64>,
+    x: Vec<f64>,
+    solved: Solved,
+}
+
+/// Whether the last `window + 1` compliances lie within [`STALL_TOLERANCE`] of the latest: the
+/// spread `max − min` over the window, not a difference of two values, so a design flipping
+/// between two states never passes.
+fn compliance_stalled(history: &[f64], window: u32) -> bool {
+    let n = window as usize + 1;
+    let Some(tail) = history.len().checked_sub(n).and_then(|start| history.get(start..)) else {
+        return false;
+    };
+    let (lo, hi) = tail.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &c| (lo.min(c), hi.max(c)));
+    let last = tail.last().copied().unwrap_or(f64::NAN);
+    last.is_finite() && last > 0.0 && hi - lo <= STALL_TOLERANCE * last
+}
+
+/// How a crisp-edge or grey-edged run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunEnd {
+    /// No physical density changed by [`CHANGE_TOLERANCE`] or more: the design has settled.
+    Settled,
+    /// The compliance stopped changing at the final sharpness ([`compliance_stalled`]) while the
+    /// densities still moved: it may have plateaued above an earlier design's.
+    Stalled,
+    /// The iteration limit cut the run off.
+    IterationLimit,
+}
+
+/// The best iterate a run delivers instead of its last design `last` (iteration `iterations`):
+/// only when the run did not settle (it stalled or hit its iteration limit) and the last design is
+/// more than [`BEST_ITERATE_MARGIN`] less stiff, so a run that is still improving keeps its latest,
+/// most settled design, and a settled one keeps the design it settled on.
+fn stiffer_iterate(end: RunEnd, iterations: u32, last: &Solved, best: Option<BestIterate>) -> Option<BestIterate> {
+    let margin = best_iterate_margin();
+    best.filter(|b| end != RunEnd::Settled && b.iteration != iterations && last.compliance > (1.0 + margin) * b.solved.compliance)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's replacement for [`BEST_ITERATE_MARGIN`], so a whole run can be made to deliver an
+    /// earlier iterate (the adaptive move limits leave few real runs that need it).
+    static TEST_BEST_ITERATE_MARGIN: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`BEST_ITERATE_MARGIN`], or a test's replacement for it.
+fn best_iterate_margin() -> f64 {
+    #[cfg(test)]
+    if let Some(m) = TEST_BEST_ITERATE_MARGIN.with(std::cell::Cell::get) {
+        return m;
+    }
+    BEST_ITERATE_MARGIN
 }
 
 /// At most [`MAX_FRAMES`] − 1 evenly spaced iterations (every `stride`-th, the stride doubling
@@ -872,6 +956,7 @@ impl Filter {
 }
 
 /// What one solve of a design gives.
+#[derive(Clone)]
 struct Solved {
     /// Displacements of every degree of freedom (zero where prescribed).
     u: Vec<f64>,
@@ -1255,7 +1340,7 @@ impl<'a> DesignMap<'a> {
 }
 
 /// One crisp-edge update's new design: the design variables, their filtered and physical
-/// densities and the largest design-variable change.
+/// densities and the largest physical density change.
 struct CrispStep {
     x: Vec<f64>,
     filtered: Vec<f64>,
@@ -1263,12 +1348,61 @@ struct CrispStep {
     change: f64,
 }
 
+/// Per-variable move limits of the crisp-edge updates, adapted as K. Svanberg adapts the
+/// asymptotes of the method of moving asymptotes (*The method of moving asymptotes — a new method
+/// for structural optimization*, Int. J. Numer. Meth. Eng. 24, 1987, §4): a variable whose step
+/// reverses direction is oscillating, so its limit shrinks by [`MOVE_SHRINK`]; one that keeps its
+/// direction is still travelling, so its limit grows by [`MOVE_GROW`] up to [`CRISP_MOVE_LIMIT`].
+///
+/// A fixed limit cannot suit every `β`: the projection's slope at the threshold is
+/// `β / (tanh βη + tanh β(1 − η))`, about `32` at `β = 64`, so a design-variable step of `0.1`
+/// near the solid/void boundary moves its physical density by up to `3`, a full flip. The
+/// optimality-criteria fixed point then overshoots both ways and the boundary elements flip
+/// every other update, a two-cycle that never settles. Shrinking only the reversing variables'
+/// limits damps that cycle while the rest of the design keeps its full step.
+struct MoveLimits {
+    limit: Vec<f64>,
+    /// Each variable's previous step (`0` before its first).
+    last_step: Vec<f64>,
+}
+
+impl MoveLimits {
+    fn new(n: usize) -> Self {
+        MoveLimits { limit: vec![CRISP_MOVE_LIMIT; n], last_step: vec![0.0; n] }
+    }
+
+    /// Back to the full limit and no step history, when `β` rises: the sharper projection moves
+    /// the optimum, so the design must travel again.
+    fn reset(&mut self) {
+        self.limit.iter_mut().for_each(|m| *m = CRISP_MOVE_LIMIT);
+        self.last_step.iter_mut().for_each(|s| *s = 0.0);
+    }
+
+    /// Adapt each limit to the step `next − x` just taken.
+    fn adapt(&mut self, x: &[f64], next: &[f64]) {
+        for ((m, last), (&a, &b)) in self.limit.iter_mut().zip(self.last_step.iter_mut()).zip(x.iter().zip(next)) {
+            let step = b - a;
+            let turn = step * *last;
+            if turn < 0.0 {
+                *m = (*m * MOVE_SHRINK).max(MIN_MOVE_LIMIT);
+            } else if turn > 0.0 {
+                *m = (*m * MOVE_GROW).min(CRISP_MOVE_LIMIT);
+            }
+            if step != 0.0 {
+                *last = step;
+            }
+        }
+    }
+}
+
 /// The optimality-criteria update of the design variables `x` with the compliance and volume
 /// sensitivities `dc`, `dv` (both with respect to `x`):
-/// `x_j ← clamp(x_j √(−dc_j / (λ dv_j)), max(x_j − m, 10⁻³), min(x_j + m, 1))`, mirror groups then
+/// `x_j ← clamp(x_j √(−dc_j / (λ dv_j)), max(x_j − m_j, 10⁻³), min(x_j + m_j, 1))` with the
+/// variable's move limit `m_j` ([`MoveLimits`]), mirror groups then
 /// sharing their volume-weighted mean, the multiplier `λ` found by bisection so the *projected*
 /// design meets the volume target.
-fn oc_update_crisp(map: &DesignMap<'_>, x: &[f64], dc: &[f64], dv: &[f64], target_volume: f64, beta: f64) -> CrispStep {
+fn oc_update_crisp(map: &DesignMap<'_>, x: &[f64], rho: &[f64], grad: [&[f64]; 2], target_volume: f64, beta: f64, moves: &[f64]) -> CrispStep {
+    let [dc, dv] = grad;
     let proj = Projection::new(beta);
     let n = x.len();
     let mut cand = vec![0.0; n];
@@ -1281,8 +1415,9 @@ fn oc_update_crisp(map: &DesignMap<'_>, x: &[f64], dc: &[f64], dv: &[f64], targe
             }
             // A variable with no volume sensitivity left (a saturated projection) stays put.
             let b = if v > 0.0 && c.is_finite() && lambda > 0.0 { (-c / (lambda * v)).max(0.0) } else { 1.0 };
-            let lo = (r - CRISP_MOVE_LIMIT).max(RHO_MIN);
-            let hi = (r + CRISP_MOVE_LIMIT).min(1.0);
+            let m = moves.get(i).copied().unwrap_or(CRISP_MOVE_LIMIT);
+            let lo = (r - m).max(RHO_MIN);
+            let hi = (r + m).min(1.0);
             let next = r * b.sqrt();
             *out = if next.is_finite() { next.clamp(lo, hi) } else { hi };
         }
@@ -1318,10 +1453,10 @@ fn oc_update_crisp(map: &DesignMap<'_>, x: &[f64], dc: &[f64], dv: &[f64], targe
         }
     }
     fill_candidate(l2, &mut cand);
-    let change = cand.iter().zip(x).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
     map.filtered_into(&cand, &mut rt_buf);
-    let rho = map.physical_with(&rt_buf, proj);
-    CrispStep { x: cand, filtered: rt_buf, rho, change }
+    let next = map.physical_with(&rt_buf, proj);
+    let change = next.iter().zip(rho).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    CrispStep { x: cand, filtered: rt_buf, rho: next, change }
 }
 
 /// The grey measure `M_n = 4 Σ V_e ρ_e (1 − ρ_e) / Σ V_e` over the free (not passive) elements
@@ -1650,11 +1785,23 @@ pub fn solve_topology_job(
     let mut snapshots = Snapshots { stride: 1, kept: Vec::new() };
     snapshots.offer(0, &rho, &solved.u, &x, beta_of(level));
     let (mut iterations, mut converged) = (0u32, false);
+    let mut end = RunEnd::IterationLimit;
     let mut beta = beta_of(level);
+    let mut moves = MoveLimits::new(x.len());
+    let mut moves_level = level;
+    // The first update at the run's current `β` level and the stiffest design since then.
+    let mut level_since = 1u32;
+    let mut best: Option<BestIterate> = None;
     for k in 1..=n_iter {
         if crisp {
             level = level.max(scheduled_level(k, n_iter));
             beta = beta_of(level);
+            if level != moves_level {
+                moves.reset();
+                moves_level = level;
+                level_since = k;
+                best = None;
+            }
         }
         let fc = fc_progress.clone();
         let (next_solved, change) = fieldcraft_parallel::with_threads(threads, || -> Result<(Solved, f64), WorkerError> {
@@ -1668,7 +1815,8 @@ pub fn solve_topology_job(
                         dc_x = symmetrize(&dc_x, m, &elements, |_| true, true);
                         dv_x = symmetrize(&dv_x, m, &elements, |_| true, true);
                     }
-                    let step = oc_update_crisp(&map, &x, &dc_x, &dv_x, target_volume, beta);
+                    let step = oc_update_crisp(&map, &x, &rho, [&dc_x, &dv_x], target_volume, beta, &moves.limit);
+                    moves.adapt(&x, &step.x);
                     x = step.x;
                     filtered = step.filtered;
                     rho = step.rho;
@@ -1690,13 +1838,22 @@ pub fn solve_topology_job(
         history.push(solved.compliance);
         iterations = k;
         let sharp = !crisp || level >= BETA_DOUBLINGS;
-        let is_converged = sharp && k >= MIN_ITERATIONS && change < CHANGE_TOLERANCE;
+        if crisp {
+            let volume = elements.iter().zip(&rho).map(|(e, r)| e.volume * r).sum::<f64>();
+            let feasible = volume <= target_volume * (1.0 + BISECTION_TOLERANCE) + f64::EPSILON * total_volume;
+            if feasible && solved.compliance.is_finite() && best.as_ref().is_none_or(|b| solved.compliance < b.solved.compliance) {
+                best = Some(BestIterate { iteration: k, rho: rho.clone(), x: x.clone(), solved: solved.clone() });
+            }
+        }
+        let stalled = crisp && sharp && k >= level_since + STALL_WINDOW && compliance_stalled(&history, STALL_WINDOW);
+        let is_converged = sharp && k >= MIN_ITERATIONS && (change < CHANGE_TOLERANCE || stalled);
         if is_converged || k == n_iter || last_progress.elapsed() >= PROGRESS_MIN_INTERVAL {
             progress(WireStage::Solving, &format!("Topology iteration {k} of {n_iter}"), progress_at(k));
             last_progress = Instant::now();
         }
         if is_converged {
             converged = true;
+            end = if change < CHANGE_TOLERANCE { RunEnd::Settled } else { RunEnd::Stalled };
             break;
         }
         // A design that settles during the ramp moves on to the next `β` early.
@@ -1711,7 +1868,32 @@ pub fn solve_topology_job(
         return Err(WorkerError::Solver(fieldcraft_solver::Error::Singular("the compliance is not finite".into())));
     }
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
-    if !converged && n_iter > MIN_ITERATIONS {
+    // A run that did not settle ends wherever the iteration limit cut it off or its compliance
+    // levelled out, which can be above an earlier design's; when that design is clearly less stiff
+    // than the best found at the same sharpness, deliver the best. Every output below (the
+    // surface frames, the section field, the volume export, the grey measure, the volume
+    // achieved, the compliance history) is then that design's.
+    let mut delivered = iterations;
+    if let Some(b) = stiffer_iterate(end, iterations, &solved, best.take()) {
+        let why = match end {
+            RunEnd::Stalled => {
+                format!("The topology optimization's compliance stopped improving by iteration {iterations}, above an earlier design's")
+            }
+            _ => format!("The topology optimization reached its {n_iter} iteration limit before the densities settled"),
+        };
+        let advice = if end == RunEnd::Stalled { "" } else { "; raise the iteration limit for a design that settles" };
+        warnings.push(format!(
+            "{why}; the result is iteration {}'s design (compliance {:.4} J), the stiffest found at the run's last edge sharpness (projection β = {beta}), because the last iteration's was less stiff ({:.4} J){advice}",
+            b.iteration, b.solved.compliance, solved.compliance
+        ));
+        delivered = b.iteration;
+        rho = b.rho;
+        x = b.x;
+        solved = b.solved;
+        // The history ends at the delivered design, so its curve ends at the final compliance;
+        // `iterations` still counts the updates run.
+        history.truncate(delivered as usize + 1);
+    } else if !converged && n_iter > MIN_ITERATIONS {
         warnings.push(format!(
             "The topology optimization reached its {n_iter} iteration limit before the densities settled; raise the iteration limit for a crisper design"
         ));
@@ -1768,7 +1950,7 @@ pub fn solve_topology_job(
         frame.fields.insert(0, scalar_field(FIELD_DENSITY, "", FieldLocation::Node, values));
         frame
     };
-    for snap in snapshots.kept.iter().filter(|s| s.iteration != iterations) {
+    for snap in snapshots.kept.iter().filter(|s| s.iteration < delivered) {
         let res = design_result(&mesh, &elements, &reduced, &f, &snap.rho, &snap.u, p, &stats, threads)?;
         let (snap_nodal, _) = nodal_of(&snap.rho, &snap.design, snap.beta);
         frames.push(density_frame(&res, &snap_nodal, &format!("iter {}", snap.iteration)));
@@ -1795,7 +1977,7 @@ pub fn solve_topology_job(
     } else {
         None
     };
-    Ok(SolveOutput { summary, surface_field, volume_vtu, volume_field })
+    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
 }
 
 #[cfg(test)]
@@ -2106,13 +2288,13 @@ mod tests {
         let t = out.summary.topology.clone().expect("topology summary");
         assert!((t.volume_fraction_achieved - 0.5).abs() < 0.02, "{t:?}");
         assert!(t.compliance_final_j < t.compliance_initial_j, "{t:?}");
-        assert_eq!(t.compliance_history_j.len(), t.iterations as usize + 1);
+        assert_history_ends_at_the_delivered_design(&t);
         assert!(out.summary.equilibrium_error_rel < 1e-4, "{}", out.summary.equilibrium_error_rel);
         let (sf, vf) = decoded(&out);
         assert_eq!(sf.frames.last().map(|f| f.label.as_str()), Some("final"));
         assert_eq!(sf.frames.first().map(|f| f.label.as_str()), Some("iter 0"));
         assert!(vf.field(FIELD_DENSITY).is_some_and(|d| d.values.iter().all(|v| (0.0..=1.0).contains(v))));
-        let vtu = out.volume_vtu.expect("volume VTU");
+        let vtu = String::from_utf8(out.volume_vtu.expect("volume VTU")).expect("ASCII mesh.vtu");
         assert!(vtu.contains("Name=\"Density\"") && vtu.contains("Name=\"Density_elem\""));
     }
 
@@ -2140,6 +2322,16 @@ mod tests {
         assert_eq!(a.summary.topology, b.summary.topology);
         assert_eq!(a.surface_field.to_bytes().expect("encode"), b.surface_field.to_bytes().expect("encode"));
     }
+    /// The compliance history runs from iteration 0 to the delivered design: the whole run
+    /// (`iterations + 1` values) unless an earlier, stiffer iterate was delivered (with its warning),
+    /// and it always ends at the final compliance.
+    fn assert_history_ends_at_the_delivered_design(t: &WireTopologySummary) {
+        let h = &t.compliance_history_j;
+        assert!(!h.is_empty() && h.len() <= t.iterations as usize + 1, "{t:?}");
+        assert_eq!(h.last().copied(), Some(t.compliance_final_j), "{t:?}");
+        assert_eq!(h.first().copied(), Some(t.compliance_initial_j), "{t:?}");
+    }
+
     /// The Gate 13 cantilever with crisp edges on or off.
     fn gate_job(crisp_edges: bool) -> WireJob {
         let mut job = topology_cantilever_job(false);
@@ -2163,6 +2355,149 @@ mod tests {
         assert!(grey_crisp < 0.1 && grey_crisp < 0.5 * grey_old, "M_n {grey_crisp} against {grey_old}");
         assert!(crisp.compliance_final_j <= 1.10 * old.compliance_final_j, "{crisp:?} against {old:?}");
         assert!((crisp.volume_fraction_achieved - 0.45).abs() < 0.02, "{crisp:?}");
+        assert_history_ends_at_the_delivered_design(&old);
+        assert_history_ends_at_the_delivered_design(&crisp);
+    }
+
+    /// A variable whose step reverses has its move limit shrunk (down to the floor), one that
+    /// keeps its direction has it grown back up to the crisp-edge cap, and a rise of `β` resets
+    /// every limit.
+    #[test]
+    fn move_limits_shrink_on_reversal_and_grow_on_travel() {
+        let mut moves = MoveLimits::new(2);
+        // Variable 0 flips +, −, +, …; variable 1 keeps rising.
+        let mut x = vec![0.5, 0.2];
+        for k in 0..60 {
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let next = vec![x[0] + sign * moves.limit[0], (x[1] + moves.limit[1]).min(0.9)];
+            moves.adapt(&x, &next);
+            x = next;
+            if k == 2 {
+                assert!((moves.limit[0] - CRISP_MOVE_LIMIT * MOVE_SHRINK * MOVE_SHRINK).abs() < 1e-15, "{:?}", moves.limit);
+            }
+        }
+        assert_eq!(moves.limit[0], MIN_MOVE_LIMIT);
+        assert_eq!(moves.limit[1], CRISP_MOVE_LIMIT);
+        // A shrunk limit grows back once the variable travels one way again.
+        for _ in 0..40 {
+            let next = vec![x[0] + 1e-3, x[1]];
+            moves.adapt(&x, &next);
+            x = next;
+        }
+        assert_eq!(moves.limit[0], CRISP_MOVE_LIMIT);
+        moves.limit[0] = MIN_MOVE_LIMIT;
+        moves.reset();
+        assert_eq!(moves.limit, vec![CRISP_MOVE_LIMIT; 2]);
+        assert_eq!(moves.last_step, vec![0.0; 2]);
+    }
+
+    /// The stall test needs the whole window within the tolerance: a two-state flip never passes,
+    /// however its ends compare.
+    #[test]
+    fn compliance_stall_needs_a_flat_window() {
+        let flat = [0.2, 0.15, 0.10478, 0.10475, 0.10472, 0.1047, 0.1047, 0.10469];
+        assert!(compliance_stalled(&flat, STALL_WINDOW));
+        let flipping = [0.2, 0.1077, 0.1096, 0.1077, 0.1096, 0.1077, 0.1096, 0.1077];
+        assert!(!compliance_stalled(&flipping, STALL_WINDOW));
+        assert!(!compliance_stalled(&flat[..STALL_WINDOW as usize], STALL_WINDOW), "too short a history");
+        assert!(!compliance_stalled(&[f64::NAN; 8], STALL_WINDOW));
+    }
+
+    /// A run that did not settle hands back its stiffest sharp iterate only when the last design
+    /// is clearly less stiff; a settled run, or a last design within the margin, is kept.
+    #[test]
+    fn an_unsettled_run_delivers_its_stiffest_sharp_iterate() {
+        let solved = |compliance: f64| Solved { u: Vec::new(), compliance, energy: Vec::new(), factor_entries: 0 };
+        let best = |iteration: u32, compliance: f64| Some(BestIterate { iteration, rho: Vec::new(), x: Vec::new(), solved: solved(compliance) });
+        let limit = RunEnd::IterationLimit;
+        // The 04 demo before the fix: the last iterate 0.1164 J against 0.1074 J at iteration 72.
+        assert_eq!(stiffer_iterate(limit, 100, &solved(0.1164), best(72, 0.1074)).map(|b| b.iteration), Some(72));
+        assert!(stiffer_iterate(RunEnd::Settled, 100, &solved(0.1164), best(72, 0.1074)).is_none(), "a settled run keeps its design");
+        assert!(stiffer_iterate(limit, 100, &solved(0.1076), best(72, 0.1074)).is_none(), "within the margin");
+        assert!(stiffer_iterate(limit, 100, &solved(0.1074), best(100, 0.1074)).is_none(), "the last is the best");
+        assert!(stiffer_iterate(limit, 100, &solved(0.1164), None).is_none());
+    }
+
+    /// A compliance that drifts up and then levels out passes the stall test, so the run ends
+    /// "converged" on its plateau; that ending is not a settled design, so the stiffer earlier
+    /// sharp iterate is still delivered. With the plateau within the margin of the best, or a
+    /// run that settled (no density moving), the last design is kept.
+    #[test]
+    fn a_stalled_run_on_a_worse_plateau_delivers_the_stiffer_iterate() {
+        // Best 0.1000 J at update 40, then a drift up to a flat 0.1030 J (3% worse) from 45 to 50.
+        let mut history = vec![0.5; 40];
+        history.extend([0.1000, 0.1006, 0.1012, 0.1018, 0.1024, 0.1030, 0.10301, 0.10302, 0.10300, 0.10301, 0.10302]);
+        assert_eq!(history.len(), 51);
+        assert!(compliance_stalled(&history, STALL_WINDOW), "the plateau stalls");
+        let solved = |compliance: f64| Solved { u: Vec::new(), compliance, energy: Vec::new(), factor_entries: 0 };
+        let best = |compliance: f64| Some(BestIterate { iteration: 40, rho: Vec::new(), x: Vec::new(), solved: solved(compliance) });
+        assert_eq!(stiffer_iterate(RunEnd::Stalled, 50, &solved(0.10302), best(0.1000)).map(|b| b.iteration), Some(40));
+        assert!(stiffer_iterate(RunEnd::Stalled, 50, &solved(0.10302), best(0.1027)).is_none(), "a plateau within 0.5% keeps its design");
+        assert!(stiffer_iterate(RunEnd::Settled, 50, &solved(0.10302), best(0.1000)).is_none(), "a settled design is kept");
+    }
+
+    /// The Gate 13 cantilever with room to settle (60 iterations, `β = 64` by update 37):
+    /// the adaptive move limits damp the sharp phase's flip-flop, so its compliance never rises
+    /// more than 0.5% from one update to the next, the run converges before its limit and its
+    /// design is the stiffest of its sharp iterates to within the stall tolerance.
+    #[test]
+    fn the_sharp_phase_settles_without_oscillating() {
+        let mut job = gate_job(true);
+        if let WireAnalysisType::TopologyOpt { max_iterations, .. } = &mut job.analysis {
+            *max_iterations = 60;
+        }
+        let t = FieldCraftBackend.solve(&job, &mut no_progress()).expect("solves").summary.topology.expect("topology summary");
+        assert!(t.converged && t.iterations < 60, "{t:?}");
+        assert_eq!(t.projection_beta, Some(TOPOLOGY_PROJECTION_BETA_MAX));
+        // Ramp ⌊0.6 · 60⌋ = 36 updates, β doubling every 36 / 6 = 6: level 6 (β = 64) from update
+        // 6 · 6 + 1 = 37 at the latest (a design that settles early moves on sooner).
+        let sharp = t.compliance_history_j.get(37..).expect("a sharp phase");
+        for w in sharp.windows(2) {
+            assert!(w[1] <= 1.005 * w[0], "the compliance rose from {} to {}: {sharp:?}", w[0], w[1]);
+        }
+        let best = sharp.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(t.compliance_final_j <= (1.0 + STALL_TOLERANCE) * best, "{} against {best}: {sharp:?}", t.compliance_final_j);
+        assert_history_ends_at_the_delivered_design(&t);
+    }
+
+    /// With the margin at zero a run delivers its stiffest iterate whenever its last is any less
+    /// stiff: the Gate 13 cantilever cut off at 24 iterations (measured: iteration 23 delivered),
+    /// and at a 60% volume over 30 iterations, which stalls at update 29 (measured: iteration 27
+    /// delivered). Every output is the delivered design's: the warning names it, the history ends
+    /// at its compliance, the surface frames before "final" are all earlier iterations, the volume
+    /// meets the target and the volume export is written.
+    #[test]
+    fn a_delivered_earlier_iterate_is_the_whole_result() {
+        TEST_BEST_ITERATE_MARGIN.with(|m| m.set(Some(0.0)));
+        for (n, target, ending) in [(24u32, 0.45, "reached its 24 iteration limit"), (30, 0.6, "stopped improving by iteration 29")] {
+            let mut job = gate_job(true);
+            job.export_volume_vtu = true;
+            if let WireAnalysisType::TopologyOpt { max_iterations, volume_fraction, .. } = &mut job.analysis {
+                *max_iterations = n;
+                *volume_fraction = target;
+            }
+            let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("solves");
+            let t = out.summary.topology.clone().expect("topology summary");
+            let warnings = &out.summary.warnings;
+            let w =
+                warnings.iter().find(|w| w.contains("the stiffest found at the run's last edge sharpness")).unwrap_or_else(|| panic!("{warnings:?}"));
+            assert!(w.contains(ending) && w.contains("(projection β = 64)"), "{w}");
+            let delivered = t.compliance_history_j.len() - 1;
+            assert!(delivered < t.iterations as usize, "{t:?}");
+            assert!(w.contains(&format!("the result is iteration {delivered}'s design")), "{w}");
+            assert_history_ends_at_the_delivered_design(&t);
+            assert_eq!(out.summary.strain_energy_j, 0.5 * t.compliance_final_j);
+            assert!((t.volume_fraction_achieved - target).abs() < 0.02, "{t:?}");
+            let (sf, _) = decoded(&out);
+            let (last, earlier) = sf.frames.split_last().expect("frames");
+            assert_eq!(last.label, "final");
+            for f in earlier {
+                let k: usize = f.label.strip_prefix("iter ").and_then(|k| k.parse().ok()).unwrap_or_else(|| panic!("{}", f.label));
+                assert!(k < delivered, "frame {} after the delivered iteration {delivered}", f.label);
+            }
+            assert!(out.volume_vtu.is_some());
+        }
+        TEST_BEST_ITERATE_MARGIN.with(|m| m.set(None));
     }
 
     /// The cantilever at 10 mm with `preserve_bc_regions` and the mirror plane given.
@@ -2223,7 +2558,7 @@ mod tests {
         let t = out.summary.topology.clone().expect("topology summary");
         assert!((t.volume_fraction_achieved - 0.45).abs() < 0.02, "{t:?}");
         let (_, vf) = decoded(&out);
-        let vtu = out.volume_vtu.expect("volume VTU");
+        let vtu = String::from_utf8(out.volume_vtu.expect("volume VTU")).expect("ASCII mesh.vtu");
         let start = vtu.find("Name=\"Density_elem\"").expect("Density_elem");
         let body = &vtu[start..];
         let body = &body[body.find('\n').expect("array body") + 1..];
