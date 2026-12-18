@@ -190,19 +190,19 @@ fn per_mesh_node<T: Copy + Default>(n: usize, labels: &[u32], per_label: &[T]) -
     (0..n).map(|i| u32::try_from(i + 1).ok().and_then(|l| index.get(&l)).and_then(|&k| per_label.get(k)).copied().unwrap_or_default()).collect()
 }
 
-/// The smallest `yield / σ` over the bodies with a yield stress, `σ` the largest of `von_mises`
-/// (per mesh node) over that body's nodes.
-pub fn min_safety_factor(layout: &BodyLayout, von_mises: &[f64]) -> Option<f64> {
-    layout
-        .materials
-        .iter()
-        .zip(&layout.node_ranges)
-        .filter_map(|(m, nodes)| {
-            let sy = m.yield_pa.filter(|y| y.is_finite() && *y > 0.0)?;
-            let peak = von_mises.get(nodes.clone()).unwrap_or_default().iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
-            (peak > 0.0).then(|| sy / peak)
-        })
-        .reduce(f64::min)
+/// Evaluate the same material coverage rule for peak drop and 3σ vibration fields.
+pub fn min_safety_factor(layout: &BodyLayout, von_mises: &[f64], warnings: &mut Vec<String>) -> Option<f64> {
+    let peaks = layout.ids.iter().enumerate().map(|(i, id)| {
+        let peak = layout
+            .node_ranges
+            .get(i)
+            .and_then(|nodes| von_mises.get(nodes.clone()))
+            .map(|values| values.iter().copied().fold(0.0, f64::max))
+            .unwrap_or(f64::NAN);
+        let factor = layout.materials.get(i).and_then(|m| m.yield_pa).filter(|_| peak > 0.0).map(|sy| sy / peak);
+        (id.as_str(), peak, factor)
+    });
+    crate::complete_safety_factor(peaks, warnings)
 }
 
 /// A surface frame from per-mesh-node displacement vectors and von Mises stress.
@@ -308,7 +308,7 @@ pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'
         unsnapped_vertices: qmesh.report.unsnapped,
         max_displacement_m: psd.max_disp_3sigma_m,
         max_von_mises_pa: psd.max_von_mises_3sigma_pa,
-        min_safety_factor: min_safety_factor(&layout, &vm_3),
+        min_safety_factor: min_safety_factor(&layout, &vm_3, &mut warnings),
         applied_force_n: [0.0; 3],
         reaction_force_n: [0.0; 3],
         equilibrium_error_rel: 0.0,

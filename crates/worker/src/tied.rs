@@ -323,6 +323,22 @@ mod tests {
     }
 
     #[test]
+    fn a_stressed_body_without_yield_withholds_the_assembly_factor() {
+        let mut job = composite_bar_job();
+        job.bodies[1].material.yield_pa = None;
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("solve");
+        let s = &out.summary;
+        assert!(s.body_summaries[0].min_safety_factor.is_some());
+        assert!(s.body_summaries[1].max_von_mises_pa > 0.0);
+        assert!(s.body_summaries[1].min_safety_factor.is_none());
+        assert!(s.min_safety_factor.is_none());
+        assert!(s.warnings.iter().any(|w| w.contains("Aluminium") && w.contains("yield strength")));
+        let mut warnings = Vec::new();
+        assert_eq!(crate::complete_safety_factor([("steel", 10.0, Some(25.0)), ("free", 0.0, None)], &mut warnings), Some(25.0));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
     fn assembly_results_keep_bodies_apart() {
         let mut job = composite_bar_job();
         job.export_volume_vtu = true;

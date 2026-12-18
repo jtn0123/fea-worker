@@ -1308,7 +1308,7 @@ fn static_results(
     // Per body, from that body's own nodes only (a multi-body assembly).
     let body_summaries = static_body_summaries(layout, res);
     let min_safety_factor = if layout.is_multi() {
-        body_summaries.iter().filter_map(|b| b.min_safety_factor).reduce(f64::min)
+        complete_safety_factor(body_summaries.iter().map(|b| (b.id.as_str(), b.max_von_mises_pa, b.min_safety_factor)), &mut warnings)
     } else {
         job.material.yield_pa.and_then(|sy| if max_von_mises_pa > 0.0 { Some(sy / max_von_mises_pa) } else { None })
     };
@@ -1393,6 +1393,24 @@ fn static_results(
     };
 
     (summary, surface_field)
+}
+
+/// A zero-stress body cannot govern. Every stressed body must have a known factor.
+fn complete_safety_factor<'a>(bodies: impl IntoIterator<Item = (&'a str, f64, Option<f64>)>, warnings: &mut Vec<String>) -> Option<f64> {
+    let mut minimum: Option<f64> = None;
+    let mut complete = true;
+    for (name, stress, factor) in bodies {
+        if stress == 0.0 {
+            continue;
+        }
+        if let Some(value) = factor.filter(|v| v.is_finite() && *v > 0.0) {
+            minimum = Some(minimum.map_or(value, |old| old.min(value)));
+        } else {
+            warnings.push(format!("Safety factor unavailable. Check yield strength for stressed body '{name}'."));
+            complete = false;
+        }
+    }
+    minimum.filter(|_| complete)
 }
 
 /// Per-body results of a solved multi-body static study (nothing for one body): each body's
