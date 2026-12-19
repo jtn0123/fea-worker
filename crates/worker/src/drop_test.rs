@@ -105,6 +105,8 @@ pub const LINEAR_MESH_WARNING: &str = "The drop test meshes with linear tetrahed
 pub struct DropSettings {
     pub drop_height_m: f64,
     pub initial_velocity_m_s: [f64; 3],
+    /// The resolved mode ([`WireDropVelocityMode::resolve`]): a job without `velocity_mode` and a
+    /// non-zero initial velocity replaces the drop height, as before the field existed.
     pub velocity_mode: WireDropVelocityMode,
     pub floor_normal: [f64; 3],
     pub floor_offset_m: f64,
@@ -133,7 +135,7 @@ impl DropSettings {
             } => Ok(DropSettings {
                 drop_height_m,
                 initial_velocity_m_s,
-                velocity_mode,
+                velocity_mode: WireDropVelocityMode::resolve(velocity_mode, initial_velocity_m_s),
                 floor_normal,
                 floor_offset_m,
                 floor_friction,
@@ -397,6 +399,7 @@ pub fn solve_drop_test_job(
     let Prepared { qmesh, mut model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, .. } = prepared;
     let s = DropSettings::of(&job.analysis)?;
     warnings.extend(extra_warning);
+    warnings.extend(job.analysis.legacy_drop_velocity_warning(&job.study_id));
     warnings.extend(ignored_supports_warning(&job.constraints));
     let v0 = s.initial_velocity();
     if layout.is_multi() {
@@ -1199,7 +1202,7 @@ pub fn drop_block_job() -> WireJob {
     job.analysis = WireAnalysisType::DropTest {
         drop_height_m: 0.0,
         initial_velocity_m_s: [0.0, 0.0, -ORACLE_SPEED_M_S],
-        velocity_mode: WireDropVelocityMode::AddToDropHeight,
+        velocity_mode: Some(WireDropVelocityMode::AddToDropHeight),
         floor_normal: [0.0, 0.0, 1.0],
         floor_offset_m: 0.0001,
         floor_friction: 0.0,
@@ -1293,7 +1296,7 @@ mod tests {
         job.analysis = WireAnalysisType::DropTest {
             drop_height_m: s.drop_height_m,
             initial_velocity_m_s: s.initial_velocity_m_s,
-            velocity_mode: s.velocity_mode,
+            velocity_mode: Some(s.velocity_mode),
             floor_normal: s.floor_normal,
             floor_offset_m: s.floor_offset_m,
             floor_friction: s.floor_friction,
@@ -1525,7 +1528,7 @@ mod tests {
         job.analysis = WireAnalysisType::DropTest {
             drop_height_m: 0.0,
             initial_velocity_m_s: [0.0, 0.0, -ORACLE_SPEED_M_S],
-            velocity_mode: WireDropVelocityMode::AddToDropHeight,
+            velocity_mode: Some(WireDropVelocityMode::AddToDropHeight),
             floor_normal: [0.0, 0.0, 1.0],
             floor_offset_m: 0.0001,
             floor_friction: 0.0,
@@ -1622,7 +1625,7 @@ mod tests {
         job.analysis = WireAnalysisType::DropTest {
             drop_height_m: 0.5,
             initial_velocity_m_s: [0.0; 3],
-            velocity_mode: WireDropVelocityMode::AddToDropHeight,
+            velocity_mode: Some(WireDropVelocityMode::AddToDropHeight),
             floor_normal: [0.35, 0.25, 1.0],
             floor_offset_m: 0.0001,
             floor_friction: 0.0,
@@ -1811,6 +1814,21 @@ mod tests {
         let obs = d.observed_impact_speed_m_s.expect("observed");
         assert!((obs - 0.5).abs() < 0.01, "expected ~0.502 m/s ignoring 1m drop height, got {obs}");
         assert_eq!(d.impact_velocity_m_s, obs);
+        assert!(!out.summary.warnings.iter().any(|w| w.contains("has no velocity_mode")), "{:?}", out.summary.warnings);
+
+        // A job from before `velocity_mode` existed (no field, non-zero velocity) runs as it did
+        // then: the initial velocity replaces the drop height, with one warning saying so.
+        let mut legacy = job.clone();
+        if let WireAnalysisType::DropTest { velocity_mode, .. } = &mut legacy.analysis {
+            *velocity_mode = None;
+        }
+        assert_eq!(DropSettings::of(&legacy.analysis).unwrap(), DropSettings::of(&job.analysis).unwrap());
+        let old = FieldCraftBackend.solve(&legacy, &mut no_progress()).expect("legacy job solves");
+        let d_old = old.summary.drop_test.as_ref().expect("legacy drop summary");
+        assert_eq!(d_old.launch_speed_m_s, d.launch_speed_m_s, "{d_old:?}");
+        let legacy_warnings: Vec<&String> = old.summary.warnings.iter().filter(|w| w.contains("has no velocity_mode")).collect();
+        assert_eq!(legacy_warnings.len(), 1, "{:?}", old.summary.warnings);
+        assert!(legacy_warnings[0].contains(&legacy.study_id) && legacy_warnings[0].contains("add_to_drop_height"), "{}", legacy_warnings[0]);
 
         // ReplaceDropHeight with zero initial_velocity_m_s must be refused even with drop_height_m > 0.
         let zero = edit(|s| {

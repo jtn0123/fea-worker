@@ -1172,7 +1172,7 @@ fn phase_5b_drop_psd_preload_and_arc_length_round_trip() {
         WireAnalysisType::DropTest {
             drop_height_m: 1.0,
             initial_velocity_m_s: [0.0; 3],
-            velocity_mode: WireDropVelocityMode::AddToDropHeight,
+            velocity_mode: None,
             floor_normal: [0.0, 0.0, 1.0],
             floor_offset_m: 0.0005,
             floor_friction: 0.2,
@@ -1551,11 +1551,36 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
         "velocity_mode": "replace_drop_height"
     }))
     .expect("replace drop");
-    let WireAnalysisType::DropTest { velocity_mode, .. } = replace_drop else {
+    let WireAnalysisType::DropTest { velocity_mode, .. } = &replace_drop else {
         panic!("not a drop test");
     };
-    assert_eq!(velocity_mode, WireDropVelocityMode::ReplaceDropHeight);
+    assert_eq!(*velocity_mode, Some(WireDropVelocityMode::ReplaceDropHeight));
     assert!(serde_json::from_value::<WireAnalysisType>(serde_json::json!({ "kind": "drop_test", "velocity_mode": "bogus" })).is_err());
+
+    // The resolver: no mode with a non-zero velocity replaces the drop height (the rule before
+    // `velocity_mode` existed); no mode with zero velocity adds (the fall alone); a given mode
+    // is always honoured.
+    let (add, replace) = (WireDropVelocityMode::AddToDropHeight, WireDropVelocityMode::ReplaceDropHeight);
+    assert_eq!(WireDropVelocityMode::resolve(None, [0.0, 0.0, -2.0]), replace);
+    assert_eq!(WireDropVelocityMode::resolve(None, [0.5, 0.0, 0.0]), replace);
+    assert_eq!(WireDropVelocityMode::resolve(None, [0.0; 3]), add);
+    for v in [[0.0; 3], [0.0, 0.0, -2.0]] {
+        assert_eq!(WireDropVelocityMode::resolve(Some(add), v), add);
+        assert_eq!(WireDropVelocityMode::resolve(Some(replace), v), replace);
+    }
+    // A job saved before the field existed still parses, runs with the older rule and warns;
+    // it serializes without the field, as it came.
+    let old_job_drop: WireAnalysisType =
+        serde_json::from_value(serde_json::json!({ "kind": "drop_test", "drop_height_m": 0.2, "initial_velocity_m_s": [0.0, 0.0, -2.0] }))
+            .expect("old drop");
+    assert_eq!(old_job_drop.drop_velocity_mode(), Some(replace));
+    let warning = old_job_drop.legacy_drop_velocity_warning("cube-drop").expect("legacy warning");
+    assert!(warning.contains("`cube-drop`") && warning.contains("add_to_drop_height"), "{warning}");
+    assert!(serde_json::to_value(&old_job_drop).expect("old drop json").get("velocity_mode").is_none());
+    let bare_drop: WireAnalysisType = serde_json::from_value(serde_json::json!({ "kind": "drop_test" })).expect("bare drop");
+    assert_eq!(bare_drop.drop_velocity_mode(), Some(add));
+    assert!(bare_drop.legacy_drop_velocity_warning("bare").is_none() && replace_drop.legacy_drop_velocity_warning("explicit").is_none());
+    assert_eq!(WireAnalysisType::Static.drop_velocity_mode(), None);
 
     let no_contact: WireDropSummary = serde_json::from_value(serde_json::json!({
         "impact_velocity_m_s": 0.0,

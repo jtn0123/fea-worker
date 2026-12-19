@@ -232,20 +232,22 @@ pub enum WireAnalysisType {
     /// Explicit dynamics drop test / impact onto a rigid floor plane (Phase 5B).
     DropTest {
         /// Free-fall height above the floor in metres (implies downward fall speed `sqrt(2 g h)`
-        /// along `-floor_normal` when `velocity_mode == AddToDropHeight`; ignored when
-        /// `velocity_mode == ReplaceDropHeight`; default `1.0`).
+        /// along `-floor_normal` when the resolved velocity mode is `AddToDropHeight`; ignored
+        /// when it is `ReplaceDropHeight`; default `1.0`).
         #[serde(default = "default_drop_height_m")]
         drop_height_m: f64,
         /// Explicit initial velocity vector `[vx, vy, vz]` in m/s (added to the drop-height fall
-        /// velocity when `velocity_mode == AddToDropHeight`; replaces `drop_height_m` directly
-        /// when `velocity_mode == ReplaceDropHeight`).
+        /// velocity when the resolved velocity mode is `AddToDropHeight`; replaces
+        /// `drop_height_m` directly when it is `ReplaceDropHeight`).
         #[serde(default)]
         initial_velocity_m_s: [f64; 3],
-        /// How `initial_velocity_m_s` combines with `drop_height_m`: `AddToDropHeight` (default)
-        /// adds `initial_velocity_m_s` to the drop-height fall velocity; `ReplaceDropHeight`
-        /// replaces `drop_height_m` with `initial_velocity_m_s` directly.
-        #[serde(default)]
-        velocity_mode: WireDropVelocityMode,
+        /// How `initial_velocity_m_s` combines with `drop_height_m`: `AddToDropHeight` adds it to
+        /// the drop-height fall velocity; `ReplaceDropHeight` replaces `drop_height_m` with it.
+        /// Absent (studies and jobs from before the field existed): the older rule of
+        /// [`WireDropVelocityMode::resolve`], so a non-zero initial velocity replaces the drop
+        /// height. Left out of the wire when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        velocity_mode: Option<WireDropVelocityMode>,
         /// Outward unit normal of the rigid floor pointing toward the dropped body (default `[0.0, 0.0, 1.0]`).
         #[serde(default = "default_floor_normal")]
         floor_normal: [f64; 3],
@@ -362,6 +364,21 @@ pub enum WireDropVelocityMode {
     AddToDropHeight,
     /// Replace `drop_height_m` with `initial_velocity_m_s` directly (`drop_height_m` is ignored).
     ReplaceDropHeight,
+}
+
+impl WireDropVelocityMode {
+    /// The mode a drop test runs with: `mode` when given. Without one (a study or job from before
+    /// `velocity_mode` existed) the older rule applies: a non-zero `initial_velocity_m_s`
+    /// replaces the drop height ([`Self::ReplaceDropHeight`]), and a zero one leaves the fall
+    /// from `drop_height_m` as it is ([`Self::AddToDropHeight`]).
+    #[must_use]
+    pub fn resolve(mode: Option<Self>, initial_velocity_m_s: [f64; 3]) -> Self {
+        match mode {
+            Some(mode) => mode,
+            None if initial_velocity_m_s.iter().any(|&v| v != 0.0) => Self::ReplaceDropHeight,
+            None => Self::AddToDropHeight,
+        }
+    }
 }
 
 /// Mirror symmetry plane axis through the part bounding-box center (Phase 6 polish).
@@ -658,6 +675,31 @@ impl WireAnalysisType {
     /// `true` for [`WireAnalysisType::DropTest`] (Phase 5B).
     pub fn is_drop_test(&self) -> bool {
         matches!(self, Self::DropTest { .. })
+    }
+
+    /// The velocity mode a drop test runs with ([`WireDropVelocityMode::resolve`]); `None` for
+    /// other analyses.
+    pub fn drop_velocity_mode(&self) -> Option<WireDropVelocityMode> {
+        match self {
+            Self::DropTest { velocity_mode, initial_velocity_m_s, .. } => Some(WireDropVelocityMode::resolve(*velocity_mode, *initial_velocity_m_s)),
+            _ => None,
+        }
+    }
+
+    /// The warning for a drop test that gives no `velocity_mode` but a non-zero initial velocity,
+    /// which therefore replaces the drop height as older versions did (`None` otherwise).
+    /// `study` names the study in the message.
+    pub fn legacy_drop_velocity_warning(&self, study: &str) -> Option<String> {
+        match self {
+            Self::DropTest { velocity_mode: None, initial_velocity_m_s, .. }
+                if WireDropVelocityMode::resolve(None, *initial_velocity_m_s) == WireDropVelocityMode::ReplaceDropHeight =>
+            {
+                Some(format!(
+                    "Drop study `{study}` has no velocity_mode: its initial velocity replaces the drop height, as older versions did. Set velocity_mode to add_to_drop_height to add it to the fall instead."
+                ))
+            }
+            _ => None,
+        }
     }
 
     /// `true` for [`WireAnalysisType::RandomVibration`] (Phase 5B).
