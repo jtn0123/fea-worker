@@ -227,18 +227,26 @@ pub fn validate_control(job: &WireJob, arc: Option<&WireArcLength>, preload_load
         if !seen.insert(name.as_str()) {
             return Err(WorkerError::invalid(Some(name), format!("load '{name}' is listed twice as a preload")));
         }
-        match job.loads.iter().find(|l| l.name() == name) {
-            None => {
+        let matches: Vec<&WireLoad> = job.loads.iter().filter(|l| l.name() == name).collect();
+        match matches.as_slice() {
+            [] => {
                 return Err(WorkerError::invalid_hint(
                     Some(name),
                     format!("the preload '{name}' is not a load of the study"),
                     "List the names of the study's loads that act as preloads.",
                 ));
             }
-            Some(l) if l.is_thermal() => {
+            [only] if only.is_thermal() => {
                 return Err(WorkerError::invalid(Some(name), format!("the heat load '{name}' cannot be a preload of a nonlinear static study")));
             }
-            Some(_) => {}
+            [_only] => {}
+            many => {
+                return Err(WorkerError::invalid_hint(
+                    Some(name),
+                    format!("the preload name '{name}' is ambiguous: {} loads in the study are named '{name}'", many.len()),
+                    "Give each load a unique name before selecting it as a preload.",
+                ));
+            }
         }
     }
     Ok(())
@@ -1246,6 +1254,69 @@ mod tests {
             assert_eq!(wire.code, WireErrorCode::InvalidInput, "{want}: {}", wire.message);
             assert!(wire.message.contains(want), "{want}: {}", wire.message);
         }
+    }
+
+    #[test]
+    fn ambiguous_preload_names_are_refused_regardless_of_order() {
+        let make = |loads: Vec<WireLoad>, preloads: &[&str]| {
+            let mut job = oracles::job(
+                "preload-ambiguous",
+                build_box_geometry_mm(100.0, 10.0, 10.0),
+                oracles::mesh(0.01),
+                vec![oracles::fixed("Clamp", &["X_MIN"])],
+                loads,
+            );
+            job.analysis = WireAnalysisType::NonlinearStatic {
+                nonlinear_geometry: false,
+                initial_increment: 0.5,
+                max_increments: 20,
+                line_search: false,
+                arc_length: None,
+                preload_loads: preloads.iter().map(|s| (*s).to_string()).collect(),
+            };
+            job
+        };
+        let axial = |name: &str| WireLoad::ForceOnFaces {
+            name: name.into(),
+            face_names: vec!["X_MAX".into()],
+            face_refs: Vec::new(),
+            force_n: [100.0, 0.0, 0.0],
+        };
+        let shear = |name: &str| WireLoad::ForceOnFaces {
+            name: name.into(),
+            face_names: vec!["X_MAX".into()],
+            face_refs: Vec::new(),
+            force_n: [0.0, 0.0, 50.0],
+        };
+        let heat = |name: &str| WireLoad::HeatFlux { name: name.into(), face_names: vec!["X_MAX".into()], face_refs: Vec::new(), flux_w_m2: 1000.0 };
+
+        // 1. Duplicate mechanical "Bolt" loads -> refused as ambiguous.
+        let dup_mech = wire_error(&make(vec![axial("Bolt"), shear("Bolt")], &["Bolt"]));
+        assert_eq!(dup_mech.code, WireErrorCode::InvalidInput);
+        assert!(dup_mech.message.contains("ambiguous") && dup_mech.message.contains("2 loads"), "{}", dup_mech.message);
+
+        // 2. Mechanical then thermal "Bolt" -> refused as ambiguous.
+        let mech_then_heat = wire_error(&make(vec![axial("Bolt"), shear("Service"), heat("Bolt")], &["Bolt"]));
+        assert_eq!(mech_then_heat.code, WireErrorCode::InvalidInput);
+        assert!(mech_then_heat.message.contains("ambiguous") && mech_then_heat.message.contains("2 loads"), "{}", mech_then_heat.message);
+
+        // 3. Thermal then mechanical "Bolt" -> refused identically regardless of load order.
+        let heat_then_mech = wire_error(&make(vec![heat("Bolt"), axial("Bolt"), shear("Service")], &["Bolt"]));
+        assert_eq!(heat_then_mech.code, WireErrorCode::InvalidInput);
+        assert_eq!(heat_then_mech.message, mech_then_heat.message);
+
+        // 4. Single thermal "Bolt" -> refused as non-mechanical heat load.
+        let thermal_only = wire_error(&make(vec![heat("Bolt"), shear("Service")], &["Bolt"]));
+        assert_eq!(thermal_only.code, WireErrorCode::InvalidInput);
+        assert!(thermal_only.message.contains("heat load"), "{}", thermal_only.message);
+
+        // 5. Distinct valid control: "Bolt" (preload) then "Service" (second half).
+        let out = solve(&make(vec![axial("Bolt"), shear("Service")], &["Bolt"])).expect("distinct preload solves");
+        let nl = out.summary.nonlinear.as_ref().expect("nonlinear summary");
+        let half = nl.history.iter().find(|p| (p.load_factor - PRELOAD_FRACTION).abs() < 1e-9).expect("halfway increment");
+        let full = nl.history.last().expect("final increment");
+        assert!((half.reaction_force_mag_n - 100.0).abs() < 1.0, "halfway reaction should be Bolt only (100 N): {half:?}");
+        assert!((full.reaction_force_mag_n - (100.0_f64.hypot(50.0))).abs() < 1.0, "final reaction should be Bolt + Service: {full:?}");
     }
 
     #[test]

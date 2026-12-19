@@ -1,11 +1,14 @@
-//! Protocol v3 golden fixture: SolidCraft (`fx-fea-types`) mirrors these bytes exactly.
+//! Protocol golden fixture (currently v4; filename kept as `protocol_v3_golden.json` for
+//! downstream fixture-path compatibility): SolidCraft (`fx-fea-types`) mirrors these bytes
+//! exactly.
 //!
 //! Regenerate after an intentional protocol change (and bump [`PROTOCOL_VERSION`]) with
 //! `FX_UPDATE_GOLDEN=1 cargo test -p fx-sim-wire --test protocol_v3`, then copy the fixture to
 //! SolidCraft's `crates/fx-fea-types/tests/fixtures/`.
 //!
-//! v2 -> v3: only the version changed in this bundle (`protocol_version` 2 -> 3, and the
-//! worker fingerprint `p2:` -> `p3:`); its fields and tags are unchanged.
+//! v2 -> v3: version bump (`protocol_version` 2 -> 3, worker fingerprint `p2:` -> `p3:`).
+//! v3 -> v4: version bump (`protocol_version` 3 -> 4, worker fingerprint `p3:` -> `p4:`) and
+//! `worker_info.capabilities` advertising [`WORKER_CAPABILITIES`].
 
 use fx_sim_wire::*;
 use serde::{Deserialize, Serialize};
@@ -27,6 +30,7 @@ fn golden_bundle() -> GoldenBundle {
         worker_version: "0.1.0".into(),
         worker_git_rev: "abc1234".into(),
         fieldcraft_rev: FIELDCRAFT_REV.into(),
+        capabilities: WORKER_CAPABILITIES.iter().map(|c| (*c).into()).collect(),
     };
     let job = WireJob {
         protocol_version: PROTOCOL_VERSION,
@@ -155,6 +159,10 @@ fn golden_bundle() -> GoldenBundle {
         drop_test: None,
         psd: None,
         cfd: None,
+        equilibrium_force_residual_n: None,
+        equilibrium_force_scale_n: None,
+        moment_equilibrium_error_rel: None,
+        moment_equilibrium_residual_n_m: None,
     };
     let error = WireError {
         protocol_version: PROTOCOL_VERSION,
@@ -195,14 +203,15 @@ fn golden_fixture_round_trips_byte_for_byte() {
 #[test]
 fn golden_fixture_uses_the_frozen_tags() {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(GOLDEN_PATH).expect("fixture")).expect("json");
-    assert_eq!(v["worker_info"]["protocol_version"], 3);
+    assert_eq!(v["worker_info"]["protocol_version"], 4);
+    assert_eq!(v["worker_info"]["capabilities"], serde_json::json!(WORKER_CAPABILITIES));
     assert_eq!(v["progress"]["stage"], "solving");
     assert_eq!(v["error"]["code"], "under_constrained");
     assert_eq!(v["job"]["constraints"][0]["kind"], "fixed");
     assert_eq!(v["job"]["loads"][0]["kind"], "force_on_faces");
     assert_eq!(v["job"]["geometry"]["faces"][1]["analytic"]["kind"], "cylinder");
     assert!(v["job"]["geometry"]["triangles"].is_array());
-    assert_eq!(v["summary"]["worker_fingerprint"], "p3:0.1.0:abc1234:cd61ee70");
+    assert_eq!(v["summary"]["worker_fingerprint"], "p4:0.1.0:abc1234:cd61ee70");
 }
 
 #[test]
@@ -246,7 +255,7 @@ fn optional_fields_are_omitted_and_defaulted() {
         free_motions: Vec::new(),
     };
     let text = serde_json::to_string(&bare).expect("serializes");
-    assert_eq!(text, r#"{"protocol_version":3,"code":"internal","message":"boom"}"#);
+    assert_eq!(text, r#"{"protocol_version":4,"code":"internal","message":"boom"}"#);
     assert_eq!(serde_json::from_str::<WireError>(&text).expect("parses"), bare);
 
     let p = WireProgress { stage: WireStage::Meshing, message: "Meshing".into(), fraction: None };
@@ -303,7 +312,7 @@ fn a_job_with_an_unknown_field_is_refused_at_every_level() {
     let err = serde_json::from_value::<WireJob>(v).expect_err("unknown kind").to_string();
     assert!(err.contains("unknown variant"), "{err}");
     // The suggest-ties request is a job too.
-    let err = serde_json::from_str::<WireSuggestTiesRequest>(r#"{"protocol_version":3,"bodies":[],"tolerance_m":0.001,"angle":5}"#)
+    let err = serde_json::from_str::<WireSuggestTiesRequest>(r#"{"protocol_version":4,"bodies":[],"tolerance_m":0.001,"angle":5}"#)
         .expect_err("unknown field")
         .to_string();
     assert!(err.contains("unknown field `angle`"), "{err}");
@@ -993,6 +1002,8 @@ fn phase_5c_fatigue_and_shell_round_trip() {
         min_fatigue_sf: 0.6667,
         design_cycles: 1e6,
         infinite_life: false,
+        endurance_safety_factor: None,
+        body_results: Vec::new(),
     });
     summary.volume_field_file = Some("volume_field.bin".into());
     let text = serde_json::to_string_pretty(&summary).expect("summary");
@@ -1161,6 +1172,7 @@ fn phase_5b_drop_psd_preload_and_arc_length_round_trip() {
         WireAnalysisType::DropTest {
             drop_height_m: 1.0,
             initial_velocity_m_s: [0.0; 3],
+            velocity_mode: WireDropVelocityMode::AddToDropHeight,
             floor_normal: [0.0, 0.0, 1.0],
             floor_offset_m: 0.0005,
             floor_friction: 0.2,
@@ -1199,6 +1211,9 @@ fn phase_5b_drop_psd_preload_and_arc_length_round_trip() {
             internal_energy_j: 0.0,
             contact_force_n: 0.0,
         }],
+        launch_speed_m_s: Some(4.43),
+        observed_impact_speed_m_s: Some(4.43),
+        floor_contact_detected: true,
     });
     summary.psd = Some(WirePsdSummary {
         direction: [0.0, 1.0, 0.0],
@@ -1457,6 +1472,9 @@ fn audit_transient_extrema_body_references_and_port_refs_round_trip() {
         heat_balance_error_rel: 0.0,
         reference_temp_c: Some(35.0),
         body_reference_temps_c: vec![-10.0, 35.0],
+        heat_balance_abs_w: None,
+        heat_flow_negligible: false,
+        boundary_heat_flows: Vec::new(),
     };
     let v = serde_json::to_value(&thermal).expect("thermal");
     assert_eq!(v["body_reference_temps_c"], serde_json::json!([-10.0, 35.0]));
@@ -1488,4 +1506,169 @@ fn audit_transient_extrema_body_references_and_port_refs_round_trip() {
     assert!(!bare.contains("face_refs"), "{bare}");
     // A job still refuses a misspelt port field.
     assert!(serde_json::from_value::<WireAnalysisType>(serde_json::json!({ "kind": "cfd_flow", "inlet_refs": [] })).is_err());
+}
+
+/// Protocol v4 additions (F1, B1, B3, B5, B10, B11, B13): capability advertisement, drop velocity
+/// mode & observed floor contact, design-life vs endurance fatigue & per-body summaries, net
+/// boundary thermal heat flows & negligible-flow balance, and gross-scale / moment equilibrium
+/// diagnostics all round-trip and stay backward-compatible with older JSON.
+#[test]
+fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
+    assert_eq!(PROTOCOL_VERSION, 4);
+    assert_eq!(
+        WORKER_CAPABILITIES,
+        &[
+            "cfd_body_ports",
+            "drop_velocity_mode",
+            "fatigue_design_life_sf",
+            "fatigue_per_body",
+            "shell_offset_end_load",
+            "thermal_boundary_heat",
+            "volume_aligned_fields",
+        ]
+    );
+
+    // F1: older worker info without `capabilities` deserializes cleanly and omits empty vec.
+    let old_info: WireWorkerInfo =
+        serde_json::from_str(r#"{"protocol_version":3,"worker_version":"0.1.0","worker_git_rev":"41ff7d21","fieldcraft_rev":"cd61ee70"}"#)
+            .expect("older worker info parses");
+    assert!(old_info.capabilities.is_empty());
+    assert!(!old_info.has_capability(CAP_CFD_BODY_PORTS));
+    assert_eq!(old_info.missing_capabilities(&[CAP_CFD_BODY_PORTS, CAP_DROP_VELOCITY_MODE]), vec![CAP_CFD_BODY_PORTS, CAP_DROP_VELOCITY_MODE]);
+    assert!(!serde_json::to_string(&old_info).expect("old info").contains("capabilities"));
+
+    let v4_info = golden_bundle().worker_info;
+    assert!(WORKER_CAPABILITIES.iter().all(|c| v4_info.has_capability(c)));
+    assert!(v4_info.missing_capabilities(WORKER_CAPABILITIES).is_empty());
+
+    // B1: WireDropVelocityMode tags, defaults, and no-contact drop summary.
+    assert_eq!(serde_json::to_value(WireDropVelocityMode::AddToDropHeight).expect("add"), "add_to_drop_height");
+    assert_eq!(serde_json::to_value(WireDropVelocityMode::ReplaceDropHeight).expect("replace"), "replace_drop_height");
+    let replace_drop: WireAnalysisType = serde_json::from_value(serde_json::json!({
+        "kind": "drop_test",
+        "drop_height_m": 1.0,
+        "initial_velocity_m_s": [1.0, 0.0, 0.0],
+        "velocity_mode": "replace_drop_height"
+    }))
+    .expect("replace drop");
+    let WireAnalysisType::DropTest { velocity_mode, .. } = replace_drop else {
+        panic!("not a drop test");
+    };
+    assert_eq!(velocity_mode, WireDropVelocityMode::ReplaceDropHeight);
+    assert!(serde_json::from_value::<WireAnalysisType>(serde_json::json!({ "kind": "drop_test", "velocity_mode": "bogus" })).is_err());
+
+    let no_contact: WireDropSummary = serde_json::from_value(serde_json::json!({
+        "impact_velocity_m_s": 0.0,
+        "duration_s": 0.002,
+        "increments": 100,
+        "min_dt_s": 2e-5,
+        "peak_von_mises_pa": 0.0,
+        "peak_displacement_m": 0.002,
+        "peak_contact_force_n": 0.0,
+        "peak_deceleration_g": 0.0,
+        "energy_balance_rel": 0.0,
+        "launch_speed_m_s": 1.0,
+        "floor_contact_detected": false
+    }))
+    .expect("no-contact drop summary");
+    assert_eq!(no_contact.launch_speed_m_s, Some(1.0));
+    assert_eq!(no_contact.observed_impact_speed_m_s, None);
+    assert!(!no_contact.floor_contact_detected);
+    let no_contact_v = serde_json::to_value(&no_contact).expect("no-contact json");
+    assert!(no_contact_v.get("observed_impact_speed_m_s").is_none());
+    assert_eq!(serde_json::from_value::<WireDropSummary>(no_contact_v).expect("round-trip"), no_contact);
+
+    // Older drop summary JSON without v4 fields deserializes cleanly.
+    let legacy_drop: WireDropSummary = serde_json::from_value(serde_json::json!({
+        "impact_velocity_m_s": 4.43,
+        "duration_s": 0.002,
+        "increments": 100,
+        "min_dt_s": 2e-5,
+        "peak_von_mises_pa": 1e8,
+        "peak_displacement_m": 1e-3,
+        "peak_contact_force_n": 500.0,
+        "peak_deceleration_g": 100.0,
+        "energy_balance_rel": 1e-4
+    }))
+    .expect("legacy drop summary");
+    assert_eq!((legacy_drop.launch_speed_m_s, legacy_drop.observed_impact_speed_m_s, legacy_drop.floor_contact_detected), (None, None, false));
+
+    // B3 & B5: Fatigue design-life SF, endurance SF, and per-body results.
+    let fatigue = WireFatigueSummary {
+        load_ratio: 0.0,
+        mean_stress: WireMeanStressCorrection::Soderberg,
+        min_life_cycles: 149_448.0,
+        max_damage: 0.0669,
+        min_fatigue_sf: 1.42,
+        design_cycles: 10_000.0,
+        infinite_life: false,
+        endurance_safety_factor: Some(0.80),
+        body_results: vec![
+            WireFatigueBodySummary {
+                body_name: "SteelBar".into(),
+                max_von_mises_pa: 150e6,
+                max_stress_amplitude_pa: 75e6,
+                min_cycles: 1e9,
+                max_damage: 0.0,
+                min_safety_factor: 1.86,
+                endurance_safety_factor: Some(1.86),
+                yield_pa: Some(250e6),
+                uts_pa: Some(400e6),
+            },
+            WireFatigueBodySummary {
+                body_name: "SoftSpacer".into(),
+                max_von_mises_pa: 0.0,
+                max_stress_amplitude_pa: 0.0,
+                min_cycles: 1e9,
+                max_damage: 0.0,
+                min_safety_factor: 100.0,
+                endurance_safety_factor: None,
+                yield_pa: Some(30e6),
+                uts_pa: None,
+            },
+        ],
+    };
+    let text = serde_json::to_string_pretty(&fatigue).expect("fatigue");
+    assert_eq!(serde_json::from_str::<WireFatigueSummary>(&text).expect("fatigue parses"), fatigue);
+    let legacy_fatigue: WireFatigueSummary = serde_json::from_value(serde_json::json!({
+        "load_ratio": -1.0,
+        "mean_stress": "goodman",
+        "min_life_cycles": 1e9,
+        "max_damage": 0.0,
+        "min_fatigue_sf": 2.0,
+        "design_cycles": 1e6,
+        "infinite_life": true
+    }))
+    .expect("legacy fatigue");
+    assert_eq!(legacy_fatigue.endurance_safety_factor, None);
+    assert!(legacy_fatigue.body_results.is_empty());
+
+    // B10 & B13: Thermal net boundary heat flows and negligible-flow balance.
+    let thermal = WireThermalSummary {
+        min_temperature_c: 35.0,
+        max_temperature_c: 35.0,
+        max_heat_flux_w_m2: 0.0,
+        total_heat_in_w: 0.0,
+        total_heat_out_w: 0.0,
+        heat_balance_error_rel: 0.0,
+        reference_temp_c: None,
+        body_reference_temps_c: Vec::new(),
+        heat_balance_abs_w: Some(1e-13),
+        heat_flow_negligible: true,
+        boundary_heat_flows: vec![
+            WireBoundaryHeatFlow { name: "EndA".into(), net_heat_w: 2.0 },
+            WireBoundaryHeatFlow { name: "EndB".into(), net_heat_w: -2.0 },
+        ],
+    };
+    let text = serde_json::to_string_pretty(&thermal).expect("thermal");
+    assert_eq!(serde_json::from_str::<WireThermalSummary>(&text).expect("thermal parses"), thermal);
+
+    // B11: Gross-scale and moment equilibrium diagnostics on WireResultSummary.
+    let mut summary = golden_bundle().summary;
+    summary.equilibrium_force_residual_n = Some(2.9e-9);
+    summary.equilibrium_force_scale_n = Some(1000.0);
+    summary.moment_equilibrium_error_rel = Some(1.2e-12);
+    summary.moment_equilibrium_residual_n_m = Some(1.2e-11);
+    let text = serde_json::to_string_pretty(&summary).expect("summary");
+    assert_eq!(serde_json::from_str::<WireResultSummary>(&text).expect("summary parses"), summary);
 }

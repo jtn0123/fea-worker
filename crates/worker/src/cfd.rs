@@ -1246,6 +1246,10 @@ fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOu
         drop_test: None,
         psd: None,
         cfd: Some(post.summary),
+        equilibrium_force_residual_n: None,
+        equilibrium_force_scale_n: None,
+        moment_equilibrium_error_rel: None,
+        moment_equilibrium_residual_n_m: None,
     };
     progress(WireStage::WritingResults, "Flow results ready", 1.0);
     Ok((SolveOutput { summary, surface_field, volume_vtu, volume_field: Some(volume_field) }, cht_out))

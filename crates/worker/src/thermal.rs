@@ -55,8 +55,9 @@ use fieldcraft_model::{Directional, ElementKind, Procedure, Thermal, Transient};
 use fieldcraft_solver::{HeatResult, solve_heat, solve_static};
 use fx_sim_wire::{
     FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_TEMPERATURE, FieldLocation, NamedScalarField,
-    PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireConstraint, WireErrorCode, WireJob, WireLoad, WireMaterial,
-    WireResultSummary, WireStage, WireSurfaceField, WireThermalSummary, WireTimeTempPoint, WireTransientThermalSummary, default_reference_temp_c,
+    PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireBoundaryHeatFlow, WireConstraint, WireErrorCode, WireJob, WireLoad,
+    WireMaterial, WireResultSummary, WireStage, WireSurfaceField, WireThermalSummary, WireTimeTempPoint, WireTransientThermalSummary,
+    default_reference_temp_c,
 };
 
 use crate::assembly::{Assembly, BodyLayout};
@@ -396,29 +397,126 @@ impl NodalHeat {
     }
 }
 
-/// The steady heat balance and temperature range of a heat solve.
+/// Physical numerical noise floor (W) below which net heat flow is indistinguishable from zero:
+/// `k_max * L_char * max(|T_K|, 1.0) * 1e-11`, floored at [`MIN_HEAT_SCALE_W`].
 ///
-/// Heat in and out add the positive and negative parts of every heat load's flow and of every
-/// prescribed node's reaction (the heat a held temperature supplies or removes). The balance
-/// error is `|applied + reaction|` over the larger of the gross load and reaction flows.
-fn thermal_summary(heat: &HeatResult, nodal: &NodalHeat, reference_temp_c: Option<f64>) -> WireThermalSummary {
+/// FieldCraft solves heat conduction in kelvin, so floating-point cancellation in `K T - f` scales
+/// with `k * L * T_K`. This keeps a uniform-temperature part from dividing noise by noise while
+/// keeping genuine small heat loads (e.g. `1e-4 W`) well above the floor.
+fn thermal_zero_flow_tol(qmesh: &fieldcraft_mesh::tet::QualityMesh, layout: &BodyLayout, min_temp_c: f64, max_temp_c: f64) -> f64 {
+    let k_max = layout.materials.iter().filter_map(|m| m.conductivity_w_m_k).filter(|k| k.is_finite() && *k > 0.0).fold(0.0_f64, f64::max);
+    let l_char = crate::mesh_bbox_diag(qmesh);
+    let t_scale = kelvin(min_temp_c).abs().max(kelvin(max_temp_c).abs()).max(1.0);
+    let scale = k_max * l_char * t_scale * 1e-11;
+    if scale.is_finite() { scale.max(MIN_HEAT_SCALE_W) } else { MIN_HEAT_SCALE_W }
+}
+
+/// Append FieldCraft's heat solver warnings, suppressing its relative heat-balance warning when
+/// the net heat flow is indistinguishable from zero (`heat_flow_negligible == true`).
+fn push_heat_warnings(warnings: &mut Vec<String>, heat_warnings: &[String], negligible: bool) {
+    warnings.extend(heat_warnings.iter().filter(|w| !(negligible && w.starts_with("heat supplied and removed differ by "))).cloned());
+}
+
+/// The steady (or final transient) heat balance, per-boundary heat flows and temperature range of
+/// a heat solve.
+///
+/// Nodal reactions are summed within each physical prescribed-temperature boundary (assigning any
+/// node shared by intersecting boundaries deterministically and exactly once) before taking
+/// positive and negative totals, so canceling nodal reactions within a boundary never inflate
+/// `total_heat_in_w` or `total_heat_out_w`. When the net flow and absolute imbalance both sit
+/// below the physical zero-flow noise floor, `heat_flow_negligible` is `true` and
+/// `heat_balance_error_rel` is `0.0`.
+#[allow(clippy::too_many_arguments)]
+fn thermal_summary(
+    job: &WireJob,
+    model: &fieldcraft_model::Model,
+    qmesh: &fieldcraft_mesh::tet::QualityMesh,
+    layout: &BodyLayout,
+    heat: &HeatResult,
+    nodal: &NodalHeat,
+    reference_temp_c: Option<f64>,
+    stored_heat_w: Option<f64>,
+) -> WireThermalSummary {
     let (min_temperature_c, max_temperature_c) = nodal.range(0..nodal.temperature_c.len()).unwrap_or((0.0, 0.0));
     let max_heat_flux_w_m2 = nodal.flux.iter().map(|q| vec3_norm(*q)).filter(|q| q.is_finite()).fold(0.0, f64::max);
-    let flows = || heat.loads.iter().map(|l| l.heat).chain(heat.reaction.iter().copied()).filter(|q| q.is_finite());
-    let total_heat_in_w: f64 = flows().filter(|q| *q > 0.0).sum();
-    let total_heat_out_w: f64 = -flows().filter(|q| *q < 0.0).sum::<f64>();
-    let gross_applied: f64 = heat.loads.iter().map(|l| l.heat.abs()).sum();
-    let gross_reaction: f64 = heat.reaction.iter().map(|r| r.abs()).sum();
-    let scale = gross_applied.max(gross_reaction).max(MIN_HEAT_SCALE_W);
+
+    // Map solver node label -> index in `heat.reaction`.
+    let label_to_idx = label_index(&heat.nodes);
+    // Map FieldCraft load name (`LD_{idx}_...`) -> user-facing load name.
+    let mut load_user_names: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (idx, load) in crate::active_loads(job).into_iter().enumerate() {
+        load_user_names.insert(crate::fc_load_name(idx, load.name()), load.name().to_string());
+    }
+
+    let mut boundary_heat_flows = Vec::new();
+    let mut assigned_nodes: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+
+    // 1. Prescribed-temperature boundaries in deterministic study order; intersection nodes are
+    //    claimed once by the first boundary so reactions are never double-counted.
+    for (idx, c) in crate::active_constraints(job).into_iter().enumerate() {
+        if !matches!(c, WireConstraint::Temperature { .. }) {
+            continue;
+        }
+        let set_name = format!("BC_SET_{idx}");
+        let mut net_heat_w = 0.0;
+        if let Some(set) = model.set(&set_name) {
+            for &node_label in &set.nodes {
+                if assigned_nodes.insert(node_label)
+                    && let Some(&k) = label_to_idx.get(&node_label)
+                {
+                    let r = heat.reaction.get(k).copied().unwrap_or(0.0);
+                    if r.is_finite() {
+                        net_heat_w += r;
+                    }
+                }
+            }
+        }
+        boundary_heat_flows.push(WireBoundaryHeatFlow { name: c.name().to_string(), net_heat_w });
+    }
+
+    // Conservation guard: account for any finite non-zero reaction on a node not claimed above.
+    let mut unassigned_reaction = 0.0;
+    let mut has_unassigned = false;
+    for (&label, &r) in heat.nodes.iter().zip(&heat.reaction) {
+        if r.is_finite() && r != 0.0 && !assigned_nodes.contains(&label) {
+            unassigned_reaction += r;
+            has_unassigned = true;
+        }
+    }
+    if has_unassigned {
+        boundary_heat_flows.push(WireBoundaryHeatFlow { name: "Other prescribed temperatures".into(), net_heat_w: unassigned_reaction });
+    }
+
+    // 2. Physical thermal loads (flux faces, convection faces, volumetric heat sources).
+    for load in &heat.loads {
+        let net_heat_w = if load.heat.is_finite() { load.heat } else { 0.0 };
+        let name = load_user_names.get(&load.name).cloned().unwrap_or_else(|| load.name.clone());
+        boundary_heat_flows.push(WireBoundaryHeatFlow { name, net_heat_w });
+    }
+
+    let total_heat_in_w: f64 = boundary_heat_flows.iter().map(|b| b.net_heat_w.max(0.0)).sum();
+    let total_heat_out_w: f64 = boundary_heat_flows.iter().map(|b| (-b.net_heat_w).max(0.0)).sum();
+
+    let zero_flow_tol = thermal_zero_flow_tol(qmesh, layout, min_temperature_c, max_temperature_c);
+    let (abs_err, ref_flow) = match stored_heat_w {
+        Some(stored) => ((total_heat_in_w - total_heat_out_w - stored).abs(), total_heat_in_w.max(total_heat_out_w).max(stored.abs())),
+        None => ((total_heat_in_w - total_heat_out_w).abs(), total_heat_in_w.max(total_heat_out_w)),
+    };
+    let heat_flow_negligible = ref_flow <= zero_flow_tol && abs_err <= zero_flow_tol;
+    let heat_balance_error_rel = if heat_flow_negligible { 0.0 } else { abs_err / ref_flow.max(MIN_HEAT_SCALE_W) };
+
     WireThermalSummary {
         min_temperature_c,
         max_temperature_c,
         max_heat_flux_w_m2,
         total_heat_in_w,
         total_heat_out_w,
-        heat_balance_error_rel: (heat.applied_total + heat.reaction_total).abs() / scale,
+        heat_balance_error_rel,
         reference_temp_c,
         body_reference_temps_c: Vec::new(),
+        heat_balance_abs_w: Some(abs_err),
+        heat_flow_negligible,
+        boundary_heat_flows,
     }
 }
 
@@ -477,7 +575,7 @@ fn add_body_temperatures(summaries: &mut [WireBodySummary], layout: &BodyLayout,
 /// Solve the heat step of a prepared model.
 fn heat_solve(job: &WireJob, model: &fieldcraft_model::Model) -> Result<HeatResult, WorkerError> {
     let (limits, threads) = solver_limits(job);
-    Ok(fieldcraft_parallel::with_threads(threads, || solve_heat(model, Some(THERMAL_STEP), &limits))?)
+    fieldcraft_parallel::with_threads(threads, || solve_heat(model, Some(THERMAL_STEP), &limits)).map_err(WorkerError::ThermalSolver)
 }
 
 /// Solve a prepared steady thermal study.
@@ -487,12 +585,12 @@ pub fn solve_thermal_job(job: &WireJob, prepared: Prepared, progress: ProgressSi
     let solve_start = Instant::now();
     let heat = heat_solve(job, &model)?;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
-    warnings.extend(heat.warnings.iter().cloned());
-    surface_tie_warnings(&mut warnings, &tie_names);
 
     progress(WireStage::RecoveringStress, "Recovering heat flux", 0.85);
     let nodal = NodalHeat::new(qmesh.points.len(), &heat);
-    let thermal = thermal_summary(&heat, &nodal, None);
+    let thermal = thermal_summary(job, &model, &qmesh, &layout, &heat, &nodal, None, None);
+    push_heat_warnings(&mut warnings, &heat.warnings, thermal.heat_flow_negligible);
+    surface_tie_warnings(&mut warnings, &tie_names);
     let surface = SurfaceMesh::new(&qmesh);
     let frame = SurfaceFrame {
         label: "Thermal".into(),
@@ -556,6 +654,10 @@ pub fn solve_thermal_job(job: &WireJob, prepared: Prepared, progress: ProgressSi
         drop_test: None,
         psd: None,
         cfd: None,
+        equilibrium_force_residual_n: None,
+        equilibrium_force_scale_n: None,
+        moment_equilibrium_error_rel: None,
+        moment_equilibrium_residual_n_m: None,
     };
     let volume_field = volume_field::or_warn(
         volume_field::build(&qmesh, &[], &[(FIELD_TEMPERATURE, &nodal.temperature_c), (FIELD_HEAT_FLUX_MAG, &flux_magnitude(&nodal))]),
@@ -575,7 +677,6 @@ pub fn solve_thermal_stress_job(
     progress(WireStage::Solving, "Solving heat conduction", 0.45);
     let solve_start = Instant::now();
     let heat = heat_solve(job, &model)?;
-    warnings.extend(heat.warnings.iter().cloned());
     progress(WireStage::Solving, "Solving thermal stresses", 0.65);
     let (limits, threads) = solver_limits(job);
     let res = fieldcraft_parallel::with_threads(threads, || solve_static(&model, Some(THERMAL_STRESS_STEP), &limits))?;
@@ -583,20 +684,15 @@ pub fn solve_thermal_stress_job(
 
     progress(WireStage::RecoveringStress, "Recovering stresses and heat flux", 0.85);
     let nodal = NodalHeat::new(qmesh.points.len(), &heat);
+    let mut thermal = thermal_summary(job, &model, &qmesh, &layout, &heat, &nodal, Some(reference_temp_c), None);
+    push_heat_warnings(&mut warnings, &heat.warnings, thermal.heat_flow_negligible);
     let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
     let (mut summary, mut surface_field) = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
 
-    // The thermal loads cancel over the part, so measure the imbalance against the larger of the
-    // applied and reaction totals (at least 1 N), never against a near-zero net load.
-    let imbalance = vec3_norm([
-        res.applied_total[0] + res.reaction_total[0],
-        res.applied_total[1] + res.reaction_total[1],
-        res.applied_total[2] + res.reaction_total[2],
-    ]);
-    let scale = vec3_norm(res.applied_total).max(vec3_norm(res.reaction_total)).max(MIN_FORCE_SCALE_N);
-    summary.equilibrium_error_rel = imbalance / scale;
+    // Thermal loads are self-equilibrating, so use the gross-scale force and moment equilibrium
+    // diagnostics with at least `MIN_FORCE_SCALE_N` for free-expansion noise.
+    crate::apply_equilibrium_diagnostics(&mut summary, &model, THERMAL_STRESS_STEP, &qmesh, &layout, &res, MIN_FORCE_SCALE_N);
     summary.dof_count = summary.dof_count.max(heat.stats.dofs);
-    let mut thermal = thermal_summary(&heat, &nodal, Some(reference_temp_c));
     thermal.body_reference_temps_c = body_reference_temps(&layout.materials, reference_temp_c, &mut summary.warnings);
     summary.thermal = Some(thermal);
     add_body_temperatures(&mut summary.body_summaries, &layout, &nodal);
@@ -725,10 +821,9 @@ pub fn solve_transient_thermal_job(
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
     let heat = crate::progress::Relay::new(WireStage::Solving, "Solving transient heat conduction", 0.55, 0.84)
-        .run(progress, || crate::progress::with_threads(threads, || solve_heat(&model, Some(TRANSIENT_THERMAL_STEP), &limits)))??;
+        .run(progress, || crate::progress::with_threads(threads, || solve_heat(&model, Some(TRANSIENT_THERMAL_STEP), &limits)))?
+        .map_err(WorkerError::ThermalSolver)?;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
-    warnings.extend(heat.warnings.iter().cloned());
-    surface_tie_warnings(&mut warnings, &tie_names);
     if heat.frames.is_empty() || heat.frames.len() != heat.times.len() {
         return Err(WorkerError::Internal(format!("the transient heat solve returned {} frames for {} times", heat.frames.len(), heat.times.len())));
     }
@@ -749,18 +844,14 @@ pub fn solve_transient_thermal_job(
 
     // The final time: temperature, flux and the heat balance with the heat being stored.
     let nodal = NodalHeat::new(n, &heat);
-    let mut thermal = thermal_summary(&heat, &nodal, None);
     let last = frames_c.len().saturating_sub(1);
     let stored = match (frames_c.get(last.saturating_sub(1)), frames_c.get(last), heat.times.get(last.saturating_sub(1)), heat.times.get(last)) {
         (Some(prev), Some(end), Some(t0), Some(t1)) if last > 0 => stored_heat_rate(&qmesh, &layout, prev, end, t1 - t0),
         _ => None,
     };
-    if let Some(stored) = stored {
-        let gross_applied: f64 = heat.loads.iter().map(|l| l.heat.abs()).sum();
-        let gross_reaction: f64 = heat.reaction.iter().map(|r| r.abs()).sum();
-        let scale = gross_applied.max(gross_reaction).max(stored.abs()).max(MIN_HEAT_SCALE_W);
-        thermal.heat_balance_error_rel = (heat.applied_total + heat.reaction_total - stored).abs() / scale;
-    }
+    let thermal = thermal_summary(job, &model, &qmesh, &layout, &heat, &nodal, None, stored);
+    push_heat_warnings(&mut warnings, &heat.warnings, thermal.heat_flow_negligible);
+    surface_tie_warnings(&mut warnings, &tie_names);
     let (min_c, max_c) = (thermal.min_temperature_c, thermal.max_temperature_c);
     // The all-time range over every saved time (the initial state included), kept apart from the
     // final range above: a part cooling from 100 °C peaks at 100 °C, not at its final maximum.
@@ -853,6 +944,10 @@ pub fn solve_transient_thermal_job(
         drop_test: None,
         psd: None,
         cfd: None,
+        equilibrium_force_residual_n: None,
+        equilibrium_force_scale_n: None,
+        moment_equilibrium_error_rel: None,
+        moment_equilibrium_residual_n_m: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field: None })
 }
@@ -1613,11 +1708,12 @@ mod tests {
         assert!(summary.thermal.is_some());
         assert_eq!(summary.body_summaries.len(), 2);
         assert!(summary.body_summaries.iter().all(|b| b.min_temperature_c.is_some() && b.max_temperature_c.is_some()));
-        assert!(doc.contains("<PointData Vectors=\"HeatFlux_W_m2\" Scalars=\"Temperature_C\">"));
+        assert!(doc.contains("<PointData Vectors=\"HeatFlux_Vector_W_m2\" Scalars=\"Temperature_C\">"));
         let points = vtu_array(&doc, "Points").len() / 3;
         let t = vtu_array(&doc, "Temperature_C");
         assert_eq!(t.len(), points);
-        assert_eq!(vtu_array(&doc, "HeatFlux_W_m2").len(), 3 * points);
+        assert_eq!(vtu_array(&doc, "HeatFlux_W_m2").len(), points);
+        assert_eq!(vtu_array(&doc, "HeatFlux_Vector_W_m2").len(), 3 * points);
         assert!(t.iter().all(|t| (19.999..=100.001).contains(t)));
         assert!(doc.contains("Name=\"body_id\""));
         assert!(!doc.contains("von_mises"));
@@ -1629,7 +1725,7 @@ mod tests {
         job.export_volume_vtu = true;
         let (summary, doc) = run_folder(&job, "thermal-stress");
         assert!(summary.thermal.as_ref().is_some_and(|t| t.reference_temp_c == Some(20.0)));
-        for name in ["Displacement", "von_mises_avg_pa", "Temperature_C", "HeatFlux_W_m2", "von_mises_elem_max_pa"] {
+        for name in ["Displacement", "von_mises_avg_pa", "Temperature_C", "HeatFlux_W_m2", "HeatFlux_Vector_W_m2", "von_mises_elem_max_pa"] {
             assert!(doc.contains(&format!("Name=\"{name}\"")), "{name}");
         }
         let vm = vtu_array(&doc, "von_mises_avg_pa");
@@ -1845,7 +1941,7 @@ mod tests {
         let steel = summary.body_summaries.iter().find(|b| b.id == "Steel").expect("steel");
         // The steel end is held at 100 °C; heat has not yet crossed to the copper's held 20 °C end.
         assert!((steel.max_temperature_c.unwrap_or(f64::NAN) - 100.0).abs() < 1e-6);
-        assert!(doc.contains("<PointData Vectors=\"HeatFlux_W_m2\" Scalars=\"Temperature_C\">"));
+        assert!(doc.contains("<PointData Vectors=\"HeatFlux_Vector_W_m2\" Scalars=\"Temperature_C\">"));
         let t = vtu_array(&doc, "Temperature_C");
         assert!(t.iter().all(|t| (19.999..=100.001).contains(t)), "{:?}", t.iter().copied().fold(f64::NAN, f64::max));
     }
@@ -1858,5 +1954,219 @@ mod tests {
         let text = serde_json::to_string(&job).expect("json");
         let back: WireJob = serde_json::from_str(&text).expect("parse");
         assert_eq!(back, job);
+    }
+
+    /// Two side-by-side 50×10×10 mm steel blocks tied along y = 10 mm with customizable mesh sizes.
+    fn side_by_side_tied_thermal_job(id: &str, mesh0_m: f64, mesh1_m: f64, constraints: Vec<WireConstraint>, loads: Vec<WireLoad>) -> WireJob {
+        let mut job = tied::assembly_job(
+            id,
+            vec![
+                tied::box_body("Steel0", [50.0, 10.0, 10.0], [0.0, 0.0, 0.0], thermal_steel(), Some(mesh0_m)),
+                tied::box_body("Steel1", [50.0, 10.0, 10.0], [0.0, 10.0, 0.0], thermal_steel(), Some(mesh1_m)),
+            ],
+            vec![tied::tie("Bond", tied::face(1, "Y_MIN"), tied::face(0, "Y_MAX"))],
+            0.005,
+            constraints,
+            loads,
+        );
+        job.material = thermal_steel();
+        job.analysis = WireAnalysisType::Thermal;
+        job
+    }
+
+    /// B10: exact reproduction of `physics/05-thermal-nodal-reaction-heat-inflation`: two 100 mm²
+    /// ends remove 10,000 W/m² each (2.000 W total). Canceling positive/negative nodal reactions
+    /// inside `Hot` must cancel within the boundary so both heat in and heat out report 2.000 W,
+    /// not the inflated 2.3085 W raw nodal sum.
+    #[test]
+    fn b10_two_end_cooling_reports_exact_2w_not_inflated_nodal_reactions() {
+        let job = side_by_side_tied_thermal_job(
+            "b10-two-end-cooling",
+            0.004,
+            0.005,
+            vec![WireConstraint::Temperature {
+                name: "Hot".into(),
+                face_names: Vec::new(),
+                face_refs: vec![tied::face(0, "X_MIN")],
+                temperature_c: 100.0,
+            }],
+            vec![WireLoad::HeatFlux {
+                name: "Cool".into(),
+                face_names: Vec::new(),
+                face_refs: vec![tied::face(0, "X_MAX"), tied::face(1, "X_MAX")],
+                flux_w_m2: -10_000.0,
+            }],
+        );
+        let out = solve(&job).expect("b10 solves");
+        let t = out.summary.thermal.as_ref().expect("thermal summary");
+        assert!((t.total_heat_in_w - 2.0).abs() < 1e-4, "total_heat_in_w = {} (expected 2.0 W)", t.total_heat_in_w);
+        assert!((t.total_heat_out_w - 2.0).abs() < 1e-4, "total_heat_out_w = {} (expected 2.0 W)", t.total_heat_out_w);
+        assert!(!t.heat_flow_negligible);
+        assert!(t.heat_balance_error_rel < 1e-9, "balance error {}", t.heat_balance_error_rel);
+        assert!(t.heat_balance_abs_w.is_some_and(|w| w < 1e-9), "{:?}", t.heat_balance_abs_w);
+        let hot = t.boundary_heat_flows.iter().find(|b| b.name == "Hot").expect("Hot boundary flow");
+        let cool = t.boundary_heat_flows.iter().find(|b| b.name == "Cool").expect("Cool boundary flow");
+        assert!((hot.net_heat_w - 2.0).abs() < 1e-4, "Hot = {}", hot.net_heat_w);
+        assert!((cool.net_heat_w + 2.0).abs() < 1e-4, "Cool = {}", cool.net_heat_w);
+    }
+
+    /// B10: intersecting prescribed-temperature boundaries (sharing an edge at the same
+    /// temperature) assign every shared node deterministically and count it exactly once, so
+    /// total heat in and out balance with zero double counting.
+    #[test]
+    fn b10_intersecting_temperature_boundaries_are_counted_once() {
+        let job = slab_job(
+            "b10-intersecting-bcs",
+            WireAnalysisType::Thermal,
+            vec![temperature("HotEnd", &["X_MIN"], 100.0), temperature("HotSide", &["Y_MIN"], 100.0)],
+            vec![heat_flux("CoolEnd", &["X_MAX"], -10_000.0)],
+        );
+        let out = solve(&job).expect("solves");
+        let t = out.summary.thermal.as_ref().expect("thermal");
+        // CoolEnd removes 10,000 W/m² × 1e-4 m² = 1.000 W; HotEnd + HotSide must supply exactly 1.000 W.
+        assert!((t.total_heat_in_w - 1.0).abs() < 1e-4, "in={} (expected 1.0 W)", t.total_heat_in_w);
+        assert!((t.total_heat_out_w - 1.0).abs() < 1e-4, "out={} (expected 1.0 W)", t.total_heat_out_w);
+        assert!(t.heat_balance_error_rel < 1e-9, "balance {}", t.heat_balance_error_rel);
+        assert_eq!(t.boundary_heat_flows.len(), 3);
+        let net_sum: f64 = t.boundary_heat_flows.iter().map(|b| b.net_heat_w).sum();
+        assert!(net_sum.abs() < 1e-8, "net sum across all boundaries must cancel: {net_sum}");
+    }
+
+    /// B13: uniform 35 °C bar (`baseline/heat-check/uniform`) must mark heat flow negligible,
+    /// report `heat_balance_error_rel == 0.0`, keep the small absolute residual, and emit no
+    /// spurious heat-balance warning; 1 W gradient control and genuine small heat loads stay
+    /// non-negligible.
+    #[test]
+    fn b13_uniform_zero_flow_vs_gradient_and_small_heat_loads() {
+        let uniform = slab_job(
+            "b13-uniform-35c",
+            WireAnalysisType::Thermal,
+            vec![temperature("End-", &["X_MIN"], 35.0), temperature("End+", &["X_MAX"], 35.0)],
+            Vec::new(),
+        );
+        let out = solve(&uniform).expect("uniform solves");
+        let t = out.summary.thermal.as_ref().expect("thermal");
+        assert!(t.heat_flow_negligible, "uniform bar must have negligible heat flow: {t:?}");
+        assert_eq!(t.heat_balance_error_rel, 0.0);
+        assert!(t.heat_balance_abs_w.is_some_and(|w| w.is_finite() && w < 1e-9), "{:?}", t.heat_balance_abs_w);
+        assert!(
+            !out.summary.warnings.iter().any(|w| w.contains("heat supplied and removed")),
+            "uniform bar must not emit heat-balance warning: {:?}",
+            out.summary.warnings
+        );
+
+        // 1 W gradient control: 35 °C to 15 °C across 100×10×10 mm steel bar => Q = 50 * 1e-4 * 20 / 0.1 = 1.0 W.
+        let gradient = slab_job(
+            "b13-gradient-1w",
+            WireAnalysisType::Thermal,
+            vec![temperature("End-", &["X_MIN"], 35.0), temperature("End+", &["X_MAX"], 15.0)],
+            Vec::new(),
+        );
+        let out = solve(&gradient).expect("gradient solves");
+        let t = out.summary.thermal.as_ref().expect("thermal");
+        assert!(!t.heat_flow_negligible);
+        assert!((t.total_heat_in_w - 1.0).abs() < 1e-4, "in={}", t.total_heat_in_w);
+        assert!((t.total_heat_out_w - 1.0).abs() < 1e-4, "out={}", t.total_heat_out_w);
+        assert!(t.heat_balance_error_rel < 1e-9, "err={}", t.heat_balance_error_rel);
+
+        // Genuine small heat loads (1e-3 W and 1e-4 W) must remain non-negligible.
+        for (flux_w_m2, expected_w) in [(10.0, 1e-3), (1.0, 1e-4)] {
+            let small = slab_job(
+                "b13-small-load",
+                WireAnalysisType::Thermal,
+                vec![temperature("Base", &["X_MIN"], 20.0)],
+                vec![heat_flux("SmallHeater", &["X_MAX"], flux_w_m2)],
+            );
+            let out = solve(&small).expect("small load solves");
+            let t = out.summary.thermal.as_ref().expect("thermal");
+            assert!(!t.heat_flow_negligible, "small load {expected_w} W must not be masked as negligible");
+            assert!((t.total_heat_in_w - expected_w).abs() / expected_w < 1e-4, "in={} vs {expected_w}", t.total_heat_in_w);
+            assert!((t.total_heat_out_w - expected_w).abs() / expected_w < 1e-4, "out={} vs {expected_w}", t.total_heat_out_w);
+            assert!(t.heat_balance_error_rel < 1e-6, "err={}", t.heat_balance_error_rel);
+        }
+    }
+
+    /// B12: two side-by-side tied steel blocks with compatible 100 °C and 20 °C end temperatures
+    /// solve cleanly on both matching (5 mm / 5 mm) and non-matching (4 mm / 5 mm, exact repro of
+    /// `physics/04-tied-thermal-kelvin-bc-refusal`) meshes with exact 16 W conduction, while
+    /// genuinely conflicting tied temperatures are rejected with a thermal-specific message.
+    #[test]
+    fn b12_compatible_tied_thermal_bcs_solve_to_16w_and_conflicts_fail_thermally() {
+        let end_bcs = || {
+            vec![
+                WireConstraint::Temperature {
+                    name: "Hot".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(0, "X_MIN"), tied::face(1, "X_MIN")],
+                    temperature_c: 100.0,
+                },
+                WireConstraint::Temperature {
+                    name: "Cold".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(0, "X_MAX"), tied::face(1, "X_MAX")],
+                    temperature_c: 20.0,
+                },
+            ]
+        };
+
+        for (tag, h0, h1) in [("matching", 0.005, 0.005), ("non-matching", 0.004, 0.005)] {
+            let job = side_by_side_tied_thermal_job(&format!("b12-{tag}"), h0, h1, end_bcs(), Vec::new());
+            let out = solve(&job).unwrap_or_else(|e| panic!("{tag} tied thermal job failed: {e}"));
+            let t = out.summary.thermal.as_ref().expect("thermal");
+            assert!((t.min_temperature_c - 20.0).abs() < 0.05, "{tag}: min={}", t.min_temperature_c);
+            assert!((t.max_temperature_c - 100.0).abs() < 0.05, "{tag}: max={}", t.max_temperature_c);
+            // Exact conduction: k * A_total * ΔT / L = 50 * (2 * 1e-4) * 80 / 0.05 = 16.0 W.
+            assert!((t.total_heat_in_w - 16.0).abs() < 5e-3, "{tag}: in={}", t.total_heat_in_w);
+            assert!((t.total_heat_out_w - 16.0).abs() < 5e-3, "{tag}: out={}", t.total_heat_out_w);
+            assert!(t.heat_balance_error_rel < 1e-9, "{tag}: err={}", t.heat_balance_error_rel);
+            assert!(!t.heat_flow_negligible);
+        }
+
+        // Also verify ThermalStress with non-matching tied blocks and compatible end temperatures.
+        let mut ts_constraints = end_bcs();
+        ts_constraints.push(tied::fixed_refs("Clamp", vec![tied::face(0, "X_MIN"), tied::face(1, "X_MIN")]));
+        let mut ts_job = side_by_side_tied_thermal_job("b12-thermal-stress", 0.004, 0.005, ts_constraints, Vec::new());
+        ts_job.analysis = WireAnalysisType::ThermalStress { reference_temp_c: 20.0 };
+        let ts_out = solve(&ts_job).expect("b12 thermal stress solves");
+        let ts_t = ts_out.summary.thermal.as_ref().expect("thermal stress thermal summary");
+        assert!((ts_t.total_heat_in_w - 16.0).abs() < 5e-3, "ts in={}", ts_t.total_heat_in_w);
+        assert!(ts_out.summary.equilibrium_error_rel < 1e-6, "ts eq={}", ts_out.summary.equilibrium_error_rel);
+        assert!(ts_out.summary.moment_equilibrium_error_rel.is_some_and(|e| e < 1e-6), "{:?}", ts_out.summary.moment_equilibrium_error_rel);
+
+        // Genuinely conflicting temperatures across the bonded interface: 100 °C on Body 0 X_MIN
+        // directly tied to 20 °C on Body 1 X_MIN.
+        let conflict = side_by_side_tied_thermal_job(
+            "b12-conflict",
+            0.004,
+            0.005,
+            vec![
+                WireConstraint::Temperature {
+                    name: "Hot0".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(0, "X_MIN")],
+                    temperature_c: 100.0,
+                },
+                WireConstraint::Temperature {
+                    name: "Cold1".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(1, "X_MIN")],
+                    temperature_c: 20.0,
+                },
+                WireConstraint::Temperature {
+                    name: "ColdEnd".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(0, "X_MAX"), tied::face(1, "X_MAX")],
+                    temperature_c: 20.0,
+                },
+            ],
+            Vec::new(),
+        );
+        let err = wire_error(&conflict);
+        assert_eq!(err.code, WireErrorCode::InvalidInput, "{err:?}");
+        let combined = format!("{} {}", err.message, err.hint.as_deref().unwrap_or_default()).to_ascii_lowercase();
+        assert!(combined.contains("temperature") && combined.contains("tie"), "expected thermal tie error: {err:?}");
+        for forbidden in ["displacement", "force", "remote load"] {
+            assert!(!combined.contains(forbidden), "thermal error must not mention `{forbidden}`: {err:?}");
+        }
     }
 }

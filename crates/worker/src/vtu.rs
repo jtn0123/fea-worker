@@ -9,6 +9,22 @@
 //! one voxel per cell, with the velocity, speed, pressure and temperature, in VTK XML's appended
 //! raw binary form ([`lattice_volume_vtu`]).
 //!
+//! # Array names (audit E3)
+//! Every array SolidCraft's surface export writes for a static, thermal, thermal stress,
+//! fatigue, nonlinear static, drop test, random vibration or topology study is in that study's
+//! volume export too, in the same section, under the same name (which carries the unit) and with
+//! the same component count: the scalar names come from one list, [`CANONICAL_VTU_ARRAYS`], and
+//! the writers here share [`displacement_arrays`], [`heat_flux_arrays`],
+//! [`structural_point_arrays`] and [`structural_cell_arrays`]. The surface-only arrays are
+//! `cad_face_id` (cell data: the CAD face of each exterior triangle; a tetrahedron is not on one
+//! face) and the field data `frame_index` and `frame_count` (the frame of a surface series that
+//! was written; a volume export is one state). A thermal study's surface export also writes
+//! `Displacement` as all zeros, as it writes it for every study; a volume export writes it only
+//! when the study solves a displacement. A random vibration volume export is its 3σ state (the
+//! surface export's default frame) and records that in the field data `sigma_level` (`3`,
+//! [`VTU_SIGMA_LEVEL`]); its 1σ arrays keep their explicit `1sigma` names. A topology study's
+//! density is the point array `density`, as on the surface.
+//!
 //! # Node order
 //! FieldCraft's Tet10 node order is the four corners, then the mid-side nodes of edges
 //! `0-1, 1-2, 2-0, 0-3, 1-3, 2-3` (`ElementKind::Tet10.edges()` and
@@ -30,6 +46,100 @@ pub const VTK_TETRA: u8 = 10;
 pub const VTK_QUADRATIC_TETRA: u8 = 24;
 /// `VTK_VOXEL`: an axis-aligned brick.
 pub const VTK_VOXEL: u8 = 11;
+
+/// Point-data vector name of the nodal displacement (m, 3 components).
+pub const VTU_DISPLACEMENT: &str = "Displacement";
+/// Point-data name of the nodal-averaged von Mises stress (Pa).
+pub const VTU_VON_MISES_AVG: &str = "von_mises_avg_pa";
+/// Point-data name of the largest principal stress (Pa).
+pub const VTU_PRINCIPAL_MAX: &str = "principal_max_pa";
+/// Point-data name of the smallest principal stress (Pa).
+pub const VTU_PRINCIPAL_MIN: &str = "principal_min_pa";
+/// Point-data name of the displacement magnitude (m).
+pub const VTU_DISP_MAG: &str = "disp_mag_m";
+/// Point-data names of the displacement components `x`, `y`, `z` (m).
+pub const VTU_DISP_COMPONENTS: [&str; 3] = ["disp_x_m", "disp_y_m", "disp_z_m"];
+/// Point-data name of the temperature field (°C), matching surface VTU exports.
+pub const VTU_TEMPERATURE: &str = "Temperature_C";
+/// Point-data name of the scalar heat-flux magnitude (W/m²), matching surface VTU exports.
+pub const VTU_HEAT_FLUX: &str = "HeatFlux_W_m2";
+/// Point-data names of the heat-flux components `x`, `y`, `z` (W/m²).
+pub const VTU_HEAT_FLUX_COMPONENTS: [&str; 3] = ["heat_flux_x_w_m_2", "heat_flux_y_w_m_2", "heat_flux_z_w_m_2"];
+/// Point-data name of the 3-component heat-flux vector (W/m²), matching surface VTU exports.
+pub const VTU_HEAT_FLUX_VECTOR: &str = "HeatFlux_Vector_W_m2";
+/// Point-data name of the equivalent plastic strain (dimensionless).
+pub const VTU_PLASTIC_STRAIN: &str = "PlasticStrain_PEEQ";
+/// Point-data name of the contact pressure (Pa).
+pub const VTU_CONTACT_PRESSURE: &str = "ContactPressure_Pa";
+/// Point-data name of log10 fatigue life, matching surface VTU exports (`export_vtu.rs`).
+pub const VTU_FATIGUE_LOG_LIFE: &str = "fatigue_log_life_log10_n_";
+/// Point-data name of Miner fatigue damage, matching surface VTU exports (`export_vtu.rs`).
+pub const VTU_FATIGUE_DAMAGE: &str = "fatigue_damage";
+/// Point-data name of fatigue safety factor, matching surface VTU exports (`export_vtu.rs`).
+pub const VTU_FATIGUE_SF: &str = "fatigue_sf";
+/// Cell-data name of each cell's peak unaveraged von Mises stress (Pa): the largest von Mises
+/// stress at any node of the element's own stress (a surface triangle's three corners, a
+/// tetrahedron's nodes).
+pub const VTU_VON_MISES_UNAVG_CELL: &str = "von_mises_unavg_cell_pa";
+/// Cell-data name of [`VTU_VON_MISES_UNAVG_CELL`]'s values under the volume export's original
+/// name, kept for readers of older `mesh.vtu` files.
+pub const VTU_VON_MISES_ELEM_MAX: &str = "von_mises_elem_max_pa";
+/// Point-data name of the SIMP topology density (dimensionless, 1 component), matching surface
+/// VTU exports.
+pub const VTU_DENSITY: &str = "density";
+/// Field-data name of the sigma level of a random vibration volume export (`3`: its stresses and
+/// displacements are the 3σ peak). The surface export says which frame is which by label instead.
+pub const VTU_SIGMA_LEVEL: &str = "sigma_level";
+
+/// One canonical `.vtu` point array (audit E3): the surface field key ([`fx_sim_wire`]'s
+/// `NamedScalarField::name`) and the `DataArray` name and unit it is written under, one component,
+/// in every `.vtu` export, surface or volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanonicalVtuArray {
+    /// The surface field key (`"disp_mag"`, `fx_sim_wire::FIELD_TEMPERATURE`, ...).
+    pub wire_field: &'static str,
+    /// The `DataArray` `Name` (it carries the unit).
+    pub name: &'static str,
+    /// The unit of the values (the surface field's `unit`; `""` when dimensionless).
+    pub unit: &'static str,
+}
+
+/// The one shared list of scalar point-array names (E3). SolidCraft's surface export
+/// (`export_vtu.rs`, `CANONICAL_VTU_FIELDS`) writes each surface field under this name; the volume
+/// exports here write the same quantities under the same names. Besides these scalars, both write
+/// the vectors [`VTU_DISPLACEMENT`] and (from the three heat-flux components)
+/// [`VTU_HEAT_FLUX_VECTOR`], and the cell array [`VTU_VON_MISES_UNAVG_CELL`].
+pub const CANONICAL_VTU_ARRAYS: &[CanonicalVtuArray] = &[
+    CanonicalVtuArray { wire_field: "von_mises_avg", name: VTU_VON_MISES_AVG, unit: "Pa" },
+    CanonicalVtuArray { wire_field: "principal_max", name: VTU_PRINCIPAL_MAX, unit: "Pa" },
+    CanonicalVtuArray { wire_field: "principal_min", name: VTU_PRINCIPAL_MIN, unit: "Pa" },
+    CanonicalVtuArray { wire_field: "disp_mag", name: VTU_DISP_MAG, unit: "m" },
+    CanonicalVtuArray { wire_field: "disp_x", name: VTU_DISP_COMPONENTS[0], unit: "m" },
+    CanonicalVtuArray { wire_field: "disp_y", name: VTU_DISP_COMPONENTS[1], unit: "m" },
+    CanonicalVtuArray { wire_field: "disp_z", name: VTU_DISP_COMPONENTS[2], unit: "m" },
+    CanonicalVtuArray { wire_field: fx_sim_wire::FIELD_TEMPERATURE, name: VTU_TEMPERATURE, unit: "C" },
+    CanonicalVtuArray { wire_field: fx_sim_wire::FIELD_HEAT_FLUX_MAG, name: VTU_HEAT_FLUX, unit: "W/m^2" },
+    CanonicalVtuArray { wire_field: fx_sim_wire::FIELD_HEAT_FLUX_X, name: VTU_HEAT_FLUX_COMPONENTS[0], unit: "W/m^2" },
+    CanonicalVtuArray { wire_field: fx_sim_wire::FIELD_HEAT_FLUX_Y, name: VTU_HEAT_FLUX_COMPONENTS[1], unit: "W/m^2" },
+    CanonicalVtuArray { wire_field: fx_sim_wire::FIELD_HEAT_FLUX_Z, name: VTU_HEAT_FLUX_COMPONENTS[2], unit: "W/m^2" },
+    CanonicalVtuArray { wire_field: fx_sim_wire::FIELD_PLASTIC_STRAIN, name: VTU_PLASTIC_STRAIN, unit: "" },
+    CanonicalVtuArray { wire_field: fx_sim_wire::FIELD_CONTACT_PRESSURE, name: VTU_CONTACT_PRESSURE, unit: "Pa" },
+    CanonicalVtuArray { wire_field: fx_sim_wire::FIELD_FATIGUE_LOG_LIFE, name: VTU_FATIGUE_LOG_LIFE, unit: "log10(N)" },
+    CanonicalVtuArray { wire_field: fx_sim_wire::FIELD_FATIGUE_DAMAGE, name: VTU_FATIGUE_DAMAGE, unit: "" },
+    CanonicalVtuArray { wire_field: fx_sim_wire::FIELD_FATIGUE_SF, name: VTU_FATIGUE_SF, unit: "" },
+    CanonicalVtuArray { wire_field: fx_sim_wire::FIELD_DENSITY, name: VTU_DENSITY, unit: "" },
+];
+
+/// The canonical point array of surface field `wire_field`, if it has one.
+pub fn canonical_vtu_array(wire_field: &str) -> Option<CanonicalVtuArray> {
+    CANONICAL_VTU_ARRAYS.iter().copied().find(|a| a.wire_field == wire_field)
+}
+
+/// The `DataArray` name of `name`: its canonical array's name when `name` is a surface field key
+/// with one, else `name` itself.
+fn vtu_name(name: &str) -> &str {
+    canonical_vtu_array(name).map_or(name, |a| a.name)
+}
 /// The corner offsets `(i, j, k)` of a `VTK_VOXEL`'s eight points, in VTK's order: `x` fastest,
 /// then `y`, then `z` (not `VTK_HEXAHEDRON`'s order, which runs round each face).
 pub const VTK_VOXEL_CORNERS: [[usize; 3]; 8] = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]];
@@ -82,6 +192,59 @@ fn body_id_array(out: &mut String, body_ids: &[i32]) -> std::fmt::Result {
         writeln!(out, "          {id}")?;
     }
     close_array(out)
+}
+
+/// One `Float64` scalar array of `values`, one per line.
+fn scalar_array(out: &mut String, name: &str, values: impl Iterator<Item = f64>) -> std::fmt::Result {
+    open_array(out, "Float64", Some(name), 1)?;
+    for v in values {
+        out.write_str("          ")?;
+        num(out, v)?;
+        out.write_char('\n')?;
+    }
+    close_array(out)
+}
+
+fn norm3(v: &[f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+/// The displacement point arrays of the surface export's static frame: [`VTU_DISPLACEMENT`]
+/// (vector), [`VTU_DISP_MAG`] and the three [`VTU_DISP_COMPONENTS`] (m).
+fn displacement_arrays(out: &mut String, displacement: &[[f64; 3]]) -> std::fmt::Result {
+    float_array(out, Some(VTU_DISPLACEMENT), displacement)?;
+    scalar_array(out, VTU_DISP_MAG, displacement.iter().map(norm3))?;
+    for (c, name) in VTU_DISP_COMPONENTS.into_iter().enumerate() {
+        scalar_array(out, name, displacement.iter().map(|u| u[c]))?;
+    }
+    Ok(())
+}
+
+/// The heat-flux point arrays of the surface export's thermal frame: [`VTU_HEAT_FLUX`] (the
+/// magnitude), the three [`VTU_HEAT_FLUX_COMPONENTS`] and [`VTU_HEAT_FLUX_VECTOR`] (W/m²).
+fn heat_flux_arrays(out: &mut String, heat_flux_w_m2: &[[f64; 3]]) -> std::fmt::Result {
+    scalar_array(out, VTU_HEAT_FLUX, heat_flux_w_m2.iter().map(norm3))?;
+    for (c, name) in VTU_HEAT_FLUX_COMPONENTS.into_iter().enumerate() {
+        scalar_array(out, name, heat_flux_w_m2.iter().map(|q| q[c]))?;
+    }
+    float_array(out, Some(VTU_HEAT_FLUX_VECTOR), heat_flux_w_m2)
+}
+
+/// A static solve's point arrays, as the surface export's static frame has them: the
+/// [`displacement_arrays`], then [`VTU_VON_MISES_AVG`], [`VTU_PRINCIPAL_MAX`] and
+/// [`VTU_PRINCIPAL_MIN`].
+fn structural_point_arrays(out: &mut String, f: &VolumeFields) -> std::fmt::Result {
+    displacement_arrays(out, &f.displacement)?;
+    float_array(out, Some(VTU_VON_MISES_AVG), &f.von_mises_avg)?;
+    float_array(out, Some(VTU_PRINCIPAL_MAX), &f.principal_max)?;
+    float_array(out, Some(VTU_PRINCIPAL_MIN), &f.principal_min)
+}
+
+/// A static solve's cell arrays: [`VTU_VON_MISES_UNAVG_CELL`] (the surface export's name) and the
+/// same values as [`VTU_VON_MISES_ELEM_MAX`].
+fn structural_cell_arrays(out: &mut String, f: &VolumeFields) -> std::fmt::Result {
+    float_array(out, Some(VTU_VON_MISES_UNAVG_CELL), &f.elem_max_von_mises)?;
+    float_array(out, Some(VTU_VON_MISES_ELEM_MAX), &f.elem_max_von_mises)
 }
 
 /// `Err` unless `body_ids` is empty (one body) or names the body of every cell.
@@ -151,17 +314,21 @@ fn cell_layout(kind: ElementKind) -> Result<(u8, &'static [usize]), WorkerError>
 
 /// The solved volume mesh as a VTK XML UnstructuredGrid document (SI units: m, Pa).
 ///
-/// Point data: `Displacement` (vector), `von_mises_avg_pa`, `principal_max_pa`,
-/// `principal_min_pa` (nodal averages). Cell data: `von_mises_elem_max_pa`, the largest von Mises
-/// stress at any node of the element's own (unaveraged) stress, and for a multi-body assembly
-/// (`body_ids` not empty) `body_id`, the 0-based body of each cell.
+/// Point data, the arrays (names, units, components) of the surface export's static frame:
+/// `Displacement` (vector), `disp_mag_m`, `disp_x_m`, `disp_y_m`, `disp_z_m`, then the nodal
+/// averages `von_mises_avg_pa`, `principal_max_pa`, `principal_min_pa`. Cell data:
+/// `von_mises_unavg_cell_pa`, the largest von Mises stress at any node of the element's own
+/// (unaveraged) stress, the same values again as `von_mises_elem_max_pa` (the name older files
+/// used), and for a multi-body assembly (`body_ids` not empty) `body_id`, the 0-based body of
+/// each cell.
 pub fn volume_vtu(qmesh: &QualityMesh, res: &StaticResult, body_ids: &[i32]) -> Result<String, WorkerError> {
     static_document(qmesh, res, body_ids, &[], &[])
 }
 
 /// The final design of a topology optimization (Phase 5D): everything [`volume_vtu`] writes,
-/// then the point data `Density` (the node-averaged SIMP density, `density[i]` at mesh node `i`)
-/// and the cell data `Density_elem` (each element's own density, `element_density[e]`).
+/// then the point data [`VTU_DENSITY`] (the node-averaged SIMP density, `density[i]` at mesh node
+/// `i`, as the surface export names it) and the cell data `Density_elem` (each element's own
+/// density, `element_density[e]`).
 pub fn topology_volume_vtu(
     qmesh: &QualityMesh,
     res: &StaticResult,
@@ -178,7 +345,7 @@ pub fn topology_volume_vtu(
         )));
     }
     let column = |values: &[f64]| values.iter().map(|&v| [v]).collect::<Vec<[f64; 1]>>();
-    static_document(qmesh, res, body_ids, &[("Density", column(density))], &[("Density_elem", column(element_density))])
+    static_document(qmesh, res, body_ids, &[(VTU_DENSITY, column(density))], &[("Density_elem", column(element_density))])
 }
 
 /// The solved volume mesh of a nonlinear static study: everything [`volume_vtu`] writes, then the
@@ -199,9 +366,9 @@ pub fn nonlinear_volume_vtu(
         }
         Ok(values.iter().map(|&v| [v]).collect())
     };
-    let mut extra = vec![("PlasticStrain_PEEQ", column("plastic strain", peeq)?)];
+    let mut extra = vec![(VTU_PLASTIC_STRAIN, column("plastic strain", peeq)?)];
     if let Some(p) = contact_pressure {
-        extra.push(("ContactPressure_Pa", column("contact pressure", p)?));
+        extra.push((VTU_CONTACT_PRESSURE, column("contact pressure", p)?));
     }
     static_document(qmesh, res, body_ids, &extra, &[])
 }
@@ -218,18 +385,15 @@ fn static_document(
     check_body_ids(qmesh, body_ids)?;
     let f = volume_fields(qmesh, res);
     document(qmesh, |out| {
-        out.write_str("      <PointData Vectors=\"Displacement\" Scalars=\"von_mises_avg_pa\">\n")?;
-        float_array(out, Some("Displacement"), &f.displacement)?;
-        float_array(out, Some("von_mises_avg_pa"), &f.von_mises_avg)?;
-        float_array(out, Some("principal_max_pa"), &f.principal_max)?;
-        float_array(out, Some("principal_min_pa"), &f.principal_min)?;
+        writeln!(out, "      <PointData Vectors=\"{VTU_DISPLACEMENT}\" Scalars=\"{VTU_VON_MISES_AVG}\">")?;
+        structural_point_arrays(out, &f)?;
         for (name, values) in extra {
             float_array(out, Some(name), values)?;
         }
         out.write_str("      </PointData>\n")?;
 
-        out.write_str("      <CellData Scalars=\"von_mises_elem_max_pa\">\n")?;
-        float_array(out, Some("von_mises_elem_max_pa"), &f.elem_max_von_mises)?;
+        writeln!(out, "      <CellData Scalars=\"{VTU_VON_MISES_ELEM_MAX}\">")?;
+        structural_cell_arrays(out, &f)?;
         for (name, values) in extra_cells {
             float_array(out, Some(name), values)?;
         }
@@ -277,10 +441,13 @@ pub fn modal_volume_vtu(qmesh: &QualityMesh, shapes: &[Vec<[f64; 3]>], body_ids:
 /// The thermal volume mesh as a VTK XML UnstructuredGrid document (SI units, temperatures in °C).
 ///
 /// `temperature_c[i]` and `heat_flux_w_m2[i]` are the temperature and the (nodal-averaged) heat
-/// flux vector at mesh node `i`. Point data: `Temperature_C` and `HeatFlux_W_m2` (vector); a
-/// thermal stress study (`stress` set) adds `Displacement`, `von_mises_avg_pa`,
-/// `principal_max_pa`, `principal_min_pa` and the cell data `von_mises_elem_max_pa`. A
-/// multi-body assembly (`body_ids` not empty) also has the cell data `body_id`.
+/// flux vector at mesh node `i`. Point data, the arrays (names, units, components) of the surface
+/// export's thermal frame: `Temperature_C`, `HeatFlux_W_m2` (the magnitude), `heat_flux_x_w_m_2`,
+/// `heat_flux_y_w_m_2`, `heat_flux_z_w_m_2` and `HeatFlux_Vector_W_m2` (vector); a thermal stress
+/// study (`stress` set) adds [`volume_vtu`]'s point arrays (`Displacement`, its magnitude and
+/// components, the stresses) and its cell data `von_mises_unavg_cell_pa` and
+/// `von_mises_elem_max_pa`. A multi-body assembly (`body_ids` not empty) also has the cell data
+/// `body_id`.
 pub fn thermal_volume_vtu(
     qmesh: &QualityMesh,
     temperature_c: &[f64],
@@ -297,27 +464,20 @@ pub fn thermal_volume_vtu(
             heat_flux_w_m2.len()
         )));
     }
-    let temperature: Vec<[f64; 1]> = temperature_c.iter().map(|&t| [t]).collect();
     let f = stress.map(|res| volume_fields(qmesh, res));
     document(qmesh, |out| {
-        if f.is_some() {
-            out.write_str("      <PointData Vectors=\"Displacement\" Scalars=\"Temperature_C\">\n")?;
-        } else {
-            out.write_str("      <PointData Vectors=\"HeatFlux_W_m2\" Scalars=\"Temperature_C\">\n")?;
-        }
-        float_array(out, Some("Temperature_C"), &temperature)?;
-        float_array(out, Some("HeatFlux_W_m2"), heat_flux_w_m2)?;
+        let vectors = if f.is_some() { VTU_DISPLACEMENT } else { VTU_HEAT_FLUX_VECTOR };
+        writeln!(out, "      <PointData Vectors=\"{vectors}\" Scalars=\"{VTU_TEMPERATURE}\">")?;
+        scalar_array(out, VTU_TEMPERATURE, temperature_c.iter().copied())?;
+        heat_flux_arrays(out, heat_flux_w_m2)?;
         if let Some(f) = &f {
-            float_array(out, Some("Displacement"), &f.displacement)?;
-            float_array(out, Some("von_mises_avg_pa"), &f.von_mises_avg)?;
-            float_array(out, Some("principal_max_pa"), &f.principal_max)?;
-            float_array(out, Some("principal_min_pa"), &f.principal_min)?;
+            structural_point_arrays(out, f)?;
         }
         out.write_str("      </PointData>\n")?;
         match &f {
             Some(f) => {
-                out.write_str("      <CellData Scalars=\"von_mises_elem_max_pa\">\n")?;
-                float_array(out, Some("von_mises_elem_max_pa"), &f.elem_max_von_mises)?;
+                writeln!(out, "      <CellData Scalars=\"{VTU_VON_MISES_ELEM_MAX}\">")?;
+                structural_cell_arrays(out, f)?;
                 if !body_ids.is_empty() {
                     body_id_array(out, body_ids)?;
                 }
@@ -366,14 +526,41 @@ pub fn harmonic_volume_vtu(qmesh: &QualityMesh, shape: &[[f64; 3]], amplitude: &
 /// A volume mesh with one displacement vector and named nodal scalars as a VTK XML
 /// UnstructuredGrid document (SI units; Phase 5B random vibration and drop test).
 ///
-/// Point data: `Displacement` (vector, the default) and each of `scalars` by name (the first is
-/// the default scalar). A multi-body assembly (`body_ids` not empty) also has the cell data
-/// `body_id`.
+/// Point data: `Displacement` (vector, the default); with `displacement_scalars` (a solved
+/// displacement, not a statistical one) its magnitude and components as the surface export's
+/// static frame has them ([`VTU_DISP_MAG`], [`VTU_DISP_COMPONENTS`]); then each of `scalars` (the
+/// first is the default scalar). A scalar named by a surface field key with a canonical array
+/// ([`canonical_vtu_array`], e.g. `von_mises_avg`) is written under that array's name, so the
+/// volume export names it as the surface export does; any other name is written as given. A
+/// multi-body assembly (`body_ids` not empty) also has the cell data `body_id`.
 pub fn fields_volume_vtu(
     qmesh: &QualityMesh,
     displacement: &[[f64; 3]],
+    displacement_scalars: bool,
     scalars: &[(&str, &[f64])],
     body_ids: &[i32],
+) -> Result<String, WorkerError> {
+    fields_document(qmesh, displacement, displacement_scalars, scalars, body_ids, &[])
+}
+
+/// A random vibration study's volume mesh (Phase 5B) at its 3σ state, as the surface export's
+/// 3σ frame names it: `displacement` is the 3σ displacement (point data `Displacement`, not a
+/// solved one, so no magnitude or components are derived from it), and `scalars` are written as
+/// [`fields_volume_vtu`] writes them, so the caller passes the canonical wire keys (`von_mises_avg`
+/// first, the default scalar; `disp_mag`, `disp_x`, `disp_y`, `disp_z`). The field data
+/// [`VTU_SIGMA_LEVEL`] is `3`, so the file says which sigma level its canonical arrays hold.
+pub fn psd_volume_vtu(qmesh: &QualityMesh, displacement: &[[f64; 3]], scalars: &[(&str, &[f64])], body_ids: &[i32]) -> Result<String, WorkerError> {
+    fields_document(qmesh, displacement, false, scalars, body_ids, &[(VTU_SIGMA_LEVEL, 3)])
+}
+
+/// [`fields_volume_vtu`] and [`psd_volume_vtu`]: the point data, cell data and `field_data`.
+fn fields_document(
+    qmesh: &QualityMesh,
+    displacement: &[[f64; 3]],
+    displacement_scalars: bool,
+    scalars: &[(&str, &[f64])],
+    body_ids: &[i32],
+    field_data: &[(&str, i32)],
 ) -> Result<String, WorkerError> {
     check_body_ids(qmesh, body_ids)?;
     let n = qmesh.points.len();
@@ -383,15 +570,18 @@ pub fn fields_volume_vtu(
     if let Some((name, values)) = scalars.iter().find(|(_, v)| v.len() != n) {
         return Err(WorkerError::Internal(format!("{} values of '{name}' for {n} nodes in mesh.vtu", values.len())));
     }
-    document(qmesh, |out| {
+    document_with_field_data(qmesh, field_data, |out| {
         match scalars.first() {
-            Some((first, _)) => writeln!(out, "      <PointData Vectors=\"Displacement\" Scalars=\"{first}\">")?,
-            None => out.write_str("      <PointData Vectors=\"Displacement\">\n")?,
+            Some((first, _)) => writeln!(out, "      <PointData Vectors=\"{VTU_DISPLACEMENT}\" Scalars=\"{}\">", vtu_name(first))?,
+            None => writeln!(out, "      <PointData Vectors=\"{VTU_DISPLACEMENT}\">")?,
         }
-        float_array(out, Some("Displacement"), displacement)?;
+        if displacement_scalars {
+            displacement_arrays(out, displacement)?;
+        } else {
+            float_array(out, Some(VTU_DISPLACEMENT), displacement)?;
+        }
         for (name, values) in scalars {
-            let column: Vec<[f64; 1]> = values.iter().map(|&v| [v]).collect();
-            float_array(out, Some(name), &column)?;
+            scalar_array(out, vtu_name(name), values.iter().copied())?;
         }
         out.write_str("      </PointData>\n")?;
         if !body_ids.is_empty() {
@@ -674,6 +864,15 @@ fn lattice_xml(out: &mut String, arrays: &[Appended<'_>], points: usize, cells: 
 
 /// A whole `.vtu` document of `qmesh`; `data` writes its `<PointData>` / `<CellData>` sections.
 fn document(qmesh: &QualityMesh, data: impl FnOnce(&mut String) -> std::fmt::Result) -> Result<String, WorkerError> {
+    document_with_field_data(qmesh, &[], data)
+}
+
+/// [`document`] with the `Int32` field-data scalars `field_data` (`(name, value)`) before the piece.
+fn document_with_field_data(
+    qmesh: &QualityMesh,
+    field_data: &[(&str, i32)],
+    data: impl FnOnce(&mut String) -> std::fmt::Result,
+) -> Result<String, WorkerError> {
     let (cell_type, map) = cell_layout(qmesh.kind)?;
     let mut connectivity = Vec::with_capacity(qmesh.elements.len() * map.len());
     for (e, conn) in qmesh.elements.iter().enumerate() {
@@ -687,7 +886,7 @@ fn document(qmesh: &QualityMesh, data: impl FnOnce(&mut String) -> std::fmt::Res
         }
     }
     let mut out = String::new();
-    write_document(&mut out, qmesh, cell_type, map.len(), &connectivity, data)
+    write_document(&mut out, qmesh, cell_type, map.len(), &connectivity, field_data, data)
         .map_err(|e| WorkerError::Internal(format!("could not format mesh.vtu: {e}")))?;
     Ok(out)
 }
@@ -698,12 +897,22 @@ fn write_document(
     cell_type: u8,
     nodes_per_cell: usize,
     connectivity: &[u32],
+    field_data: &[(&str, i32)],
     data: impl FnOnce(&mut String) -> std::fmt::Result,
 ) -> std::fmt::Result {
     let cells = qmesh.elements.len();
     out.write_str("<?xml version=\"1.0\"?>\n")?;
     out.write_str("<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n")?;
     out.write_str("  <UnstructuredGrid>\n")?;
+    if !field_data.is_empty() {
+        out.write_str("    <FieldData>\n")?;
+        for (name, value) in field_data {
+            writeln!(out, "      <DataArray type=\"Int32\" Name=\"{name}\" NumberOfTuples=\"1\" format=\"ascii\">")?;
+            writeln!(out, "        {value}")?;
+            out.write_str("      </DataArray>\n")?;
+        }
+        out.write_str("    </FieldData>\n")?;
+    }
     writeln!(out, "    <Piece NumberOfPoints=\"{}\" NumberOfCells=\"{cells}\">", qmesh.points.len())?;
 
     data(out)?;
@@ -740,6 +949,36 @@ fn write_document(
     out.write_str("    </Piece>\n")?;
     out.write_str("  </UnstructuredGrid>\n")?;
     out.write_str("</VTKFile>\n")
+}
+
+/// Slice the body between `<tag...>` and `</tag>` in an ASCII VTU document.
+fn xml_section<'a>(doc: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let start = doc.find(&open)?;
+    let rest = doc.get(start..)?;
+    let body_start = rest.find('>')? + 1;
+    let body = rest.get(body_start..)?;
+    let body_end = body.find(&close)?;
+    body.get(..body_end)
+}
+
+/// Parse an ASCII `<DataArray ... Name="{name}" ...>` inside `section` as `f64` values.
+fn parse_section_array_f64(section: &str, name: &str) -> Option<Vec<f64>> {
+    let needle = format!("Name=\"{name}\"");
+    let at = section.find(&needle)?;
+    let rest = section.get(at..)?;
+    let body_start = rest.find('>')? + 1;
+    let body = rest.get(body_start..)?;
+    let body_end = body.find("</DataArray>")?;
+    let text = body.get(..body_end)?;
+    text.split_whitespace().map(|tok| tok.parse::<f64>().ok()).collect()
+}
+
+/// Extract a named scalar `<DataArray>` from the `<PointData>` section of an ASCII VTU document.
+pub fn extract_point_scalar(doc: &str, name: &str) -> Option<Vec<f64>> {
+    let section = xml_section(doc, "PointData")?;
+    parse_section_array_f64(section, name)
 }
 
 /// A test-only reader of [`lattice_volume_vtu`]'s appended raw binary documents.
@@ -944,5 +1183,213 @@ mod tests {
         }
         assert_eq!(s, "0e0 1e-5 2.5e6 -3.25e0 0 0 ");
         assert_eq!("2.5e6".parse::<f64>().ok(), Some(2.5e6));
+    }
+
+    fn single_tet4_mesh() -> QualityMesh {
+        use fieldcraft_mesh::tet::{QualityMesh, QualityReport};
+        QualityMesh {
+            kind: ElementKind::Tet4,
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            elements: vec![vec![0, 1, 2, 3]],
+            boundary: Vec::new(),
+            report: QualityReport::default(),
+        }
+    }
+
+    #[test]
+    fn thermal_volume_vtu_separates_scalar_and_vector_heat_flux() {
+        let qmesh = single_tet4_mesh();
+        let temps = [20.0, 40.0, 60.0, 80.0];
+        let flux = [[3.0, 4.0, 0.0], [0.0, 5.0, 12.0], [0.0, 0.0, 0.0], [-6.0, 0.0, 8.0]];
+        let doc = thermal_volume_vtu(&qmesh, &temps, &flux, None, &[]).expect("thermal vtu");
+        assert!(doc.contains("<PointData Vectors=\"HeatFlux_Vector_W_m2\" Scalars=\"Temperature_C\">"), "{doc}");
+        assert!(doc.contains("Name=\"HeatFlux_W_m2\" format=\"ascii\""), "HeatFlux_W_m2 must be 1-component scalar: {doc}");
+        assert!(
+            doc.contains("Name=\"HeatFlux_Vector_W_m2\" NumberOfComponents=\"3\" format=\"ascii\""),
+            "HeatFlux_Vector_W_m2 must be 3-component vector: {doc}"
+        );
+        let mag = extract_point_scalar(&doc, VTU_HEAT_FLUX).expect("scalar magnitude");
+        assert_eq!(mag, vec![5.0, 13.0, 0.0, 10.0]);
+        let vec_vals = extract_point_scalar(&doc, VTU_HEAT_FLUX_VECTOR).expect("vector components");
+        assert_eq!(vec_vals, vec![3.0, 4.0, 0.0, 0.0, 5.0, 12.0, 0.0, 0.0, 0.0, -6.0, 0.0, 8.0]);
+    }
+
+    #[test]
+    fn extract_point_scalar_reads_named_point_data_only() {
+        let qmesh = single_tet4_mesh();
+        let doc = fields_volume_vtu(&qmesh, &[[0.0; 3]; 4], false, &[("von_mises_avg_pa", &[1e7, 2e7, 3e7, 4e7])], &[1]).expect("fields vtu");
+        assert_eq!(extract_point_scalar(&doc, "von_mises_avg_pa"), Some(vec![1e7, 2e7, 3e7, 4e7]));
+        assert_eq!(extract_point_scalar(&doc, "body_id"), None, "cell arrays are not point scalars");
+        assert_eq!(extract_point_scalar(&doc, "missing"), None);
+    }
+
+    // ------------------------------------------------------------ E3: surface ⊆ volume arrays
+
+    use std::collections::BTreeMap;
+
+    use fx_sim_wire::{FieldLocation, WireJob, WireSurfaceField};
+
+    use crate::{FieldCraftBackend, SimBackend, no_progress};
+
+    /// Surface `.vtu` arrays with no volume counterpart, as `(section, name, why)`.
+    const SURFACE_ONLY: &[(&str, &str, &str)] = &[
+        ("CellData", "cad_face_id", "the CAD face of each exterior triangle: a tetrahedron is not on one face"),
+        ("FieldData", "frame_index", "which frame of the surface series was written: a volume export is one state"),
+        ("FieldData", "frame_count", "how many frames the surface series has: a volume export is one state"),
+    ];
+
+    /// `(section, name) → NumberOfComponents` of the arrays SolidCraft's surface export
+    /// (`export_vtu.rs`, `write_surface_vtu_frame_to`) writes for `field`, over all its frames:
+    /// `Displacement` (only for a study that solves one: a thermal study's surface export writes
+    /// it as all zeros, its volume export leaves it out), each node field under its canonical name,
+    /// `HeatFlux_Vector_W_m2` from the three heat-flux components, `von_mises_unavg_cell_pa` from
+    /// the corner von Mises field, and the [`SURFACE_ONLY`] arrays. Every node field must have a
+    /// canonical array whose unit is the field's own.
+    fn surface_arrays(field: &WireSurfaceField) -> BTreeMap<(&'static str, String), usize> {
+        let nv = field.positions_m.len();
+        let mut out = BTreeMap::new();
+        for (section, name, _) in SURFACE_ONLY {
+            out.insert((*section, (*name).to_string()), 1);
+        }
+        for frame in &field.frames {
+            let node = || frame.fields.iter().filter(|f| f.location == FieldLocation::Node && f.values.len() == nv);
+            for f in node() {
+                let c = canonical_vtu_array(&f.name).unwrap_or_else(|| panic!("surface field `{}` has no canonical VTU array", f.name));
+                assert_eq!(f.unit, c.unit, "surface field `{}` is in {} but its VTU array `{}` is in {}", f.name, f.unit, c.name, c.unit);
+                out.insert(("PointData", c.name.to_string()), 1);
+            }
+            if node().any(|f| f.name == "disp_mag") {
+                out.insert(("PointData", VTU_DISPLACEMENT.to_string()), 3);
+            }
+            let flux = [fx_sim_wire::FIELD_HEAT_FLUX_X, fx_sim_wire::FIELD_HEAT_FLUX_Y, fx_sim_wire::FIELD_HEAT_FLUX_Z];
+            if flux.iter().all(|q| node().any(|f| f.name == *q)) {
+                out.insert(("PointData", VTU_HEAT_FLUX_VECTOR.to_string()), 3);
+            }
+            if frame.fields.iter().any(|f| f.name == "von_mises_unavg" && f.location == FieldLocation::TriangleCorner) {
+                out.insert(("CellData", VTU_VON_MISES_UNAVG_CELL.to_string()), 1);
+            }
+        }
+        out
+    }
+
+    /// `(section, name) → NumberOfComponents` of the `<PointData>` and `<CellData>` arrays of an
+    /// ASCII volume `.vtu`.
+    fn volume_arrays(doc: &str) -> BTreeMap<(&'static str, String), usize> {
+        let mut out = BTreeMap::new();
+        for section in ["PointData", "CellData"] {
+            let Some(body) = xml_section(doc, section) else { continue };
+            for tag in body.split("<DataArray").skip(1) {
+                let tag = &tag[..tag.find('>').expect("a closed DataArray tag")];
+                let attr = |key: &str| tag.split(&format!(" {key}=\"")).nth(1).and_then(|r| r.split('"').next()).map(str::to_string);
+                let name = attr("Name").expect("a named DataArray");
+                let components = attr("NumberOfComponents").map_or(1, |c| c.parse().expect("a component count"));
+                assert!(out.insert((section, name.clone()), components).is_none(), "{section} array `{name}` written twice");
+            }
+        }
+        out
+    }
+
+    fn solve_with_volume(mut job: WireJob) -> (WireSurfaceField, String) {
+        job.export_volume_vtu = true;
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).unwrap_or_else(|e| panic!("{} solves: {e:?}", job.study_id));
+        let doc = String::from_utf8(out.volume_vtu.expect("a volume VTU")).expect("an ASCII volume VTU");
+        (out.surface_field, doc)
+    }
+
+    /// E3: for every analysis with both exports, each array of the surface `.vtu` (but the
+    /// [`SURFACE_ONLY`] ones) is in the volume `.vtu` too, in the same section, under the same
+    /// name (which carries the unit, checked against the surface field's own) and with the same
+    /// component count. The new volume arrays hold the values their names say.
+    #[test]
+    fn e3_surface_vtu_arrays_are_a_subset_of_the_volume_vtu_arrays() {
+        let mut drop_plastic = crate::drop_test::drop_block_job();
+        drop_plastic.mesh = fx_sim_wire::WireMeshSettings { quadratic: false, ..crate::oracles::mesh(0.008) };
+        let mut drop_elastic = drop_plastic.clone();
+        drop_elastic.study_id = "drop-elastic".into();
+        drop_plastic.material.hardening_modulus_pa = Some(2e9);
+        let cases: Vec<(&str, WireJob)> = vec![
+            ("static", crate::oracles::cantilever_job()),
+            (
+                "static + fatigue",
+                crate::fatigue::oracle_bar_job(
+                    "e3-fatigue",
+                    300e6,
+                    crate::fatigue::oracle_config(-1.0, fx_sim_wire::WireMeanStressCorrection::Goodman),
+                ),
+            ),
+            ("thermal", crate::thermal::tied_conduction_job()),
+            ("thermal stress", crate::thermal::constrained_bar_job()),
+            ("transient thermal", crate::thermal::cooling_cube_job()),
+            ("nonlinear static", crate::nonlinear::plastic_bar_job()),
+            ("drop test", drop_elastic),
+            ("plastic drop test", drop_plastic),
+            ("random vibration", crate::psd::psd_cantilever_job()),
+            ("topology", crate::oracles::topology_cantilever_job(false)),
+        ];
+        for (kind, job) in cases {
+            let (surface, doc) = solve_with_volume(job);
+            let want = surface_arrays(&surface);
+            let have = volume_arrays(&doc);
+            for ((section, name), components) in &want {
+                if SURFACE_ONLY.iter().any(|(s, n, _)| s == section && n == name) {
+                    continue;
+                }
+                assert_eq!(
+                    have.get(&(*section, name.clone())),
+                    Some(components),
+                    "{kind}: surface {section} `{name}` ({components} components) not in the volume VTU: {have:?}"
+                );
+            }
+            // The arrays E3 added hold what their names say.
+            let point = |name: &str| extract_point_scalar(&doc, name).unwrap_or_else(|| panic!("{kind}: no `{name}`"));
+            if want.contains_key(&("PointData", VTU_DISP_MAG.to_string())) {
+                let u = point(VTU_DISPLACEMENT);
+                let mag = point(VTU_DISP_MAG);
+                assert_eq!(u.len(), 3 * mag.len());
+                for (c, name) in VTU_DISP_COMPONENTS.into_iter().enumerate() {
+                    let comp = point(name);
+                    assert!(comp.iter().enumerate().all(|(i, v)| *v == u[3 * i + c]), "{kind}: `{name}` is not Displacement[{c}]");
+                }
+                assert!(
+                    mag.iter().enumerate().all(|(i, m)| (m - norm3(&[u[3 * i], u[3 * i + 1], u[3 * i + 2]])).abs() <= 1e-12 * m.abs().max(1e-30))
+                );
+                let peak = mag.iter().copied().fold(0.0, f64::max);
+                assert!(peak > 0.0, "{kind}: the displacement magnitude is all zero");
+            }
+            if want.contains_key(&("PointData", VTU_HEAT_FLUX_COMPONENTS[0].to_string())) {
+                let q = point(VTU_HEAT_FLUX_VECTOR);
+                let mag = point(VTU_HEAT_FLUX);
+                for (c, name) in VTU_HEAT_FLUX_COMPONENTS.into_iter().enumerate() {
+                    let comp = point(name);
+                    assert!(comp.iter().enumerate().all(|(i, v)| *v == q[3 * i + c]), "{kind}: `{name}` is not HeatFlux_Vector_W_m2[{c}]");
+                }
+                assert!(mag.iter().copied().fold(0.0, f64::max) > 0.0, "{kind}: no heat flows");
+            }
+            if want.contains_key(&("CellData", VTU_VON_MISES_UNAVG_CELL.to_string())) {
+                let cells = |name: &str| {
+                    let body = xml_section(&doc, "CellData").expect("cell data");
+                    parse_section_array_f64(body, name).unwrap_or_else(|| panic!("{kind}: no cell `{name}`"))
+                };
+                assert_eq!(cells(VTU_VON_MISES_UNAVG_CELL), cells(VTU_VON_MISES_ELEM_MAX), "{kind}: the two cell von Mises arrays differ");
+            }
+            if want.contains_key(&("PointData", VTU_DENSITY.to_string())) {
+                let rho = point(VTU_DENSITY);
+                assert!(rho.iter().all(|v| (0.0..=1.0).contains(v)), "{kind}: a density outside [0, 1]");
+            }
+            if kind == "random vibration" {
+                // The canonical arrays hold the 3σ state: each is three times its 1σ array, node by node.
+                for (three, one) in [(VTU_VON_MISES_AVG, "von_mises_1sigma_pa"), (VTU_DISP_MAG, "disp_mag_1sigma_m")] {
+                    let (a, b) = (point(three), point(one));
+                    assert_eq!(a.len(), b.len(), "{kind}: `{three}` and `{one}` differ in length");
+                    assert!(a.iter().copied().fold(0.0, f64::max) > 0.0, "{kind}: `{three}` is all zero");
+                    assert!(
+                        a.iter().zip(&b).all(|(a, b)| (a - 3.0 * b).abs() <= 1e-6 * a.abs().max(1e-30)),
+                        "{kind}: `{three}` is not three times `{one}`"
+                    );
+                }
+                let sigma = xml_section(&doc, "FieldData").and_then(|s| parse_section_array_f64(s, VTU_SIGMA_LEVEL));
+                assert_eq!(sigma, Some(vec![3.0]), "{kind}: the field data `{VTU_SIGMA_LEVEL}` is not 3");
+            }
+        }
     }
 }

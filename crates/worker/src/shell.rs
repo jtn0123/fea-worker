@@ -65,6 +65,12 @@ const FACE_REACH: f64 = 1.01;
 /// A skin across the wall holds the shell nodes up to this many times its nearest node's
 /// distance: a curved wall's faceted skins are not one distance apart everywhere.
 const FACING_SPREAD: f64 = 1.1;
+/// Minimum cosine (`|n_shell · n_face|`) for a shell triangle to count as co-facing with a CAD
+/// face (~31.8°), rejecting perpendicular walls at a bend while accepting curved faceted skins.
+const FACING_COS_MIN: f64 = 0.85;
+/// Minimum projected overlap area as a fraction of a shell triangle's projected area to include
+/// the triangle on a planar opposite-skin face (excludes triangles touching only along an edge).
+const OVERLAP_AREA_FRAC: f64 = 1e-12;
 
 const OWNER: &str = "shell";
 
@@ -148,61 +154,189 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
     vec3_norm(sub(a, b))
 }
 
-/// Distance from `p` to the triangle `abc` (closest point by Voronoi regions; C. Ericson,
-/// *Real-Time Collision Detection*, 2005, §5.1.5).
-pub fn point_triangle_distance(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+fn unit_vec(v: [f64; 3]) -> Option<[f64; 3]> {
+    let n = vec3_norm(v);
+    (n > 0.0 && n.is_finite()).then(|| scale(v, 1.0 / n))
+}
+
+/// Closest point on the triangle `abc` to `p` (Voronoi regions; C. Ericson, *Real-Time Collision
+/// Detection*, 2005, §5.1.5).
+fn point_triangle_closest(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
     let ab = sub(b, a);
     let ac = sub(c, a);
     let ap = sub(p, a);
     let d1 = dot(ab, ap);
     let d2 = dot(ac, ap);
     if d1 <= 0.0 && d2 <= 0.0 {
-        return dist(p, a);
+        return a;
     }
     let bp = sub(p, b);
     let d3 = dot(ab, bp);
     let d4 = dot(ac, bp);
     if d3 >= 0.0 && d4 <= d3 {
-        return dist(p, b);
+        return b;
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         let v = d1 / (d1 - d3);
-        return dist(p, add(a, scale(ab, v)));
+        return add(a, scale(ab, v));
     }
     let cp = sub(p, c);
     let d5 = dot(ab, cp);
     let d6 = dot(ac, cp);
     if d6 >= 0.0 && d5 <= d6 {
-        return dist(p, c);
+        return c;
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let w = d2 / (d2 - d6);
-        return dist(p, add(a, scale(ac, w)));
+        return add(a, scale(ac, w));
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return dist(p, add(b, scale(sub(c, b), w)));
+        return add(b, scale(sub(c, b), w));
     }
     let denom = va + vb + vc;
     if denom.abs() > 0.0 {
         let v = vb / denom;
         let w = vc / denom;
-        dist(p, add(a, add(scale(ab, v), scale(ac, w))))
+        add(a, add(scale(ab, v), scale(ac, w)))
     } else {
-        // A degenerate (flat) triangle: the nearest of its edges.
-        [segment_distance(p, a, b), segment_distance(p, b, c), segment_distance(p, c, a)].into_iter().fold(f64::INFINITY, f64::min)
+        // A degenerate (flat) triangle: the nearest point on its three edges.
+        let candidates = [segment_closest(p, a, b), segment_closest(p, b, c), segment_closest(p, c, a)];
+        candidates.into_iter().min_by(|x, y| dist(p, *x).total_cmp(&dist(p, *y))).unwrap_or(a)
     }
 }
 
-/// Distance from `p` to the segment `ab`.
-fn segment_distance(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+/// Closest point on the segment `ab` to `p`.
+fn segment_closest(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     let ab = sub(b, a);
     let len2 = dot(ab, ab);
     let t = if len2 > 0.0 { (dot(sub(p, a), ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
-    dist(p, add(a, scale(ab, t)))
+    add(a, scale(ab, t))
+}
+
+/// Distance from `p` to the triangle `abc` (closest point by Voronoi regions; C. Ericson,
+/// *Real-Time Collision Detection*, 2005, §5.1.5).
+pub fn point_triangle_distance(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    dist(p, point_triangle_closest(p, a, b, c))
+}
+
+fn cross2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+fn sub2(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+/// Orthonormal in-plane basis `(u, v)` perpendicular to unit normal `n` (`u × v = n`).
+fn plane_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let ax = if n[0].abs() <= n[1].abs() && n[0].abs() <= n[2].abs() {
+        [1.0, 0.0, 0.0]
+    } else if n[1].abs() <= n[2].abs() {
+        [0.0, 1.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let u = unit_vec(cross(n, ax)).unwrap_or([1.0, 0.0, 0.0]);
+    let v = cross(n, u);
+    (u, v)
+}
+
+/// If every triangle of a CAD face lies in one plane, returns `(origin, unit_normal)`.
+fn planar_face(tris: &[[[f64; 3]; 3]], tri_av: &[[f64; 3]], eps: f64) -> Option<([f64; 3], [f64; 3])> {
+    let sum_av = tri_av.iter().fold([0.0; 3], |acc, v| add(acc, *v));
+    let total_area: f64 = tri_av.iter().map(|v| vec3_norm(*v)).sum();
+    if !(total_area > 0.0 && vec3_norm(sum_av) >= 0.999 * total_area) {
+        return None;
+    }
+    let n = unit_vec(sum_av)?;
+    for &av in tri_av {
+        if let Some(nt) = unit_vec(av)
+            && dot(nt, n) < 0.999
+        {
+            return None;
+        }
+    }
+    let origin = tris.first()?[0];
+    let size = bbox_diagonal(tris.iter().flat_map(|t| t.iter().copied()));
+    let tol = (1e-3 * size).max(eps);
+    for t in tris {
+        if t.iter().any(|&p| dot(sub(p, origin), n).abs() > tol) {
+            return None;
+        }
+    }
+    Some((origin, n))
+}
+
+/// Clip a convex 2D polygon against the left half-plane of directed edge `e0 -> e1`.
+fn clip_half_plane(poly: &[[f64; 2]], e0: [f64; 2], e1: [f64; 2], out: &mut Vec<[f64; 2]>) {
+    out.clear();
+    let Some(&last) = poly.last() else { return };
+    if poly.len() < 3 {
+        return;
+    }
+    let edge = sub2(e1, e0);
+    let side = |p: [f64; 2]| cross2(edge, sub2(p, e0));
+    let mut prev = last;
+    let mut d_prev = side(prev);
+    for &curr in poly {
+        let d_curr = side(curr);
+        let prev_in = d_prev >= 0.0;
+        let curr_in = d_curr >= 0.0;
+        if prev_in != curr_in {
+            let denom = d_prev - d_curr;
+            if denom.abs() > 0.0 {
+                let t = (d_prev / denom).clamp(0.0, 1.0);
+                out.push([prev[0] + t * (curr[0] - prev[0]), prev[1] + t * (curr[1] - prev[1])]);
+            }
+        }
+        if curr_in {
+            out.push(curr);
+        }
+        prev = curr;
+        d_prev = d_curr;
+    }
+}
+
+/// Area and centroid of a simple convex 2D polygon (`None` if empty or degenerate).
+fn polygon_area_centroid(poly: &[[f64; 2]]) -> Option<(f64, [f64; 2])> {
+    let &p0 = poly.first()?;
+    if poly.len() < 3 {
+        return None;
+    }
+    let mut signed_area = 0.0;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for pair in poly.get(1..)?.windows(2) {
+        if let [p1, p2] = *pair {
+            let a = 0.5 * cross2(sub2(p1, p0), sub2(p2, p0));
+            signed_area += a;
+            cx += a * (p0[0] + p1[0] + p2[0]) / 3.0;
+            cy += a * (p0[1] + p1[1] + p2[1]) / 3.0;
+        }
+    }
+    let area = signed_area.abs();
+    (area > 0.0 && area.is_finite()).then(|| (area, [cx / signed_area, cy / signed_area]))
+}
+
+/// Non-negative barycentric coordinates `[λ0, λ1, λ2]` (summing to 1) of `c` in triangle `tri`.
+fn barycentric_2d(c: [f64; 2], [p0, p1, p2]: [[f64; 2]; 3]) -> Option<[f64; 3]> {
+    let e1 = sub2(p1, p0);
+    let e2 = sub2(p2, p0);
+    let det = cross2(e1, e2);
+    if !(det.abs() > 0.0 && det.is_finite()) {
+        return None;
+    }
+    let d = sub2(c, p0);
+    let l1 = cross2(d, e2) / det;
+    let l2 = cross2(e1, d) / det;
+    let l0 = 1.0 - l1 - l2;
+    let clamped = [l0.max(0.0), l1.max(0.0), l2.max(0.0)];
+    let sum = clamped[0] + clamped[1] + clamped[2];
+    (sum > 0.0 && sum.is_finite()).then(|| [clamped[0] / sum, clamped[1] / sum, clamped[2] / sum])
 }
 
 /// Area vector `(b − a) × (c − a) / 2` of a triangle.
@@ -461,6 +595,36 @@ impl ShellMesh {
             })
             .fold(1.0, f64::min)
     }
+
+    /// Per-edge (`(min, max)`) and per-node unit outward normals of the shell reference surface,
+    /// accumulated from adjacent shell triangles. Used to transfer full-thickness end-face loads
+    /// from the physical wall mid-surface (`−offset · t · n`) to reference-surface nodes.
+    fn edge_and_node_normals(&self) -> ShellNormals {
+        let mut edge_sum: BTreeMap<(u32, u32), [f64; 3]> = BTreeMap::new();
+        let mut node_sum: Vec<[f64; 3]> = vec![[0.0; 3]; self.points.len()];
+        for &t in &self.tris {
+            let [a, b, c] = self.corners(t);
+            let Some(n) = unit_vec(area_vector(a, b, c)) else { continue };
+            for k in 0..3 {
+                let key = edge_key(t[k], t[(k + 1) % 3]);
+                let slot = edge_sum.entry(key).or_insert([0.0; 3]);
+                *slot = add(*slot, n);
+                if let Some(ns) = node_sum.get_mut(t[k] as usize) {
+                    *ns = add(*ns, n);
+                }
+            }
+        }
+        let edges = edge_sum.into_iter().filter_map(|(k, v)| unit_vec(v).map(|u| (k, u))).collect();
+        let nodes = node_sum.into_iter().map(|v| unit_vec(v).unwrap_or([0.0; 3])).collect();
+        ShellNormals { edges, nodes }
+    }
+}
+
+/// Unit outward shell normals by edge key and by 0-based node index.
+#[derive(Debug, Default)]
+struct ShellNormals {
+    edges: BTreeMap<(u32, u32), [f64; 3]>,
+    nodes: Vec<[f64; 3]>,
 }
 
 /// The diagonal of the bounding box of some points.
@@ -479,15 +643,30 @@ fn bbox_diagonal(points: impl Iterator<Item = [f64; 3]>) -> f64 {
 
 // ---------------------------------------------------------------- supports and loads on the shell
 
+/// A shell triangle covered (wholly or partly) by a CAD face.
+#[derive(Debug, Clone, Copy)]
+pub struct FaceTri {
+    /// 0-based index into [`ShellMesh::tris`].
+    pub tri: usize,
+    /// Consistent nodal area weights `[w0, w1, w2]` (m²) at the triangle's three corners.
+    /// For a wholly covered triangle each is `A / 3`; for a triangle straddling the boundary of
+    /// a planar opposite-skin face, the weights integrate the linear shape functions over the
+    /// exact projected overlap polygon (`w0 + w1 + w2 = A_overlap`).
+    pub corner_areas: [f64; 3],
+    /// Outward unit normal of the CAD face on this triangle (positive pressure pushes along
+    /// `−outward`).
+    pub outward: [f64; 3],
+}
+
 /// How a CAD face meets the shell: its nodes and, among them, the shell triangles or edges it
 /// covers.
 #[derive(Debug, Clone, Default)]
 pub struct FaceNodes {
     /// 0-based shell nodes, ascending.
     pub nodes: Vec<u32>,
-    /// Shell triangles whose three corners are on the face (a face of the shell surface, or the
-    /// skin across the wall from it).
-    pub tris: Vec<usize>,
+    /// Shell triangles covered (wholly or partly) by the face, with consistent nodal area weights
+    /// and local outward normals (a face of the shell surface, or the skin across the wall).
+    pub tris: Vec<FaceTri>,
     /// Shell edges with both ends on the face (a thin side face meeting the shell along a line).
     pub edges: Vec<(u32, u32)>,
     /// Area-weighted outward normal of the CAD face (unit, or zero).
@@ -504,7 +683,8 @@ impl FaceNodes {
     }
 }
 
-/// Finds the shell nodes of CAD faces by proximity.
+/// Finds the shell nodes, triangles and edges of CAD faces by proximity, local orientation and
+/// projected overlap.
 struct FaceLocator<'a> {
     g: &'a WireGeometry,
     mesh: &'a ShellMesh,
@@ -520,7 +700,8 @@ impl FaceLocator<'_> {
             return Err(WorkerError::EmptyBoundaryFace { owner: owner.to_string(), face: label.to_string() });
         }
         let tri_av: Vec<[f64; 3]> = tris.iter().map(|[a, b, c]| area_vector(*a, *b, *c)).collect();
-        let normal = tri_av.iter().fold([0.0; 3], |acc, v| add(acc, *v));
+        let sum_normal = tri_av.iter().fold([0.0; 3], |acc, v| add(acc, *v));
+        let face_normal = unit_vec(sum_normal).unwrap_or([0.0; 3]);
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
         for [a, b, c] in &tris {
@@ -532,93 +713,379 @@ impl FaceLocator<'_> {
             }
         }
         let reach = FACE_REACH * self.thickness + self.eps;
-        // Candidates up to the spread a curved skin across the wall needs (see below).
+        // Candidates up to the spread a curved skin across the wall needs.
         let far = FACING_SPREAD * reach;
-        let near_box = |p: [f64; 3]| (0..3).all(|k| p[k] >= lo[k] - far && p[k] <= hi[k] + far);
-        // Per candidate node: its distance to the face and the face's local outward direction
-        // there (the area vectors of the face triangles at that distance).
-        let mut near: Vec<(u32, f64, [f64; 3])> = Vec::new();
+        let near_box = |p: [f64; 3], pad: f64| (0..3).all(|k| p[k] >= lo[k] - pad && p[k] <= hi[k] + pad);
+
+        // 1. Direct contact nodes (distance <= eps) and on-shell surface triangles.
+        let mut on_nodes: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
         let mut ds: Vec<f64> = Vec::with_capacity(tris.len());
         for (i, &p) in self.mesh.points.iter().enumerate() {
-            if !near_box(p) {
+            if !near_box(p, self.eps) {
                 continue;
             }
             ds.clear();
             ds.extend(tris.iter().map(|[a, b, c]| point_triangle_distance(p, *a, *b, *c)));
             let d = ds.iter().copied().fold(f64::INFINITY, f64::min);
-            if d <= far
+            if d <= self.eps
                 && let Ok(i) = u32::try_from(i)
             {
                 let local = ds.iter().zip(&tri_av).filter(|(di, _)| **di <= d + self.eps).fold([0.0; 3], |acc, (_, v)| add(acc, *v));
-                near.push((i, d, local));
+                on_nodes.insert(i, local);
             }
         }
-        let d_min = near.iter().map(|(_, d, _)| *d).fold(f64::INFINITY, f64::min);
-        if !d_min.is_finite() || d_min > reach {
-            return Err(WorkerError::invalid_hint(
-                Some(owner),
-                format!("face '{label}' does not touch the shell (no shell node within the wall thickness of it)"),
-                "Pick a face on the shell surface, an edge face of the wall, or the skin across the wall from it.",
-            ));
+        if !on_nodes.is_empty() {
+            let mut on_shell_tris: Vec<FaceTri> = Vec::new();
+            for (k, &t) in self.mesh.tris.iter().enumerate() {
+                if !t.iter().all(|i| on_nodes.contains_key(i)) {
+                    continue;
+                }
+                let [a, b, c] = self.mesh.corners(t);
+                let av = area_vector(a, b, c);
+                let area = vec3_norm(av);
+                let Some(n_tri) = unit_vec(av) else { continue };
+                let c_t = scale(add(add(a, b), c), 1.0 / 3.0);
+                ds.clear();
+                ds.extend(tris.iter().map(|[pa, pb, pc]| point_triangle_distance(c_t, *pa, *pb, *pc)));
+                let d_c = ds.iter().copied().fold(f64::INFINITY, f64::min);
+                if d_c > self.eps {
+                    continue;
+                }
+                let local = ds.iter().zip(&tri_av).filter(|(di, _)| **di <= d_c + self.eps).fold([0.0; 3], |acc, (_, v)| add(acc, *v));
+                let Some(n_local) = unit_vec(local).or_else(|| unit_vec(face_normal)) else { continue };
+                let align = dot(n_tri, n_local);
+                if align.abs() < FACING_COS_MIN {
+                    continue;
+                }
+                let side = if align < 0.0 { -1.0 } else { 1.0 };
+                on_shell_tris.push(FaceTri { tri: k, corner_areas: [area / 3.0; 3], outward: scale(n_tri, side) });
+            }
+            if !on_shell_tris.is_empty() {
+                let nodes_set: BTreeSet<u32> =
+                    on_shell_tris.iter().filter_map(|ft| self.mesh.tris.get(ft.tri)).flat_map(|t| t.iter().copied()).collect();
+                let node_normals: BTreeMap<u32, [f64; 3]> = nodes_set.iter().filter_map(|&i| on_nodes.get(&i).map(|&v| (i, v))).collect();
+                return Ok(FaceNodes {
+                    nodes: nodes_set.into_iter().collect(),
+                    tris: on_shell_tris,
+                    edges: Vec::new(),
+                    normal: face_normal,
+                    node_normals,
+                });
+            }
         }
-        // A face on the shell, or a thin side face meeting it along a line, holds the nodes on it.
-        // A skin across the wall holds every node facing it: on a curved wall the shell's nodes sit
-        // between about `t cos(π/n)` and `t` from the faceted skin, not all at one distance.
-        let keep = |d: f64| if d_min <= self.eps { d <= d_min + self.eps } else { d <= FACING_SPREAD * d_min + self.eps };
-        let kept: Vec<&(u32, f64, [f64; 3])> = near.iter().filter(|(_, d, _)| keep(*d)).collect();
-        let nodes: BTreeSet<u32> = kept.iter().map(|(i, _, _)| *i).collect();
-        let node_normals: BTreeMap<u32, [f64; 3]> = kept.iter().map(|(i, _, v)| (*i, *v)).collect();
-        let on = |i: u32| nodes.contains(&i);
-        let face_tris: Vec<usize> = self.mesh.tris.iter().enumerate().filter(|(_, t)| t.iter().all(|&i| on(i))).map(|(k, _)| k).collect();
-        let edges: Vec<(u32, u32)> = if face_tris.is_empty() {
-            self.mesh.edges().into_iter().filter(|e| on(e[0]) && on(e[1])).map(|e| (e[0], e[1])).collect()
-        } else {
-            Vec::new()
+
+        // 2. Opposite-skin matching across the wall: restrict by local surface orientation and
+        //    projected footprint overlap so perpendicular walls across a bend never participate.
+        if let Some((origin, n_face)) = planar_face(&tris, &tri_av, self.eps) {
+            if let Some(found) = self.locate_planar_opposite(&tris, origin, n_face, reach, far, face_normal) {
+                return Ok(found);
+            }
+        } else if let Some(found) = self.locate_curved_opposite(&tris, &tri_av, lo, hi, reach, far, face_normal) {
+            return Ok(found);
+        }
+
+        // 3. Thin side/end face meeting the shell along edges (or single nodes) at distance <= eps.
+        if !on_nodes.is_empty() {
+            let edges: Vec<(u32, u32)> = self
+                .mesh
+                .edges()
+                .into_iter()
+                .filter(|e| on_nodes.contains_key(&e[0]) && on_nodes.contains_key(&e[1]))
+                .map(|e| (e[0], e[1]))
+                .collect();
+            let nodes: Vec<u32> = on_nodes.keys().copied().collect();
+            return Ok(FaceNodes { nodes, tris: Vec::new(), edges, normal: face_normal, node_normals: on_nodes });
+        }
+
+        Err(WorkerError::invalid_hint(
+            Some(owner),
+            format!("face '{label}' does not touch the shell (no shell node within the wall thickness of it)"),
+            "Pick a face on the shell surface, an edge face of the wall, or the skin across the wall from it.",
+        ))
+    }
+
+    /// Match a planar opposite-skin CAD face by orientation alignment, signed wall depth along
+    /// `−n_face`, and exact 2D projected polygon overlap against the CAD face's triangles.
+    fn locate_planar_opposite(
+        &self,
+        tris: &[[[f64; 3]; 3]],
+        origin: [f64; 3],
+        n_face: [f64; 3],
+        reach: f64,
+        far: f64,
+        face_normal: [f64; 3],
+    ) -> Option<FaceNodes> {
+        let (u_ax, v_ax) = plane_basis(n_face);
+        let proj2 = |p: [f64; 3]| {
+            let d = sub(p, origin);
+            [dot(d, u_ax), dot(d, v_ax)]
         };
-        let n = vec3_norm(normal);
-        Ok(FaceNodes {
-            nodes: nodes.into_iter().collect(),
-            tris: face_tris,
-            edges,
-            normal: if n > 0.0 { scale(normal, 1.0 / n) } else { [0.0; 3] },
-            node_normals,
-        })
+        struct CadTri2d {
+            verts: [[f64; 2]; 3],
+            lo: [f64; 2],
+            hi: [f64; 2],
+        }
+        struct PlanarCandidate {
+            tri: usize,
+            depth: f64,
+            area: f64,
+            bary: [f64; 3],
+        }
+        let mut cad_2d: Vec<CadTri2d> = Vec::with_capacity(tris.len());
+        let mut face_lo = [f64::INFINITY; 2];
+        let mut face_hi = [f64::NEG_INFINITY; 2];
+        for &[a, b, c] in tris {
+            let mut q = [proj2(a), proj2(b), proj2(c)];
+            let s2 = cross2(sub2(q[1], q[0]), sub2(q[2], q[0]));
+            if s2.abs() <= 0.0 || !s2.is_finite() {
+                continue;
+            }
+            if s2 < 0.0 {
+                q.swap(1, 2);
+            }
+            let q_lo = [q[0][0].min(q[1][0]).min(q[2][0]), q[0][1].min(q[1][1]).min(q[2][1])];
+            let q_hi = [q[0][0].max(q[1][0]).max(q[2][0]), q[0][1].max(q[1][1]).max(q[2][1])];
+            for k in 0..2 {
+                face_lo[k] = face_lo[k].min(q_lo[k]);
+                face_hi[k] = face_hi[k].max(q_hi[k]);
+            }
+            cad_2d.push(CadTri2d { verts: q, lo: q_lo, hi: q_hi });
+        }
+        if cad_2d.is_empty() {
+            return None;
+        }
+
+        let mut candidates: Vec<PlanarCandidate> = Vec::new();
+        let mut buf_a: Vec<[f64; 2]> = Vec::with_capacity(8);
+        let mut buf_b: Vec<[f64; 2]> = Vec::with_capacity(8);
+        for (k, &t) in self.mesh.tris.iter().enumerate() {
+            let corners = self.mesh.corners(t);
+            let av = area_vector(corners[0], corners[1], corners[2]);
+            let Some(n_tri) = unit_vec(av) else { continue };
+            if dot(n_tri, n_face).abs() < FACING_COS_MIN {
+                continue;
+            }
+            // Signed depth behind the CAD face (along −n_face, into the solid wall).
+            let hs = corners.map(|p| dot(sub(origin, p), n_face));
+            let h_mean = (hs[0] + hs[1] + hs[2]) / 3.0;
+            if !(h_mean > self.eps && hs.iter().all(|&h| h >= -self.eps && h <= far)) {
+                continue;
+            }
+            let t2 = corners.map(proj2);
+            let t_lo = [t2[0][0].min(t2[1][0]).min(t2[2][0]), t2[0][1].min(t2[1][1]).min(t2[2][1])];
+            let t_hi = [t2[0][0].max(t2[1][0]).max(t2[2][0]), t2[0][1].max(t2[1][1]).max(t2[2][1])];
+            if t_hi[0] < face_lo[0] || t_lo[0] > face_hi[0] || t_hi[1] < face_lo[1] || t_lo[1] > face_hi[1] {
+                continue;
+            }
+            let t2_area = 0.5 * cross2(sub2(t2[1], t2[0]), sub2(t2[2], t2[0])).abs();
+            if !(t2_area > 0.0 && t2_area.is_finite()) {
+                continue;
+            }
+            let mut ov_area = 0.0;
+            let mut mom_u = 0.0;
+            let mut mom_v = 0.0;
+            for cad in &cad_2d {
+                if t_hi[0] < cad.lo[0] || t_lo[0] > cad.hi[0] || t_hi[1] < cad.lo[1] || t_lo[1] > cad.hi[1] {
+                    continue;
+                }
+                let q = cad.verts;
+                buf_a.clear();
+                buf_a.extend_from_slice(&t2);
+                clip_half_plane(&buf_a, q[0], q[1], &mut buf_b);
+                clip_half_plane(&buf_b, q[1], q[2], &mut buf_a);
+                clip_half_plane(&buf_a, q[2], q[0], &mut buf_b);
+                if let Some((a_clip, c_clip)) = polygon_area_centroid(&buf_b) {
+                    ov_area += a_clip;
+                    mom_u += a_clip * c_clip[0];
+                    mom_v += a_clip * c_clip[1];
+                }
+            }
+            if ov_area > OVERLAP_AREA_FRAC * t2_area {
+                let c_ov = [mom_u / ov_area, mom_v / ov_area];
+                if let Some(bary) = barycentric_2d(c_ov, t2) {
+                    candidates.push(PlanarCandidate { tri: k, depth: h_mean, area: ov_area, bary });
+                }
+            }
+        }
+        let h_min = candidates.iter().map(|c| c.depth).fold(f64::INFINITY, f64::min);
+        if !h_min.is_finite() || h_min > reach {
+            return None;
+        }
+        let max_h = FACING_SPREAD * h_min + self.eps;
+        let mut face_tris: Vec<FaceTri> = Vec::new();
+        let mut corner_nodes: BTreeSet<u32> = BTreeSet::new();
+        for c in candidates {
+            if c.depth > max_h {
+                continue;
+            }
+            face_tris.push(FaceTri { tri: c.tri, corner_areas: [c.area * c.bary[0], c.area * c.bary[1], c.area * c.bary[2]], outward: n_face });
+            if let Some(&t) = self.mesh.tris.get(c.tri) {
+                corner_nodes.extend(t);
+            }
+        }
+        if face_tris.is_empty() {
+            return None;
+        }
+        // Supported nodes on a planar opposite skin: only nodes whose orthogonal projection onto
+        // the CAD face plane lands inside the CAD face footprint (within `eps`), preventing
+        // straddling triangles from clamping nodes outside the physical face. If a tiny patch
+        // contains no mesh vertex at all, fall back to the overlapping triangles' corners.
+        let strict_nodes: Vec<u32> = corner_nodes
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let p = self.mesh.point(i);
+                let p_proj = add(p, scale(n_face, dot(sub(origin, p), n_face)));
+                tris.iter().any(|[a, b, c]| point_triangle_distance(p_proj, *a, *b, *c) <= self.eps)
+            })
+            .collect();
+        let nodes = if strict_nodes.is_empty() { corner_nodes.into_iter().collect() } else { strict_nodes };
+        let node_normals: BTreeMap<u32, [f64; 3]> = nodes.iter().map(|&i| (i, n_face)).collect();
+        Some(FaceNodes { nodes, tris: face_tris, edges: Vec::new(), normal: face_normal, node_normals })
+    }
+
+    /// Match a curved (non-planar) opposite-skin CAD face by local orientation alignment and
+    /// normal-ray projection from the shell triangle centroids onto the CAD face.
+    #[allow(clippy::too_many_arguments)]
+    fn locate_curved_opposite(
+        &self,
+        tris: &[[[f64; 3]; 3]],
+        tri_av: &[[f64; 3]],
+        lo: [f64; 3],
+        hi: [f64; 3],
+        reach: f64,
+        far: f64,
+        face_normal: [f64; 3],
+    ) -> Option<FaceNodes> {
+        struct CurvedCandidate {
+            tri: usize,
+            dist: f64,
+            area: f64,
+            outward: [f64; 3],
+            local: [f64; 3],
+        }
+        let near_box = |p: [f64; 3]| (0..3).all(|k| p[k] >= lo[k] - far && p[k] <= hi[k] + far);
+        let mut candidates: Vec<CurvedCandidate> = Vec::new();
+        let mut ds: Vec<f64> = Vec::with_capacity(tris.len());
+        for (k, &t) in self.mesh.tris.iter().enumerate() {
+            let [a, b, c] = self.mesh.corners(t);
+            let av = area_vector(a, b, c);
+            let area = vec3_norm(av);
+            let Some(n_tri) = unit_vec(av) else { continue };
+            let c_t = scale(add(add(a, b), c), 1.0 / 3.0);
+            if !near_box(c_t) {
+                continue;
+            }
+            ds.clear();
+            let mut d_t = f64::INFINITY;
+            let mut q_t = c_t;
+            for &[pa, pb, pc] in tris {
+                let q = point_triangle_closest(c_t, pa, pb, pc);
+                let d = dist(c_t, q);
+                if d < d_t {
+                    d_t = d;
+                    q_t = q;
+                }
+                ds.push(d);
+            }
+            if !(d_t > self.eps && d_t <= far) {
+                continue;
+            }
+            let local = ds.iter().zip(tri_av).filter(|(di, _)| **di <= d_t + self.eps).fold([0.0; 3], |acc, (_, v)| add(acc, *v));
+            let Some(n_local) = unit_vec(local) else { continue };
+            let align = dot(n_tri, n_local);
+            if align.abs() < FACING_COS_MIN {
+                continue;
+            }
+            let v = sub(c_t, q_t);
+            let v_len = vec3_norm(v);
+            // Must lie behind the CAD face (along −n_local) and project along its normal rather
+            // than spilling sideways past its boundary.
+            if !(v_len > self.eps && -dot(v, n_local) >= FACING_COS_MIN * v_len) {
+                continue;
+            }
+            let side = if align < 0.0 { -1.0 } else { 1.0 };
+            candidates.push(CurvedCandidate { tri: k, dist: d_t, area, outward: scale(n_tri, side), local });
+        }
+        let d_min = candidates.iter().map(|c| c.dist).fold(f64::INFINITY, f64::min);
+        if !d_min.is_finite() || d_min > reach {
+            return None;
+        }
+        let max_d = FACING_SPREAD * d_min + self.eps;
+        let mut face_tris: Vec<FaceTri> = Vec::new();
+        let mut nodes_set: BTreeSet<u32> = BTreeSet::new();
+        let mut node_normals: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
+        for c in candidates {
+            if c.dist > max_d {
+                continue;
+            }
+            face_tris.push(FaceTri { tri: c.tri, corner_areas: [c.area / 3.0; 3], outward: c.outward });
+            if let Some(&t) = self.mesh.tris.get(c.tri) {
+                for i in t {
+                    nodes_set.insert(i);
+                    let slot = node_normals.entry(i).or_insert([0.0; 3]);
+                    *slot = add(*slot, c.local);
+                }
+            }
+        }
+        if face_tris.is_empty() {
+            return None;
+        }
+        Some(FaceNodes { nodes: nodes_set.into_iter().collect(), tris: face_tris, edges: Vec::new(), normal: face_normal, node_normals })
     }
 }
 
-/// Consistent nodal forces of a uniform pressure `pressure_pa` on CAD face `on` (positive pushes
-/// into the part, against the face's outward normal), added to `forces`. Each shell triangle on
-/// the face carries `−p · s · A⃗` for its own area vector `A⃗` (a third to each corner), with
-/// `s = ±1` from the face's local outward direction at its corners, so a skin across the wall
-/// pushes the other way and a closed tube's pressure sums to zero. A thin side face meeting the
-/// shell along a line carries `−p · t · L · n` per shell edge, `n` the side face's local outward
-/// normal. Returns `false` (and adds nothing) when the face meets the shell at single nodes only.
-fn pressure_forces(mesh: &ShellMesh, on: &FaceNodes, pressure_pa: f64, thickness: f64, forces: &mut BTreeMap<u32, [f64; 3]>) -> bool {
-    let mut push = |i: u32, f: [f64; 3]| {
-        let slot = forces.entry(i).or_insert([0.0; 3]);
-        *slot = add(*slot, f);
-    };
+fn add_nodal(map: &mut BTreeMap<u32, [f64; 3]>, node: u32, v: [f64; 3]) {
+    let slot = map.entry(node).or_insert([0.0; 3]);
+    *slot = add(*slot, v);
+}
+
+/// Consistent nodal forces (and, for an offset shell's end face, statically equivalent transfer
+/// moments) of a uniform pressure `pressure_pa` on CAD face `on` (positive pushes into the part,
+/// against the face's outward normal). Each covered shell triangle carries `−p · wᵢ · n_out` at
+/// corner `i` (where `wᵢ` integrates the linear shape function over the covered region, `A/3` for
+/// a wholly covered triangle). A thin side face meeting the shell along a line carries
+/// `−p · t · L · n` per shell edge, transferred from the physical wall mid-surface
+/// (`r = eccentricity · n_shell`, with `eccentricity = −offset · t`) to the reference-surface
+/// nodes with nodal moment `r × F`. Returns `false` (and adds nothing) when the face meets the
+/// shell at single nodes only.
+#[allow(clippy::too_many_arguments)]
+fn pressure_forces(
+    mesh: &ShellMesh,
+    on: &FaceNodes,
+    pressure_pa: f64,
+    thickness: f64,
+    eccentricity: f64,
+    edge_normals: &BTreeMap<(u32, u32), [f64; 3]>,
+    forces: &mut BTreeMap<u32, [f64; 3]>,
+    moments: &mut BTreeMap<u32, [f64; 3]>,
+    gross_force_n: &mut f64,
+) -> bool {
     if !on.tris.is_empty() {
-        for &k in &on.tris {
-            let Some(&t) = mesh.tris.get(k) else { continue };
-            let [a, b, c] = mesh.corners(t);
-            let av = area_vector(a, b, c);
-            let local = t.iter().fold([0.0; 3], |acc, &i| add(acc, on.local_normal(i)));
-            let side = if dot(av, local) < 0.0 { -1.0 } else { 1.0 };
-            let f = scale(av, -pressure_pa * side / 3.0);
-            for i in t {
-                push(i, f);
+        for ft in &on.tris {
+            let Some(&t) = mesh.tris.get(ft.tri) else { continue };
+            for (i, w) in t.into_iter().zip(ft.corner_areas) {
+                let f = scale(ft.outward, -pressure_pa * w);
+                add_nodal(forces, i, f);
+                *gross_force_n += vec3_norm(f);
             }
         }
     } else if !on.edges.is_empty() {
         for &(a, b) in &on.edges {
             let len = mesh.edge_len(a, b);
             let local = add(on.local_normal(a), on.local_normal(b));
-            let n = vec3_norm(local);
-            let dir = if n > 0.0 { scale(local, 1.0 / n) } else { on.normal };
+            let dir = unit_vec(local).unwrap_or(on.normal);
             let f = scale(dir, -pressure_pa * thickness * len / 2.0);
-            push(a, f);
-            push(b, f);
+            add_nodal(forces, a, f);
+            add_nodal(forces, b, f);
+            *gross_force_n += 2.0 * vec3_norm(f);
+            if eccentricity != 0.0
+                && let Some(&n_shell) = edge_normals.get(&edge_key(a, b))
+            {
+                let m = cross(scale(n_shell, eccentricity), f);
+                add_nodal(moments, a, m);
+                add_nodal(moments, b, m);
+            }
         }
     } else {
         return false;
@@ -632,13 +1099,11 @@ fn shares(mesh: &ShellMesh, on: &FaceNodes) -> BTreeMap<u32, f64> {
     let mut w: BTreeMap<u32, f64> = BTreeMap::new();
     let mut total = 0.0;
     if !on.tris.is_empty() {
-        for &k in &on.tris {
-            let Some(&t) = mesh.tris.get(k) else { continue };
-            let [a, b, c] = mesh.corners(t);
-            let area = vec3_norm(area_vector(a, b, c));
-            total += area;
-            for i in t {
-                *w.entry(i).or_default() += area / 3.0;
+        for ft in &on.tris {
+            let Some(&t) = mesh.tris.get(ft.tri) else { continue };
+            for (i, a) in t.into_iter().zip(ft.corner_areas) {
+                total += a;
+                *w.entry(i).or_default() += a;
             }
         }
     } else if !on.edges.is_empty() {
@@ -724,6 +1189,12 @@ struct ShellModel {
     model: Model,
     warnings: Vec<String>,
     mesh_elapsed_ms: u64,
+    /// Per-node applied forces from surface/edge loads (gravity is added during equilibrium check).
+    nodal_forces: BTreeMap<u32, [f64; 3]>,
+    /// Per-node applied moments from offset end-face transfers (gravity moments added separately).
+    nodal_moments: BTreeMap<u32, [f64; 3]>,
+    /// Sum of nodal force magnitudes from applied surface/edge loads prior to cancellation.
+    gross_load_force_n: f64,
 }
 
 fn build_model(job: &WireJob, sh: &WireShellSection, progress: ProgressSink<'_>) -> Result<ShellModel, WorkerError> {
@@ -867,9 +1338,17 @@ fn build_model(job: &WireJob, sh: &WireShellSection, progress: ProgressSink<'_>)
         model.set_boundary_condition_active(step.0, bc_name, true)?;
     }
 
-    // Loads, as consistent nodal forces (a modal study has none).
+    // Loads, as consistent nodal forces and offset transfer moments (a modal study has none).
     let mut nodal_forces: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
+    let mut nodal_moments: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
+    let mut gross_load_force_n = 0.0;
     if !is_modal {
+        // FieldCraft's shell section puts the mid-surface at `e = −offset · t` along the element
+        // normal from the reference-surface nodes (`ShellSection::new`). Full-thickness end-face
+        // loads act along that physical mid-surface, so transferring them to the reference nodes
+        // adds the statically equivalent moment `M_i = (e · n_shell) × F_i`.
+        let eccentricity = -sh.offset * sh.thickness_m;
+        let shell_normals = if eccentricity != 0.0 { mesh.edge_and_node_normals() } else { ShellNormals::default() };
         for (idx, l) in job.loads.iter().enumerate() {
             let name = l.name();
             match l {
@@ -884,27 +1363,82 @@ fn build_model(job: &WireJob, sh: &WireShellSection, progress: ProgressSink<'_>)
                     // One face group: the force spreads over all of its faces' shell measure.
                     let mut all = FaceNodes::default();
                     let mut seen: BTreeSet<u32> = BTreeSet::new();
-                    let mut tri_seen: BTreeSet<usize> = BTreeSet::new();
                     let mut edge_seen: BTreeSet<(u32, u32)> = BTreeSet::new();
                     for (_, on) in &faces {
                         seen.extend(on.nodes.iter().copied());
-                        tri_seen.extend(on.tris.iter().copied());
+                        all.tris.extend(on.tris.iter().copied());
                         edge_seen.extend(on.edges.iter().copied());
                     }
                     all.nodes = seen.into_iter().collect();
-                    all.tris = tri_seen.into_iter().collect();
                     if all.tris.is_empty() {
                         all.edges = edge_seen.into_iter().collect();
                     }
-                    let w = shares(&mesh, &all);
-                    for (i, s) in w {
-                        let f = nodal_forces.entry(i).or_insert([0.0; 3]);
-                        *f = add(*f, scale(*force_n, s));
+                    if !all.tris.is_empty() {
+                        // Surface load on a shell skin: acts directly on that skin (no end-face
+                        // mid-surface transfer moment).
+                        let w = shares(&mesh, &all);
+                        for (i, s) in w {
+                            let f = scale(*force_n, s);
+                            add_nodal(&mut nodal_forces, i, f);
+                            gross_load_force_n += vec3_norm(f);
+                        }
+                    } else if !all.edges.is_empty() {
+                        let total_len: f64 = all.edges.iter().map(|&(a, b)| mesh.edge_len(a, b)).sum();
+                        if total_len > 0.0 && total_len.is_finite() {
+                            for &(a, b) in &all.edges {
+                                let half_share = 0.5 * mesh.edge_len(a, b) / total_len;
+                                let f = scale(*force_n, half_share);
+                                add_nodal(&mut nodal_forces, a, f);
+                                add_nodal(&mut nodal_forces, b, f);
+                                gross_load_force_n += 2.0 * vec3_norm(f);
+                                if eccentricity != 0.0
+                                    && let Some(&n_shell) = shell_normals.edges.get(&edge_key(a, b))
+                                {
+                                    let m = cross(scale(n_shell, eccentricity), f);
+                                    add_nodal(&mut nodal_moments, a, m);
+                                    add_nodal(&mut nodal_moments, b, m);
+                                }
+                            }
+                        } else {
+                            let w = shares(&mesh, &all);
+                            for (i, s) in w {
+                                let f = scale(*force_n, s);
+                                add_nodal(&mut nodal_forces, i, f);
+                                gross_load_force_n += vec3_norm(f);
+                                if eccentricity != 0.0
+                                    && let Some(&n_shell) = shell_normals.nodes.get(i as usize)
+                                {
+                                    add_nodal(&mut nodal_moments, i, cross(scale(n_shell, eccentricity), f));
+                                }
+                            }
+                        }
+                    } else {
+                        let w = shares(&mesh, &all);
+                        for (i, s) in w {
+                            let f = scale(*force_n, s);
+                            add_nodal(&mut nodal_forces, i, f);
+                            gross_load_force_n += vec3_norm(f);
+                            if eccentricity != 0.0
+                                && let Some(&n_shell) = shell_normals.nodes.get(i as usize)
+                            {
+                                add_nodal(&mut nodal_moments, i, cross(scale(n_shell, eccentricity), f));
+                            }
+                        }
                     }
                 }
                 WireLoad::Pressure { pressure_pa, .. } => {
                     for (_, on) in nodes_of(name, &l.resolved_face_refs())? {
-                        if !pressure_forces(&mesh, &on, *pressure_pa, sh.thickness_m, &mut nodal_forces) {
+                        if !pressure_forces(
+                            &mesh,
+                            &on,
+                            *pressure_pa,
+                            sh.thickness_m,
+                            eccentricity,
+                            &shell_normals.edges,
+                            &mut nodal_forces,
+                            &mut nodal_moments,
+                            &mut gross_load_force_n,
+                        ) {
                             return Err(WorkerError::invalid_hint(
                                 Some(name),
                                 "the pressure's face meets the shell at single nodes only, so it has no area to act on",
@@ -916,18 +1450,30 @@ fn build_model(job: &WireJob, sh: &WireShellSection, progress: ProgressSink<'_>)
                 _ => return Err(WorkerError::invalid(Some(name), "this load does not act on a shell")),
             }
         }
-        for (&i, f) in &nodal_forces {
-            if f.iter().all(|c| *c == 0.0) {
+        let loaded_nodes: BTreeSet<u32> = nodal_forces.keys().chain(nodal_moments.keys()).copied().collect();
+        for i in loaded_nodes {
+            let f = nodal_forces.get(&i).copied().unwrap_or([0.0; 3]);
+            let m = nodal_moments.get(&i).copied().unwrap_or([0.0; 3]);
+            let has_f = f.iter().any(|c| *c != 0.0);
+            let has_m = m.iter().any(|c| *c != 0.0);
+            if !has_f && !has_m {
                 continue;
             }
             let set_name = format!("SHELL_LOAD_SET_{i}");
-            let load_name = format!("SHELL_LOAD_{i}");
             model.add_set(&set_name, Set { nodes: vec![label(i as usize)?], ..Set::default() })?;
-            model.add_load(&load_name, Load::Force { target: Target::Set(set_name), vector: *f, distribution: Distribution::Total })?;
-            model.set_load_active(step.0, &load_name, true)?;
+            if has_f {
+                let load_name = format!("SHELL_LOAD_{i}");
+                model.add_load(&load_name, Load::Force { target: Target::Set(set_name.clone()), vector: f, distribution: Distribution::Total })?;
+                model.set_load_active(step.0, &load_name, true)?;
+            }
+            if has_m {
+                let moment_name = format!("SHELL_MOMENT_{i}");
+                model.add_load(&moment_name, Load::Moment { target: Target::Set(set_name), vector: m, distribution: Distribution::Total })?;
+                model.set_load_active(step.0, &moment_name, true)?;
+            }
         }
     }
-    Ok(ShellModel { mesh, model, warnings, mesh_elapsed_ms })
+    Ok(ShellModel { mesh, model, warnings, mesh_elapsed_ms, nodal_forces, nodal_moments, gross_load_force_n })
 }
 
 /// The 1-based FieldCraft label of 0-based index `i`.
@@ -1000,6 +1546,10 @@ fn base_summary(
         drop_test: None,
         psd: None,
         cfd: None,
+        equilibrium_force_residual_n: None,
+        equilibrium_force_scale_n: None,
+        moment_equilibrium_error_rel: None,
+        moment_equilibrium_residual_n_m: None,
     }
 }
 
@@ -1084,8 +1634,122 @@ fn strain_energy(mesh: &ShellMesh, job: &WireJob, sh: &WireShellSection, u: &[[f
     Ok(if energy.is_finite() { energy } else { 0.0 })
 }
 
+/// Force and moment equilibrium diagnostics for a solved static shell study.
+struct ShellEquilibrium {
+    force_error_rel: f64,
+    force_residual_n: f64,
+    force_scale_n: f64,
+    moment_error_rel: f64,
+    moment_residual_n_m: f64,
+}
+
+/// Compute gross-scale force equilibrium and full 3D moment equilibrium about the mesh centroid,
+/// including nodal transfer moments, gravity body forces/moments and support reaction moments.
+#[allow(clippy::too_many_arguments)]
+fn shell_equilibrium(
+    mesh: &ShellMesh,
+    job: &WireJob,
+    sh: &WireShellSection,
+    nodal_forces: &BTreeMap<u32, [f64; 3]>,
+    nodal_moments: &BTreeMap<u32, [f64; 3]>,
+    gross_load_force_n: f64,
+    res: &fieldcraft_solver::StaticResult,
+    index: &BTreeMap<u32, usize>,
+) -> Result<ShellEquilibrium, WorkerError> {
+    let n = mesh.points.len();
+    let mut f_app: Vec<[f64; 3]> = vec![[0.0; 3]; n];
+    let mut m_app: Vec<[f64; 3]> = vec![[0.0; 3]; n];
+    for (&i, &f) in nodal_forces {
+        if let Some(slot) = f_app.get_mut(i as usize) {
+            *slot = add(*slot, f);
+        }
+    }
+    for (&i, &m) in nodal_moments {
+        if let Some(slot) = m_app.get_mut(i as usize) {
+            *slot = add(*slot, m);
+        }
+    }
+    let mut gross_app_f = gross_load_force_n;
+
+    // Add consistent gravity forces and moments (which include offset eccentricity moments).
+    let mut total_gravity_b = [0.0; 3];
+    let mut has_gravity = false;
+    if let Some(rho) = job.material.density_kg_m3 {
+        for l in &job.loads {
+            if let WireLoad::Gravity { acceleration_m_s2, .. } = l {
+                total_gravity_b = add(total_gravity_b, scale(*acceleration_m_s2, rho));
+                has_gravity = true;
+            }
+        }
+    }
+    if has_gravity && total_gravity_b.iter().any(|c| *c != 0.0) {
+        let elastic = Elastic::Isotropic { young: job.material.young_pa, poisson: job.material.poisson };
+        let section = fieldcraft_fem::shell::ShellSection::new(sh.thickness_m, sh.offset, &elastic)
+            .map_err(|e| WorkerError::Internal(format!("the shell section for the equilibrium check: {e}")))?;
+        for (k, &t) in mesh.tris.iter().enumerate() {
+            let element = |e| fieldcraft_solver::Error::element(u32::try_from(k + 1).unwrap_or(u32::MAX), e);
+            let bf = fieldcraft_fem::shell::Shell::new(ElementKind::Tri3, &mesh.corners(t), section)
+                .and_then(|s| s.body_force(total_gravity_b))
+                .map_err(element)?;
+            for (local, &node) in t.iter().enumerate() {
+                let base = 6 * local;
+                let fi = [bf.get(base).copied().unwrap_or(0.0), bf.get(base + 1).copied().unwrap_or(0.0), bf.get(base + 2).copied().unwrap_or(0.0)];
+                let mi =
+                    [bf.get(base + 3).copied().unwrap_or(0.0), bf.get(base + 4).copied().unwrap_or(0.0), bf.get(base + 5).copied().unwrap_or(0.0)];
+                gross_app_f += vec3_norm(fi);
+                if let Some(slot) = f_app.get_mut(node as usize) {
+                    *slot = add(*slot, fi);
+                }
+                if let Some(slot) = m_app.get_mut(node as usize) {
+                    *slot = add(*slot, mi);
+                }
+            }
+        }
+    }
+
+    let at = |i: usize| u32::try_from(i + 1).ok().and_then(|l| index.get(&l)).copied();
+    let r_f: Vec<[f64; 3]> = (0..n).map(|i| at(i).and_then(|k| res.reaction.get(k)).copied().unwrap_or_default()).collect();
+    let r_m: Vec<[f64; 3]> = (0..n).map(|i| at(i).and_then(|k| res.reaction_moment.get(k)).copied().unwrap_or_default()).collect();
+
+    let applied = res.applied_total;
+    let reaction = res.reaction_total;
+    let force_residual_n = vec3_norm(add(applied, reaction));
+    let gross_rxn_f: f64 = r_f.iter().map(|v| vec3_norm(*v)).sum();
+    let raw_force_scale = gross_app_f.max(gross_rxn_f).max(vec3_norm(applied)).max(vec3_norm(reaction));
+
+    let centroid = if n > 0 { scale(mesh.points.iter().fold([0.0; 3], |acc, p| add(acc, *p)), 1.0 / n as f64) } else { [0.0; 3] };
+    let char_len = bbox_diagonal(mesh.points.iter().copied());
+
+    let mut m_app_total = [0.0; 3];
+    let mut m_rxn_total = [0.0; 3];
+    let mut gross_app_m = 0.0;
+    let mut gross_rxn_m = 0.0;
+    for i in 0..n {
+        let p = mesh.points.get(i).copied().unwrap_or_default();
+        let d = sub(p, centroid);
+        let fi = f_app.get(i).copied().unwrap_or_default();
+        let mi = m_app.get(i).copied().unwrap_or_default();
+        let rfi = r_f.get(i).copied().unwrap_or_default();
+        let rmi = r_m.get(i).copied().unwrap_or_default();
+        let m_af = cross(d, fi);
+        let m_rf = cross(d, rfi);
+        m_app_total = add(m_app_total, add(m_af, mi));
+        m_rxn_total = add(m_rxn_total, add(m_rf, rmi));
+        gross_app_m += vec3_norm(m_af) + vec3_norm(mi);
+        gross_rxn_m += vec3_norm(m_rf) + vec3_norm(rmi);
+    }
+    let moment_residual_n_m = vec3_norm(add(m_app_total, m_rxn_total));
+    let raw_moment_scale = gross_app_m.max(gross_rxn_m).max(vec3_norm(m_app_total)).max(vec3_norm(m_rxn_total));
+
+    let force_scale_n = raw_force_scale.max(if char_len > 0.0 { raw_moment_scale / char_len } else { 0.0 });
+    let moment_scale_n_m = raw_moment_scale.max(raw_force_scale * char_len);
+    let force_error_rel = if force_scale_n > 0.0 { force_residual_n / force_scale_n } else { 0.0 };
+    let moment_error_rel = if moment_scale_n_m > 0.0 { moment_residual_n_m / moment_scale_n_m } else { 0.0 };
+    Ok(ShellEquilibrium { force_error_rel, force_residual_n, force_scale_n, moment_error_rel, moment_residual_n_m })
+}
+
 fn solve_static_shell(job: &WireJob, sh: &WireShellSection, built: ShellModel, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let ShellModel { mesh, model, mut warnings, mesh_elapsed_ms } = built;
+    let ShellModel { mesh, model, mut warnings, mesh_elapsed_ms, nodal_forces, nodal_moments, gross_load_force_n } = built;
     progress(WireStage::Solving, "Solving the shell", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
@@ -1104,9 +1768,7 @@ fn solve_static_shell(job: &WireJob, sh: &WireShellSection, built: ShellModel, p
     let max_von_mises_pa = skins.node_vm.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
     let applied = res.applied_total;
     let reaction = res.reaction_total;
-    let imbalance = vec3_norm(add(applied, reaction));
-    let applied_norm = vec3_norm(applied);
-    let equilibrium_error_rel = if applied_norm > 1e-12 { imbalance / applied_norm } else { imbalance };
+    let eq = shell_equilibrium(&mesh, job, sh, &nodal_forces, &nodal_moments, gross_load_force_n, &res, &index)?;
     let rot: Vec<[f64; 3]> = (0..n).map(|i| at(i).and_then(|k| res.rotation.get(k)).copied().unwrap_or_default()).collect();
     let strain_energy_j = strain_energy(&mesh, job, sh, &u, &rot)?;
 
@@ -1138,7 +1800,11 @@ fn solve_static_shell(job: &WireJob, sh: &WireShellSection, built: ShellModel, p
     summary.min_safety_factor = crate::body_safety_factor(job.material.yield_pa, max_von_mises_pa);
     summary.applied_force_n = applied;
     summary.reaction_force_n = reaction;
-    summary.equilibrium_error_rel = equilibrium_error_rel;
+    summary.equilibrium_error_rel = eq.force_error_rel;
+    summary.equilibrium_force_residual_n = Some(eq.force_residual_n);
+    summary.equilibrium_force_scale_n = Some(eq.force_scale_n);
+    summary.moment_equilibrium_error_rel = Some(eq.moment_error_rel);
+    summary.moment_equilibrium_residual_n_m = Some(eq.moment_residual_n_m);
     summary.strain_energy_j = strain_energy_j;
     let surface_field = surface_field(job, &mesh, vec![frame]);
     Ok(SolveOutput { summary, surface_field, volume_vtu: None, volume_field: None })
@@ -1818,5 +2484,376 @@ mod tests {
             b.shell = Some(WireShellSection { face_names: vec![], thickness_m: 0.001, offset: 0.0 });
         }
         assert!(matches!(solve(&job), Err(WorkerError::InvalidInput { .. })));
+    }
+
+    // ------------------------------------------------------------ B8: offset end-face line of action
+
+    /// An axial tension or end pressure on the full end face `X_MAX` of a `100 × 20 × 1 mm` plate
+    /// must act through the wall's physical mid-surface regardless of `offset` (`0.0`, `+0.5`,
+    /// `−0.5`) or which skin carries the shell (`Z_MAX` or `Z_MIN`), producing uniform `50 MPa`
+    /// axial stress, `0.025 mm` axial extension, near-zero transverse bending and identical strain
+    /// energy. By contrast, a tangential force applied directly on the offset skin `Z_MAX` itself
+    /// intentionally produces eccentric bending.
+    #[test]
+    fn offset_end_face_loads_preserve_line_of_action() {
+        let (l, b, t) = PLATE;
+        let e_mod = 200e9;
+        let axial_force = 1000.0;
+        let expected_stress = axial_force / (b * t); // 50 MPa
+        let expected_ext = axial_force * l / (e_mod * b * t); // 0.025 mm
+        let expected_energy = 0.5 * axial_force * expected_ext; // 0.0125 J
+        let end_pressure = expected_stress; // 50 MPa compressive -> -1000 N
+
+        let base_plate = |shell_face: &str, offset: f64, load: WireLoad| {
+            let mut job = crate::oracles::job(
+                "offset-axial",
+                crate::build_box_geometry_mm(l * 1e3, b * 1e3, t * 1e3),
+                crate::oracles::mesh(0.005),
+                vec![crate::oracles::fixed("Clamp", &["X_MIN"])],
+                vec![load],
+            );
+            job.material = crate::steel_no_poisson();
+            job.shell = Some(WireShellSection { face_names: vec![shell_face.into()], thickness_m: t, offset });
+            job
+        };
+
+        let max_abs_disp_z = |out: &SolveOutput| -> f64 {
+            out.surface_field.field(0, "disp_z").expect("disp_z").values.iter().map(|v| f64::from(*v).abs()).fold(0.0, f64::max)
+        };
+
+        // Centered reference solution.
+        let centered = solve(&base_plate(
+            "Z_MAX",
+            0.0,
+            WireLoad::ForceOnFaces { name: "Pull".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], force_n: [axial_force, 0.0, 0.0] },
+        ))
+        .expect("centered tension solves");
+
+        for shell_face in ["Z_MAX", "Z_MIN"] {
+            for offset in [0.0, 0.5, -0.5] {
+                // 1. Axial tension (1,000 N ForceOnFaces on X_MAX).
+                let out = solve(&base_plate(
+                    shell_face,
+                    offset,
+                    WireLoad::ForceOnFaces {
+                        name: "Pull".into(),
+                        face_refs: Vec::new(),
+                        face_names: vec!["X_MAX".into()],
+                        force_n: [axial_force, 0.0, 0.0],
+                    },
+                ))
+                .expect("axial tension solves");
+                let ext = tip_mean(&out.surface_field, "disp_x").expect("tip disp_x");
+                let bend = max_abs_disp_z(&out);
+                assert!(
+                    (out.summary.max_von_mises_pa - expected_stress).abs() < 1e-6 * expected_stress,
+                    "{shell_face} offset={offset}: stress {} vs {expected_stress}",
+                    out.summary.max_von_mises_pa
+                );
+                assert!((ext - expected_ext).abs() < 1e-6 * expected_ext, "{shell_face} offset={offset}: ext {ext} vs {expected_ext}");
+                assert!(bend < 1e-6, "{shell_face} offset={offset}: spurious bending {bend}");
+                assert!(
+                    (out.summary.strain_energy_j - expected_energy).abs() < 1e-6 * expected_energy,
+                    "{shell_face} offset={offset}: energy {} vs {expected_energy}",
+                    out.summary.strain_energy_j
+                );
+                assert!(
+                    (out.summary.strain_energy_j - centered.summary.strain_energy_j).abs() < 1e-6 * centered.summary.strain_energy_j,
+                    "{shell_face} offset={offset}: energy differs from centered control"
+                );
+                assert!(out.summary.equilibrium_error_rel < 1e-9, "{shell_face} offset={offset}: force eq {}", out.summary.equilibrium_error_rel);
+                assert!(
+                    out.summary.moment_equilibrium_error_rel.unwrap() < 1e-9,
+                    "{shell_face} offset={offset}: moment eq {:?}",
+                    out.summary.moment_equilibrium_error_rel
+                );
+
+                // 2. End pressure (50 MPa Pressure on X_MAX -> -1,000 N axial compression).
+                let out = solve(&base_plate(
+                    shell_face,
+                    offset,
+                    WireLoad::Pressure { name: "EdgeP".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], pressure_pa: end_pressure },
+                ))
+                .expect("end pressure solves");
+                let ext = tip_mean(&out.surface_field, "disp_x").expect("tip disp_x");
+                let bend = max_abs_disp_z(&out);
+                assert!(
+                    (out.summary.applied_force_n[0] + axial_force).abs() < 1e-9,
+                    "{shell_face} offset={offset}: applied {:?}",
+                    out.summary.applied_force_n
+                );
+                assert!(
+                    (out.summary.max_von_mises_pa - expected_stress).abs() < 1e-6 * expected_stress,
+                    "{shell_face} offset={offset}: pressure stress {} vs {expected_stress}",
+                    out.summary.max_von_mises_pa
+                );
+                assert!(
+                    (ext + expected_ext).abs() < 1e-6 * expected_ext,
+                    "{shell_face} offset={offset}: pressure contraction {ext} vs -{expected_ext}"
+                );
+                assert!(bend < 1e-6, "{shell_face} offset={offset}: pressure spurious bending {bend}");
+                assert!(
+                    (out.summary.strain_energy_j - centered.summary.strain_energy_j).abs() < 1e-6 * centered.summary.strain_energy_j,
+                    "{shell_face} offset={offset}: pressure energy {} vs {}",
+                    out.summary.strain_energy_j,
+                    centered.summary.strain_energy_j
+                );
+                assert!(out.summary.equilibrium_error_rel < 1e-9);
+                assert!(out.summary.moment_equilibrium_error_rel.unwrap() < 1e-9);
+            }
+        }
+
+        // 3. Distinction check: an in-plane pull applied directly to the offset top skin `Z_MAX`
+        //    (not the end face `X_MAX`) is an intentionally eccentric surface traction and must
+        //    still bend the plate.
+        let skin_pull = solve(&base_plate(
+            "Z_MAX",
+            0.5,
+            WireLoad::ForceOnFaces {
+                name: "SkinShear".into(),
+                face_refs: Vec::new(),
+                face_names: vec!["Z_MAX".into()],
+                force_n: [axial_force, 0.0, 0.0],
+            },
+        ))
+        .expect("skin pull solves");
+        assert!(max_abs_disp_z(&skin_pull) > 1e-3, "eccentric skin traction must bend: {}", max_abs_disp_z(&skin_pull));
+        assert!(skin_pull.summary.equilibrium_error_rel < 1e-9);
+        assert!(skin_pull.summary.moment_equilibrium_error_rel.unwrap() < 1e-9);
+    }
+
+    // ------------------------------------------------------------ B9: L-bracket opposite-skin isolation
+
+    /// Exact L-bracket geometry matching `02-shell-lbracket-facelocator-leak`:
+    /// horizontal leg `[0, 50] × [0, 20] × [0, 2] mm` joined to vertical leg
+    /// `[0, 2] × [0, 20] × [2, 50] mm` (wall thickness `2 mm`), every face wound outward.
+    fn lbracket_geometry() -> WireGeometry {
+        let (lx, ly, lz, t) = (0.050, 0.020, 0.050, 0.002);
+        let mut g = WireGeometry {
+            positions_m: Vec::new(),
+            triangles: Vec::new(),
+            tri_face: Vec::new(),
+            faces: Vec::new(),
+            cad_volume_m3: None,
+            weld_distance_m: 1e-9,
+        };
+        let names = ["OUTER_BOTTOM", "OUTER_BACK", "INNER_FLOOR", "INNER_WALL", "TOP", "TIP", "SIDE_Y0", "SIDE_Y1"];
+        let id = |name: &str| names.iter().position(|x| *x == name).unwrap() as u32;
+        let mut add_quad = |face: &str, p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3], out: [f64; 3]| {
+            let fid = id(face);
+            for (a, b, c) in [(p0, p1, p2), (p0, p2, p3)] {
+                let (b, c) = if dot(area_vector(a, b, c), out) >= 0.0 { (b, c) } else { (c, b) };
+                let base = g.positions_m.len() as u32;
+                g.positions_m.extend([a, b, c]);
+                g.triangles.push([base, base + 1, base + 2]);
+                g.tri_face.push(fid);
+            }
+        };
+        add_quad("OUTER_BOTTOM", [0.0, 0.0, 0.0], [lx, 0.0, 0.0], [lx, ly, 0.0], [0.0, ly, 0.0], [0.0, 0.0, -1.0]);
+        add_quad("OUTER_BACK", [0.0, 0.0, 0.0], [0.0, ly, 0.0], [0.0, ly, lz], [0.0, 0.0, lz], [-1.0, 0.0, 0.0]);
+        add_quad("INNER_FLOOR", [t, 0.0, t], [lx, 0.0, t], [lx, ly, t], [t, ly, t], [0.0, 0.0, 1.0]);
+        add_quad("INNER_WALL", [t, 0.0, t], [t, ly, t], [t, ly, lz], [t, 0.0, lz], [1.0, 0.0, 0.0]);
+        add_quad("TOP", [0.0, 0.0, lz], [t, 0.0, lz], [t, ly, lz], [0.0, ly, lz], [0.0, 0.0, 1.0]);
+        add_quad("TIP", [lx, 0.0, 0.0], [lx, ly, 0.0], [lx, ly, t], [lx, 0.0, t], [1.0, 0.0, 0.0]);
+        add_quad("SIDE_Y0", [0.0, 0.0, 0.0], [lx, 0.0, 0.0], [lx, 0.0, t], [0.0, 0.0, t], [0.0, -1.0, 0.0]);
+        add_quad("SIDE_Y0", [0.0, 0.0, t], [t, 0.0, t], [t, 0.0, lz], [0.0, 0.0, lz], [0.0, -1.0, 0.0]);
+        add_quad("SIDE_Y1", [0.0, ly, 0.0], [lx, ly, 0.0], [lx, ly, t], [0.0, ly, t], [0.0, 1.0, 0.0]);
+        add_quad("SIDE_Y1", [0.0, ly, t], [t, ly, t], [t, ly, lz], [0.0, ly, lz], [0.0, 1.0, 0.0]);
+        g.faces = names
+            .iter()
+            .map(|n| fx_sim_wire::WireFace { persistent_name: (*n).into(), inferred: false, cad_area_m2: None, analytic: None })
+            .collect();
+        g
+    }
+
+    /// On an L-bracket with shell on its outer faces (`OUTER_BOTTOM`, `OUTER_BACK`), `1,000 Pa` on
+    /// the `48 × 20 mm` inner horizontal floor `INNER_FLOOR` must produce exactly `−0.960 N` in `z`
+    /// and zero lateral force (`|F_x| < 1e-9`, `|F_y| < 1e-9`) across coarse and fine meshes, with
+    /// zero vertical-wall triangles participating. Fixed supports on `INNER_FLOOR` vs `OUTER_BOTTOM`
+    /// stay strictly on the horizontal wall inside their respective footprints.
+    #[test]
+    fn lbracket_inner_face_pressure_and_supports_stay_on_horizontal_wall() {
+        let g = lbracket_geometry();
+        let thickness = 0.002;
+        let expected_fz = -1000.0 * 0.048 * 0.020; // -0.960 N
+
+        for target_size in [0.008, 0.004, 0.002, 0.001] {
+            let mut job = crate::oracles::job(
+                "lb-press",
+                g.clone(),
+                crate::oracles::mesh(target_size),
+                vec![crate::oracles::fixed("Top", &["TOP"])],
+                vec![WireLoad::Pressure {
+                    name: "FloorP".into(),
+                    face_refs: Vec::new(),
+                    face_names: vec!["INNER_FLOOR".into()],
+                    pressure_pa: 1000.0,
+                }],
+            );
+            job.material = crate::steel_no_poisson();
+            job.material.poisson = 0.3;
+            job.shell = Some(WireShellSection { face_names: vec!["OUTER_BOTTOM".into(), "OUTER_BACK".into()], thickness_m: thickness, offset: 0.5 });
+            let out = solve(&job).expect("L-bracket pressure solves");
+            let f = out.summary.applied_force_n;
+            assert!(f[0].abs() < 1e-9, "size={target_size}: lateral leak Fx={}", f[0]);
+            assert!(f[1].abs() < 1e-9, "size={target_size}: lateral leak Fy={}", f[1]);
+            assert!((f[2] - expected_fz).abs() < 1e-9, "size={target_size}: Fz={} vs {expected_fz}", f[2]);
+            assert!(out.summary.equilibrium_error_rel < 1e-6, "size={target_size}: force eq {}", out.summary.equilibrium_error_rel);
+            assert!(
+                out.summary.moment_equilibrium_error_rel.unwrap() < 1e-6,
+                "size={target_size}: moment eq {:?}",
+                out.summary.moment_equilibrium_error_rel
+            );
+        }
+
+        // Verify exact support node footprints for INNER_FLOOR vs OUTER_BOTTOM (at target_size = 1 mm).
+        let mut fix_job = crate::oracles::job(
+            "lb-fix",
+            g.clone(),
+            crate::oracles::mesh(0.001),
+            vec![crate::oracles::fixed("InnerFloor", &["INNER_FLOOR"])],
+            vec![WireLoad::ForceOnFaces { name: "Tip".into(), face_refs: Vec::new(), face_names: vec!["TOP".into()], force_n: [10.0, 0.0, 0.0] }],
+        );
+        fix_job.material = crate::steel_no_poisson();
+        fix_job.shell = Some(WireShellSection { face_names: vec!["OUTER_BOTTOM".into(), "OUTER_BACK".into()], thickness_m: thickness, offset: 0.0 });
+        let sh = validate_shell(&fix_job).expect("valid");
+        let built = build_model(&fix_job, sh, &mut no_progress()).expect("built");
+        let locator = FaceLocator { g: &fix_job.geometry, mesh: &built.mesh, thickness, eps: 1e-7 };
+
+        // INNER_FLOOR (fid = 2): only horizontal triangles (OUTER_BOTTOM, fid = 0) and only nodes
+        // on z = 0 inside x ∈ [2 mm, 50 mm] — zero vertical wall leakage and zero bend-corner leak.
+        let inner = locator.locate("InnerFloor", 2, "INNER_FLOOR").expect("inner located");
+        assert!(!inner.tris.is_empty() && !inner.nodes.is_empty());
+        for ft in &inner.tris {
+            assert_eq!(built.mesh.tri_face[ft.tri], 0, "vertical wall triangle leaked into INNER_FLOOR");
+        }
+        for &node in &inner.nodes {
+            let p = built.mesh.points[node as usize];
+            assert!(p[2].abs() < 1e-9, "vertical wall node {p:?} leaked into INNER_FLOOR support");
+            assert!(p[0] >= thickness - 1e-7, "horizontal node {p:?} outside INNER_FLOOR footprint");
+        }
+
+        // OUTER_BOTTOM (fid = 0): only horizontal triangles and all nodes on z = 0 (including bend line x = 0).
+        let outer = locator.locate("OuterFloor", 0, "OUTER_BOTTOM").expect("outer located");
+        assert!(!outer.tris.is_empty() && outer.nodes.len() > inner.nodes.len());
+        for ft in &outer.tris {
+            assert_eq!(built.mesh.tri_face[ft.tri], 0, "vertical wall triangle leaked into OUTER_BOTTOM");
+        }
+        for &node in &outer.nodes {
+            let p = built.mesh.points[node as usize];
+            assert!(p[2].abs() < 1e-9, "vertical wall node {p:?} leaked into OUTER_BOTTOM support");
+        }
+        assert!(outer.nodes.iter().any(|&i| built.mesh.points[i as usize][0].abs() < 1e-9), "OUTER_BOTTOM keeps bend-line nodes");
+
+        // Both support studies solve cleanly with balanced forces and moments.
+        let inner_out = solve(&fix_job).expect("lb-fix-inner solves");
+        assert!(inner_out.summary.equilibrium_error_rel < 1e-6);
+        assert!(inner_out.summary.moment_equilibrium_error_rel.unwrap() < 1e-6);
+        fix_job.constraints = vec![crate::oracles::fixed("OuterFloor", &["OUTER_BOTTOM"])];
+        let outer_out = solve(&fix_job).expect("lb-fix-outer solves");
+        assert!(outer_out.summary.equilibrium_error_rel < 1e-6);
+        assert!(outer_out.summary.moment_equilibrium_error_rel.unwrap() < 1e-6);
+    }
+
+    /// B9 pin: clamping the inner floor `INNER_FLOOR` (`x ∈ [2, 50] mm`, `z = 2 mm`) of the
+    /// L-bracket shelled on its outer skins holds exactly the floor shell nodes (`z = 0`) whose
+    /// projection lands in that footprint, `x ≥ 2 mm`: every one of them, no node of the vertical
+    /// wall (`x = 0`, `z > 0`) and no floor node between the bend and `x = 2 mm`. Before B9 the
+    /// support took every node within `1.1 ×` the wall thickness of the face, so it also clamped
+    /// wall nodes at `z ≈ 1.6` and `2.3 mm` and floor nodes at `x ≈ 1.6 mm`, which shortened the
+    /// wall's lever arm. With the exact set the free floor strip between the bend and the clamp
+    /// carries the whole root moment `M = F · H`, so its skin stress is the beam value
+    /// `6 M / (b t²) + F / (b t)` (ν = 0).
+    #[test]
+    fn lbracket_inner_floor_clamp_holds_exactly_the_floor_nodes_under_its_footprint() {
+        let (t, b, h, force) = (0.002, 0.020, 0.050, 10.0);
+        let mut job = crate::oracles::job(
+            "lb-fix-inner",
+            lbracket_geometry(),
+            crate::oracles::mesh(0.001),
+            vec![crate::oracles::fixed("InnerFloor", &["INNER_FLOOR"])],
+            vec![WireLoad::ForceOnFaces { name: "Tip".into(), face_refs: Vec::new(), face_names: vec!["TOP".into()], force_n: [force, 0.0, 0.0] }],
+        );
+        job.material = crate::steel_no_poisson();
+        job.shell = Some(WireShellSection { face_names: vec!["OUTER_BOTTOM".into(), "OUTER_BACK".into()], thickness_m: t, offset: 0.0 });
+        let sh = validate_shell(&job).expect("valid");
+        let built = build_model(&job, sh, &mut no_progress()).expect("built");
+        let eps = 1e-7;
+        let locator = FaceLocator { g: &job.geometry, mesh: &built.mesh, thickness: t, eps };
+        let held: BTreeSet<u32> = locator.locate("InnerFloor", 2, "INNER_FLOOR").expect("inner located").nodes.into_iter().collect();
+        let expected: BTreeSet<u32> =
+            (0u32..).zip(&built.mesh.points).filter(|(_, p)| p[2].abs() <= eps && p[0] >= t - eps).map(|(i, _)| i).collect();
+        assert_eq!(held, expected, "INNER_FLOOR must hold exactly the floor nodes with x >= 2 mm");
+        // The regular 1 mm mesh has node columns at multiples of 50/64 mm: the first held column is
+        // x = 2.34375 mm, and the free columns x = 0, 0.78125, 1.5625 mm stay free.
+        let min_x = held.iter().map(|&i| built.mesh.points[i as usize][0]).fold(f64::INFINITY, f64::min);
+        assert!((min_x - 0.002_343_75).abs() < 1e-9, "first held column at x = {min_x}");
+        assert!(built.mesh.points.iter().any(|p| p[2].abs() <= eps && (p[0] - 0.001_562_5).abs() < 1e-9), "free column x = 1.5625 mm exists");
+        assert!(built.mesh.points.iter().any(|p| p[0].abs() <= eps && (p[2] - 0.002_343_75).abs() < 1e-9), "wall node z = 2.34 mm exists");
+
+        let out = solve(&job).expect("lb-fix-inner solves");
+        let beam = 6.0 * force * h / (b * t * t) + force / (b * t);
+        let vm = out.summary.max_von_mises_pa;
+        assert!((vm - beam).abs() < 0.02 * beam, "peak {vm} Pa vs free-strip beam stress {beam} Pa");
+        assert!(out.summary.equilibrium_error_rel < 1e-6);
+    }
+
+    // ------------------------------------------------------------ B11: gross-scale and moment equilibrium
+
+    /// Cancelling opposing loads (zero net applied force) and uniform pressure around a closed tube
+    /// normalize force equilibrium by gross load scale rather than the vanishing net resultant,
+    /// and check 3D moment equilibrium separately (including offset end-load transfer moments and
+    /// gravity).
+    #[test]
+    fn shell_equilibrium_diagnostics_handle_canceling_loads_and_moments() {
+        let (l, b, t) = PLATE;
+        let mut job = crate::oracles::job(
+            "canceling-forces",
+            crate::build_box_geometry_mm(l * 1e3, b * 1e3, t * 1e3),
+            crate::oracles::mesh(0.005),
+            vec![crate::oracles::fixed("ClampY", &["Y_MIN"])],
+            vec![
+                WireLoad::ForceOnFaces {
+                    name: "PullRight".into(),
+                    face_refs: Vec::new(),
+                    face_names: vec!["X_MAX".into()],
+                    force_n: [1000.0, 0.0, 0.0],
+                },
+                WireLoad::ForceOnFaces {
+                    name: "PullLeft".into(),
+                    face_refs: Vec::new(),
+                    face_names: vec!["X_MIN".into()],
+                    force_n: [-1000.0, 0.0, 0.0],
+                },
+            ],
+        );
+        job.material = crate::steel_no_poisson();
+        job.shell = Some(WireShellSection { face_names: vec!["Z_MAX".into()], thickness_m: t, offset: 0.5 });
+        let out = solve(&job).expect("canceling loads solve");
+        assert!(vec3_norm(out.summary.applied_force_n) < 1e-9, "{:?}", out.summary.applied_force_n);
+        assert!(out.summary.equilibrium_force_scale_n.unwrap() >= 1999.0, "{:?}", out.summary.equilibrium_force_scale_n);
+        assert!(out.summary.equilibrium_force_residual_n.unwrap() < 1e-9, "{:?}", out.summary.equilibrium_force_residual_n);
+        assert!(out.summary.equilibrium_error_rel < 1e-9, "{}", out.summary.equilibrium_error_rel);
+        assert!(out.summary.moment_equilibrium_error_rel.unwrap() < 1e-9, "{:?}", out.summary.moment_equilibrium_error_rel);
+        assert!(out.summary.moment_equilibrium_residual_n_m.unwrap() < 1e-9, "{:?}", out.summary.moment_equilibrium_residual_n_m);
+
+        // Closed tube under uniform pressure: net force is zero, gross scale is p · 2π R H.
+        let p = 1000.0;
+        let tube = solve(&tube_shell_job(sector_geometry(TUBE_R, None, TUBE_H, std::f64::consts::TAU, TUBE_FACETS), &["OUTER"], p))
+            .expect("closed tube solves");
+        assert!(tube.summary.equilibrium_force_scale_n.unwrap() > 1.5, "{:?}", tube.summary.equilibrium_force_scale_n);
+        assert!(tube.summary.equilibrium_error_rel < 1e-9, "{}", tube.summary.equilibrium_error_rel);
+        assert!(tube.summary.moment_equilibrium_error_rel.unwrap() < 1e-9, "{:?}", tube.summary.moment_equilibrium_error_rel);
+
+        // Gravity combined with offset end-face tension balances both forces and moments.
+        let mut grav_job = cantilever_shell_job();
+        grav_job.shell = Some(WireShellSection { face_names: vec!["Z_MAX".into()], thickness_m: t, offset: 0.5 });
+        grav_job.loads = vec![
+            WireLoad::Gravity { name: "Weight".into(), acceleration_m_s2: [0.0, 0.0, -9.81] },
+            WireLoad::ForceOnFaces { name: "Pull".into(), face_refs: Vec::new(), face_names: vec!["X_MAX".into()], force_n: [1000.0, 0.0, 0.0] },
+        ];
+        let grav_out = solve(&grav_job).expect("gravity + offset tension solves");
+        assert!(grav_out.summary.equilibrium_error_rel < 1e-9);
+        assert!(grav_out.summary.moment_equilibrium_error_rel.unwrap() < 1e-9);
     }
 }

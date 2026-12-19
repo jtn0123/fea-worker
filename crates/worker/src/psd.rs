@@ -291,10 +291,20 @@ pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'
     );
     let volume_vtu = if job.export_volume_vtu {
         let mag_1 = per_mesh_node(n, &res.nodes, &res.displacement_mag_1sigma);
-        Some(vtu::fields_volume_vtu(
+        let component = |c: usize| disp_3.iter().map(|u| u[c]).collect::<Vec<f64>>();
+        let (dx, dy, dz) = (component(0), component(1), component(2));
+        Some(vtu::psd_volume_vtu(
             &qmesh,
             &disp_3,
-            &[("von_mises_3sigma_pa", &vm_3), ("disp_mag_3sigma_m", &mag_3), ("von_mises_1sigma_pa", &vm_1), ("disp_mag_1sigma_m", &mag_1)],
+            &[
+                (volume_field::VON_MISES, &vm_3),
+                (volume_field::DISP_MAG, &mag_3),
+                ("disp_x", &dx),
+                ("disp_y", &dy),
+                ("disp_z", &dz),
+                ("von_mises_1sigma_pa", &vm_1),
+                ("disp_mag_1sigma_m", &mag_1),
+            ],
             &layout.cell_body_ids(),
         )?)
     } else {
@@ -364,6 +374,10 @@ pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'
         drop_test: None,
         psd: Some(psd),
         cfd: None,
+        equilibrium_force_residual_n: None,
+        equilibrium_force_scale_n: None,
+        moment_equilibrium_error_rel: None,
+        moment_equilibrium_residual_n_m: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
 }

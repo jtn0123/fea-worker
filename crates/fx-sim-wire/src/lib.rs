@@ -13,9 +13,39 @@ use serde::{Deserialize, Serialize};
 /// stress metrics. v3 covers everything added since (assemblies, ties, contacts, fatigue, shells
 /// and the thermal, nonlinear, transient, harmonic, topology, drop-test, random-vibration and CFD
 /// analyses) and makes the worker refuse a job field it does not know (`deny_unknown_fields` on
-/// every job-side type) instead of dropping it. Bump this on every wire change; a request in any
-/// other version is refused with [`WireErrorCode::ProtocolMismatch`].
-pub const PROTOCOL_VERSION: u32 = 3;
+/// every job-side type) instead of dropping it. v4 adds capability advertisement on
+/// [`WireWorkerInfo`], explicit drop-test velocity mode and observed floor-contact speed,
+/// design-life and per-body fatigue reporting, net per-boundary thermal heat flows with
+/// negligible-flow balance indicators, and gross-scale / moment equilibrium diagnostics. Bump this
+/// on every wire change; a request in any other version is refused with
+/// [`WireErrorCode::ProtocolMismatch`].
+pub const PROTOCOL_VERSION: u32 = 4;
+
+/// Capability: CFD internal flow supports body-qualified inlet/outlet face references.
+pub const CAP_CFD_BODY_PORTS: &str = "cfd_body_ports";
+/// Capability: drop test honours explicit [`WireDropVelocityMode`] and reports observed floor contact.
+pub const CAP_DROP_VELOCITY_MODE: &str = "drop_velocity_mode";
+/// Capability: fatigue `min_fatigue_sf` is evaluated at `design_cycles` with proportional load scaling.
+pub const CAP_FATIGUE_DESIGN_LIFE_SF: &str = "fatigue_design_life_sf";
+/// Capability: fatigue evaluates per-body material limits and populates `body_results`.
+pub const CAP_FATIGUE_PER_BODY: &str = "fatigue_per_body";
+/// Capability: offset shell end loads preserve the physical line of action via balancing moments.
+pub const CAP_SHELL_OFFSET_END_LOAD: &str = "shell_offset_end_load";
+/// Capability: thermal summary reports net per-boundary heat transfers and negligible-flow balance.
+pub const CAP_THERMAL_BOUNDARY_HEAT: &str = "thermal_boundary_heat";
+/// Capability: volume VTU / FXVF exports align field names, units and component counts with surface exports.
+pub const CAP_VOLUME_ALIGNED_FIELDS: &str = "volume_aligned_fields";
+
+/// Capabilities advertised by the current protocol v4 worker/app pair.
+pub const WORKER_CAPABILITIES: &[&str] = &[
+    CAP_CFD_BODY_PORTS,
+    CAP_DROP_VELOCITY_MODE,
+    CAP_FATIGUE_DESIGN_LIFE_SF,
+    CAP_FATIGUE_PER_BODY,
+    CAP_SHELL_OFFSET_END_LOAD,
+    CAP_THERMAL_BOUNDARY_HEAT,
+    CAP_VOLUME_ALIGNED_FIELDS,
+];
 
 /// Pinned FieldCraft numerical-crate revision the worker is built against.
 pub const FIELDCRAFT_REV: &str = "cd61ee70";
@@ -201,12 +231,21 @@ pub enum WireAnalysisType {
     },
     /// Explicit dynamics drop test / impact onto a rigid floor plane (Phase 5B).
     DropTest {
-        /// Drop height in metres (used when `initial_velocity_m_s` is all zeros; default `1.0`).
+        /// Free-fall height above the floor in metres (implies downward fall speed `sqrt(2 g h)`
+        /// along `-floor_normal` when `velocity_mode == AddToDropHeight`; ignored when
+        /// `velocity_mode == ReplaceDropHeight`; default `1.0`).
         #[serde(default = "default_drop_height_m")]
         drop_height_m: f64,
-        /// Optional explicit initial velocity vector [vx, vy, vz] m/s (overrides `drop_height_m` when non-zero).
+        /// Explicit initial velocity vector `[vx, vy, vz]` in m/s (added to the drop-height fall
+        /// velocity when `velocity_mode == AddToDropHeight`; replaces `drop_height_m` directly
+        /// when `velocity_mode == ReplaceDropHeight`).
         #[serde(default)]
         initial_velocity_m_s: [f64; 3],
+        /// How `initial_velocity_m_s` combines with `drop_height_m`: `AddToDropHeight` (default)
+        /// adds `initial_velocity_m_s` to the drop-height fall velocity; `ReplaceDropHeight`
+        /// replaces `drop_height_m` with `initial_velocity_m_s` directly.
+        #[serde(default)]
+        velocity_mode: WireDropVelocityMode,
         /// Outward unit normal of the rigid floor pointing toward the dropped body (default `[0.0, 0.0, 1.0]`).
         #[serde(default = "default_floor_normal")]
         floor_normal: [f64; 3],
@@ -312,6 +351,17 @@ pub enum WireAnalysisType {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         outlet_face_refs: Vec<WireFaceRef>,
     },
+}
+
+/// How `initial_velocity_m_s` combines with `drop_height_m` in [`WireAnalysisType::DropTest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireDropVelocityMode {
+    /// Add `initial_velocity_m_s` to the drop-height fall velocity `-sqrt(2 g h) * floor_normal`.
+    #[default]
+    AddToDropHeight,
+    /// Replace `drop_height_m` with `initial_velocity_m_s` directly (`drop_height_m` is ignored).
+    ReplaceDropHeight,
 }
 
 /// Mirror symmetry plane axis through the part bounding-box center (Phase 6 polish).
@@ -1131,12 +1181,26 @@ pub struct WireWorkerInfo {
     pub worker_version: String,
     pub worker_git_rev: String,
     pub fieldcraft_rev: String,
+    /// Named solver/wire capabilities advertised by this worker build (protocol v4+; empty for
+    /// older worker declarations).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl WireWorkerInfo {
     /// Stable key for result caches: any change of protocol, worker or solver invalidates them.
     pub fn cache_fingerprint(&self) -> String {
         format!("p{}:{}:{}:{}", self.protocol_version, self.worker_version, self.worker_git_rev, self.fieldcraft_rev)
+    }
+
+    /// Whether this worker advertises the named capability.
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
+
+    /// Capabilities from `required` that this worker does not advertise.
+    pub fn missing_capabilities<'a>(&self, required: &[&'a str]) -> Vec<&'a str> {
+        required.iter().copied().filter(|cap| !self.has_capability(cap)).collect()
     }
 }
 
@@ -1215,6 +1279,8 @@ pub struct WireResultSummary {
     pub min_safety_factor: Option<f64>,
     pub applied_force_n: [f64; 3],
     pub reaction_force_n: [f64; 3],
+    /// Relative force equilibrium error normalized by gross load scale
+    /// ([`Self::equilibrium_force_scale_n`]), or `0.0` when the load scale is zero.
     pub equilibrium_error_rel: f64,
     pub strain_energy_j: f64,
     pub mesh_elapsed_ms: u64,
@@ -1281,6 +1347,18 @@ pub struct WireResultSummary {
     /// CFD airflow and conjugate heat transfer summary (Phase 5A).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cfd: Option<WireCfdSummary>,
+    /// Absolute resultant force residual `|F_applied + F_reaction|` in N (protocol v4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium_force_residual_n: Option<f64>,
+    /// Gross force scale used to normalize [`Self::equilibrium_error_rel`] in N (protocol v4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium_force_scale_n: Option<f64>,
+    /// Relative moment equilibrium error `|M_applied + M_reaction| / M_scale` (protocol v4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_equilibrium_error_rel: Option<f64>,
+    /// Absolute resultant moment residual `|M_applied + M_reaction|` in N·m (protocol v4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_equilibrium_residual_n_m: Option<f64>,
 }
 
 /// One streamline of a CFD study, traced through the final velocity field (Phase 5A).
@@ -1406,6 +1484,9 @@ pub struct WireDropHistoryPoint {
 /// Results of an explicit dynamics drop test (Phase 5B).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireDropSummary {
+    /// Launch or impact speed magnitude in m/s (kept for backward compatibility; see
+    /// [`Self::launch_speed_m_s`], [`Self::observed_impact_speed_m_s`] and
+    /// [`Self::floor_contact_detected`] for unambiguous release vs contact speeds).
     pub impact_velocity_m_s: f64,
     pub duration_s: f64,
     pub increments: u64,
@@ -1417,6 +1498,16 @@ pub struct WireDropSummary {
     pub energy_balance_rel: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<WireDropHistoryPoint>,
+    /// Initial velocity magnitude at release / impact-start in m/s (protocol v4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_speed_m_s: Option<f64>,
+    /// Observed speed magnitude at first actual floor contact in m/s (`Some(v)` only when floor
+    /// contact occurred; `None` when no contact occurred during the simulated interval).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_impact_speed_m_s: Option<f64>,
+    /// `true` when actual floor contact occurred during the simulated interval.
+    #[serde(default)]
+    pub floor_contact_detected: bool,
 }
 
 /// Results of a base-excited random vibration (PSD) study (Phase 5B).
@@ -1520,6 +1611,27 @@ pub struct WireFatigueConfig {
     pub mean_stress: WireMeanStressCorrection,
 }
 
+/// Per-body fatigue (S–N) result summary for multi-body assemblies (evaluated using each body's
+/// own material properties before aggregating assembly minimums).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireFatigueBodySummary {
+    pub body_name: String,
+    pub max_von_mises_pa: f64,
+    pub max_stress_amplitude_pa: f64,
+    pub min_cycles: f64,
+    pub max_damage: f64,
+    /// Fatigue safety factor for this body evaluated at `design_cycles` under proportional
+    /// load-cycle scaling.
+    pub min_safety_factor: f64,
+    /// Separate infinite-life endurance safety factor for this body, when computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endurance_safety_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uts_pa: Option<f64>,
+}
+
 /// Fatigue results block of [`WireResultSummary`] (Phase 5C).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireFatigueSummary {
@@ -1532,11 +1644,20 @@ pub struct WireFatigueSummary {
     /// Largest Miner damage `design_cycles / life` (`0` for an infinite life, whatever the
     /// design life).
     pub max_damage: f64,
-    /// Smallest fatigue safety factor `S_e / σ_eq`.
+    /// Smallest fatigue safety factor evaluated at `design_cycles` under proportional load-cycle
+    /// scaling (`min_fatigue_sf >= 1.0` iff `min_life_cycles >= design_cycles` and
+    /// `max_damage <= 1.0`; kept separate from [`Self::endurance_safety_factor`]).
     pub min_fatigue_sf: f64,
     pub design_cycles: f64,
     /// True when every node is below the endurance limit.
     pub infinite_life: bool,
+    /// Separate infinite-life endurance margin (protocol v4+; kept distinct from design-life
+    /// [`Self::min_fatigue_sf`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endurance_safety_factor: Option<f64>,
+    /// Per-body fatigue results evaluated with each body's own material properties (protocol v4+).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_results: Vec<WireFatigueBodySummary>,
 }
 
 /// Thin-wall shell idealization (Phase 5C): the named faces (one skin or the mid-surface of each
@@ -1662,6 +1783,15 @@ pub struct WireNonlinearSummary {
     pub contacts: Vec<WireContactSummary>,
 }
 
+/// Net steady-state heat transfer across one named physical thermal boundary or source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireBoundaryHeatFlow {
+    pub name: String,
+    /// Net heat transfer in watts (positive = heat into the solid, negative = heat out of the
+    /// solid).
+    pub net_heat_w: f64,
+}
+
 /// Steady thermal results block of [`WireResultSummary`] (Phase 3D).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireThermalSummary {
@@ -1669,11 +1799,14 @@ pub struct WireThermalSummary {
     pub max_temperature_c: f64,
     /// Largest nodal heat-flux magnitude in W/m².
     pub max_heat_flux_w_m2: f64,
-    /// Total heat entering the part (flux, convection gain, generation, fixed temperatures) in W.
+    /// Net heat entering the solid across physical boundaries and volumetric sources in W (sum of
+    /// positive net per-boundary heat transfers, not raw canceling nodal reaction sums).
     pub total_heat_in_w: f64,
-    /// Total heat leaving the part in W.
+    /// Net heat leaving the solid across physical boundaries and volumetric sinks in W (sum of
+    /// magnitudes of negative net per-boundary heat transfers, not raw canceling nodal sums).
     pub total_heat_out_w: f64,
-    /// Relative steady heat imbalance `|applied + reaction| / max(|applied|, |reaction|)`.
+    /// Relative steady heat imbalance `|in - out| / max(in, out)` (`0.0` when
+    /// [`Self::heat_flow_negligible`] is `true`).
     pub heat_balance_error_rel: f64,
     /// The study's stress-free reference temperature of a thermal-stress solve (°C): the
     /// fallback for a body whose material sets no `reference_temp_c` of its own. The value each
@@ -1686,6 +1819,17 @@ pub struct WireThermalSummary {
     /// for every other study and from older workers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_reference_temps_c: Vec<f64>,
+    /// Absolute steady heat balance residual `|total_heat_in_w - total_heat_out_w|` in W
+    /// (protocol v4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heat_balance_abs_w: Option<f64>,
+    /// `true` when net heat flow is indistinguishable from zero (e.g. uniform-temperature body
+    /// with no sources), so relative heat imbalance should not be treated as a mesh warning.
+    #[serde(default)]
+    pub heat_flow_negligible: bool,
+    /// Net heat transfer per named physical thermal boundary / source (protocol v4+).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_heat_flows: Vec<WireBoundaryHeatFlow>,
 }
 
 /// One extracted natural mode of a modal analysis.

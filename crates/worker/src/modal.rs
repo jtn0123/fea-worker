@@ -170,6 +170,10 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
         drop_test: None,
         psd: None,
         cfd: None,
+        equilibrium_force_residual_n: None,
+        equilibrium_force_scale_n: None,
+        moment_equilibrium_error_rel: None,
+        moment_equilibrium_residual_n_m: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field: None })
 }

@@ -55,6 +55,7 @@ fn worker_info() -> WireWorkerInfo {
         worker_version: env!("CARGO_PKG_VERSION").to_string(),
         worker_git_rev: env!("FX_WORKER_GIT_REV").to_string(),
         fieldcraft_rev: FIELDCRAFT_REV.to_string(),
+        capabilities: fx_sim_wire::WORKER_CAPABILITIES.iter().map(|s| (*s).to_owned()).collect(),
     }
 }
 
@@ -98,6 +99,36 @@ fn to_analytic(s: WireAnalyticSurface) -> AnalyticSurface {
 
 fn vec3_norm(v: [f64; 3]) -> f64 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Bounding-box centroid and characteristic diagonal length (m) of `qmesh`.
+fn mesh_centroid_and_diag(qmesh: &QualityMesh) -> ([f64; 3], f64) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in &qmesh.points {
+        if p.iter().all(|c| c.is_finite()) {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+    }
+    if !lo[0].is_finite() || !hi[0].is_finite() {
+        return ([0.0; 3], 1.0);
+    }
+    let centroid = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
+    let diag = vec3_norm([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]);
+    let l_char = if diag.is_finite() && diag > 0.0 { diag } else { 1.0 };
+    (centroid, l_char)
+}
+
+/// Characteristic length (bounding-box diagonal in m) of `qmesh`, or `1.0` if degenerate.
+pub(crate) fn mesh_bbox_diag(qmesh: &QualityMesh) -> f64 {
+    mesh_centroid_and_diag(qmesh).1
 }
 
 /// Sanitize a human-readable display name into a valid FieldCraft identifier
@@ -695,12 +726,40 @@ impl SimBackend for FieldCraftBackend {
         if let Some(cfg) = &job.fatigue {
             if fatigue::applies(&job.analysis) {
                 fatigue::apply(job, cfg, &mut out)?;
+                append_fatigue_to_volume_vtu(job, cfg, &mut out)?;
             } else {
                 out.summary.warnings.push(format!("Fatigue settings do not act in a {} study and are ignored", analysis_name(&job.analysis)));
             }
         }
         Ok(out)
     }
+}
+
+/// Append the three fatigue point-data arrays (`fatigue_log_life_log10_n_`, `fatigue_damage`,
+/// `fatigue_sf` — matching the surface VTU export names in `export_vtu.rs`) to an ASCII solid
+/// volume VTU after fatigue post-processing runs, using `fatigue::volume_fatigue_arrays` so
+/// per-body materials and Soderberg withholding match the surface export identically.
+fn append_fatigue_to_volume_vtu(job: &WireJob, cfg: &fx_sim_wire::WireFatigueConfig, out: &mut SolveOutput) -> Result<(), WorkerError> {
+    if !job.export_volume_vtu {
+        return Ok(());
+    }
+    let Some(bytes) = out.volume_vtu.as_deref() else {
+        return Ok(());
+    };
+    let Ok(doc) = std::str::from_utf8(bytes) else {
+        return Ok(());
+    };
+    let Some(von_mises) = vtu::extract_point_scalar(doc, vtu::VTU_VON_MISES_AVG) else {
+        return Ok(());
+    };
+    let body_node_counts: Vec<usize> =
+        if job.bodies.len() > 1 { out.summary.body_summaries.iter().map(|b| b.node_count).collect() } else { Vec::new() };
+    let Some(arrays) = fatigue::volume_fatigue_arrays(job, cfg, &von_mises, &body_node_counts)? else {
+        return Ok(());
+    };
+    let updated = fatigue::append_fatigue_to_vtu(doc, &arrays)?;
+    out.volume_vtu = Some(updated.into_bytes());
+    Ok(())
 }
 
 impl FieldCraftBackend {
@@ -1113,49 +1172,15 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         Ok(out)
     };
 
-    // Apply constraints.
+    // Collect constraints, loads and ties before populating the model so thermal studies with
+    // bonded interfaces can resolve compatible prescribed temperatures across tied edges without
+    // duplicating Dirichlet constraints on secondary tie nodes (while still rejecting genuine
+    // temperature conflicts with a thermal-specific hint).
     let g: &WireGeometry = &asm.geometry;
+    let mut collected_constraints: Vec<(usize, &WireConstraint, BoundGroup)> = Vec::new();
     for (idx, c) in active_constraints(job).into_iter().enumerate() {
-        let name = c.name();
-        let group = collect(name, &c.resolved_face_refs(), &mut warnings)?;
-        let set_name = format!("BC_SET_{idx}");
-        let bc_name = format!("BC_{idx}_{}", sanitize_fc_name("C", name));
-        let bc_name = &bc_name[..bc_name.len().min(64)];
-        let target = Target::Set(set_name.clone());
-        let node_set = || Set { nodes: group.nodes.iter().copied().collect(), ..Set::default() };
-        let (set, bc) = match c {
-            WireConstraint::Fixed { .. } => {
-                (node_set(), BoundaryCondition::Displacement { target, values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] })
-            }
-            WireConstraint::Displacement { values_m, .. } => {
-                (node_set(), BoundaryCondition::Displacement { target, values: [values_m[0], values_m[1], values_m[2], None, None, None] })
-            }
-            // FieldCraft holds each node along the averaged normal of the set's element faces
-            // around it; the face-node list only satisfies the "set has nodes" check.
-            WireConstraint::Frictionless { .. } => (
-                Set { nodes: group.nodes.iter().copied().collect(), faces: group.faces.clone(), ..Set::default() },
-                BoundaryCondition::Frictionless { target },
-            ),
-            WireConstraint::Symmetry { normal, .. } => {
-                let n = supports::symmetry_normal(g, name, &group.fids, *normal)?;
-                let plane = fieldcraft_model::Symmetry::from_normal(n)
-                    .ok_or_else(|| WorkerError::invalid(Some(name), "the symmetry plane normal must be finite and not zero"))?;
-                (node_set(), BoundaryCondition::Symmetry { target, plane })
-            }
-            WireConstraint::Cylindrical { origin_m, axis, radial_m, axial_m, tangential_m, .. } => {
-                let (origin, axis) = supports::cylinder_axis(g, name, "cylindrical support", &group.fids, *origin_m, *axis)?;
-                (node_set(), BoundaryCondition::Cylindrical { target, origin, axis, radial: *radial_m, axial: *axial_m, tangential: *tangential_m })
-            }
-            // FieldCraft temperatures are in kelvin.
-            WireConstraint::Temperature { temperature_c, .. } => {
-                (node_set(), BoundaryCondition::Temperature { target, value: thermal::kelvin(*temperature_c) })
-            }
-        };
-        model.add_set(&set_name, set)?;
-        model.add_boundary_condition(bc_name, bc)?;
-        for step in step_names(c.is_thermal()) {
-            model.set_boundary_condition_active(step, bc_name, true)?;
-        }
+        let group = collect(c.name(), &c.resolved_face_refs(), &mut warnings)?;
+        collected_constraints.push((idx, c, group));
     }
 
     // Apply loads (a modal study has none: see `active_loads`; a buckling study's are its preload).
@@ -1238,13 +1263,76 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         }
     }
 
-    // Bond tied faces: FieldCraft's dual mortar tie makes every secondary node follow the main
-    // surface under it (static, modal and buckling steps alike).
-    let mut tie_names = Vec::with_capacity(job.ties.len());
+    // Collect ties.
+    let mut collected_ties: Vec<(usize, &fx_sim_wire::WireTie, BoundGroup, BoundGroup)> = Vec::with_capacity(job.ties.len());
     for (idx, tie) in job.ties.iter().enumerate() {
         let name = tie.name.as_str();
         let main = collect(name, &tie.main, &mut warnings)?;
         let secondary = collect(name, &tie.secondary, &mut warnings)?;
+        collected_ties.push((idx, tie, main, secondary));
+    }
+
+    // Resolve compatible prescribed temperatures crossing bonded thermal interfaces (and reject
+    // genuine temperature conflicts with a thermal-specific diagnostic).
+    if matches!(job.analysis, WireAnalysisType::Thermal | WireAnalysisType::ThermalStress { .. } | WireAnalysisType::TransientThermal { .. })
+        && !collected_ties.is_empty()
+    {
+        resolve_thermal_tie_bcs(&qmesh, &mut collected_constraints, &collected_ties)?;
+    }
+
+    // Apply constraints.
+    for (idx, c, group) in collected_constraints {
+        let name = c.name();
+        if matches!(c, WireConstraint::Temperature { .. }) && group.nodes.is_empty() {
+            // Every node of this temperature BC was a secondary tie node already held at the same
+            // temperature through the tie's main side.
+            continue;
+        }
+        let set_name = format!("BC_SET_{idx}");
+        let bc_name = format!("BC_{idx}_{}", sanitize_fc_name("C", name));
+        let bc_name = &bc_name[..bc_name.len().min(64)];
+        let target = Target::Set(set_name.clone());
+        let node_set = || Set { nodes: group.nodes.iter().copied().collect(), ..Set::default() };
+        let (set, bc) = match c {
+            WireConstraint::Fixed { .. } => {
+                (node_set(), BoundaryCondition::Displacement { target, values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] })
+            }
+            WireConstraint::Displacement { values_m, .. } => {
+                (node_set(), BoundaryCondition::Displacement { target, values: [values_m[0], values_m[1], values_m[2], None, None, None] })
+            }
+            // FieldCraft holds each node along the averaged normal of the set's element faces
+            // around it; the face-node list only satisfies the "set has nodes" check.
+            WireConstraint::Frictionless { .. } => (
+                Set { nodes: group.nodes.iter().copied().collect(), faces: group.faces.clone(), ..Set::default() },
+                BoundaryCondition::Frictionless { target },
+            ),
+            WireConstraint::Symmetry { normal, .. } => {
+                let n = supports::symmetry_normal(g, name, &group.fids, *normal)?;
+                let plane = fieldcraft_model::Symmetry::from_normal(n)
+                    .ok_or_else(|| WorkerError::invalid(Some(name), "the symmetry plane normal must be finite and not zero"))?;
+                (node_set(), BoundaryCondition::Symmetry { target, plane })
+            }
+            WireConstraint::Cylindrical { origin_m, axis, radial_m, axial_m, tangential_m, .. } => {
+                let (origin, axis) = supports::cylinder_axis(g, name, "cylindrical support", &group.fids, *origin_m, *axis)?;
+                (node_set(), BoundaryCondition::Cylindrical { target, origin, axis, radial: *radial_m, axial: *axial_m, tangential: *tangential_m })
+            }
+            // FieldCraft temperatures are in kelvin.
+            WireConstraint::Temperature { temperature_c, .. } => {
+                (node_set(), BoundaryCondition::Temperature { target, value: thermal::kelvin(*temperature_c) })
+            }
+        };
+        model.add_set(&set_name, set)?;
+        model.add_boundary_condition(bc_name, bc)?;
+        for step in step_names(c.is_thermal()) {
+            model.set_boundary_condition_active(step, bc_name, true)?;
+        }
+    }
+
+    // Bond tied faces: FieldCraft's dual mortar tie makes every secondary node follow the main
+    // surface under it (static, modal, buckling and thermal steps alike).
+    let mut tie_names = Vec::with_capacity(collected_ties.len());
+    for (idx, tie, main, secondary) in collected_ties {
+        let name = tie.name.as_str();
         let (main_set, secondary_set) = (format!("TIE_MAIN_{idx}"), format!("TIE_SEC_{idx}"));
         model.add_set(&main_set, Set { faces: main.faces, ..Set::default() })?;
         model.add_set(&secondary_set, Set { faces: secondary.faces, ..Set::default() })?;
@@ -1297,6 +1385,187 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
     })
 }
 
+/// One main-side triangular face of a tie for thermal BC compatibility checks.
+struct ThermalTieMainFace {
+    /// 1-based node labels of the face (`tri3` or `tri6`: `[c0, c1, c2, m01, m12, m20]`).
+    nodes: Vec<u32>,
+    corners: [[f64; 3]; 3],
+    reach: f64,
+    max_edge: f64,
+}
+
+/// For thermal studies with bonded ties, check every prescribed-temperature node on a tie's
+/// secondary surface against the projected main surface:
+/// - Compatible (`|T_sec − T_main| <= 1e-6 K` on all active supporting main nodes): drop the
+///   redundant Dirichlet constraint on the secondary node so mortar elimination does not fail on a
+///   duplicate Kelvin temperature constraint at crosspoints.
+/// - Conflicting (`|T_sec − T_main| > 1e-6 K`): reject immediately with a thermal-specific error
+///   and [`errors::THERMAL_TIE_PRESCRIBED_HINT`].
+/// - Unconstrained on the main side: keep the secondary node's prescribed temperature.
+fn resolve_thermal_tie_bcs(
+    qmesh: &QualityMesh,
+    constraints: &mut [(usize, &WireConstraint, BoundGroup)],
+    ties: &[(usize, &fx_sim_wire::WireTie, BoundGroup, BoundGroup)],
+) -> Result<(), WorkerError> {
+    const ACTIVE_EPS: f64 = 1e-6;
+    const TEMP_COMPAT_TOL_K: f64 = 1e-6;
+
+    // 1-based node label -> (prescribed temperature in kelvin, user BC name).
+    let mut prescribed: BTreeMap<u32, (f64, String)> = BTreeMap::new();
+    for (_, c, group) in constraints.iter() {
+        if let WireConstraint::Temperature { name, temperature_c, .. } = c {
+            let t_k = thermal::kelvin(*temperature_c);
+            for &node_label in &group.nodes {
+                prescribed.entry(node_label).or_insert_with(|| (t_k, name.clone()));
+            }
+        }
+    }
+    if prescribed.is_empty() {
+        return Ok(());
+    }
+
+    let kind_faces = qmesh.kind.faces();
+    let mut redundant: BTreeSet<u32> = BTreeSet::new();
+
+    for (_, tie, main_group, secondary_group) in ties {
+        let mut main_faces = Vec::with_capacity(main_group.faces.len());
+        for ef in &main_group.faces {
+            let Some(conn) = (ef.element as usize).checked_sub(1).and_then(|e| qmesh.elements.get(e)) else { continue };
+            let Some(slots) = (ef.face as usize).checked_sub(1).and_then(|f| kind_faces.get(f)) else { continue };
+            let mut nodes = Vec::with_capacity(slots.len());
+            let mut pts = Vec::with_capacity(slots.len());
+            let mut valid = true;
+            for &slot in *slots {
+                let Some(&n0) = conn.get(slot) else {
+                    valid = false;
+                    break;
+                };
+                let Some(&p) = qmesh.points.get(n0 as usize) else {
+                    valid = false;
+                    break;
+                };
+                nodes.push(n0 + 1);
+                pts.push(p);
+            }
+            if !valid || pts.len() < 3 || conn.len() < 4 {
+                continue;
+            }
+            let corners = [pts[0], pts[1], pts[2]];
+            let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+            let e01 = sub(corners[1], corners[0]);
+            let e02 = sub(corners[2], corners[0]);
+            let e12 = sub(corners[2], corners[1]);
+            let max_edge = vec3_norm(e01).max(vec3_norm(e02)).max(vec3_norm(e12));
+            let face_area = 0.5 * vec3_norm(vec3_cross(e01, e02));
+            let tet_vol = match (
+                qmesh.points.get(conn[0] as usize),
+                qmesh.points.get(conn[1] as usize),
+                qmesh.points.get(conn[2] as usize),
+                qmesh.points.get(conn[3] as usize),
+            ) {
+                (Some(&a), Some(&b), Some(&c), Some(&d)) => {
+                    let (u, v, w) = (sub(b, a), sub(c, a), sub(d, a));
+                    let det = u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0]);
+                    det.abs() / 6.0
+                }
+                _ => 0.0,
+            };
+            let thickness = if tet_vol > 0.0 && face_area > 0.0 { tet_vol / face_area } else { max_edge };
+            let reach = tie.position_tolerance_m.unwrap_or(0.5 * thickness);
+            main_faces.push(ThermalTieMainFace { nodes, corners, reach, max_edge });
+        }
+        if main_faces.is_empty() {
+            continue;
+        }
+        let boxes: Vec<fieldcraft_fem::contact::Aabb> = main_faces.iter().map(|f| fieldcraft_fem::contact::bounds(&f.corners, f.reach)).collect();
+        let grid = fieldcraft_fem::contact::Grid::new(&boxes, 4 * boxes.len() + 64);
+        let mut candidates = Vec::new();
+
+        for &s_label in &secondary_group.nodes {
+            let Some((t_sec_k, sec_bc_name)) = prescribed.get(&s_label) else { continue };
+            let Some(&p_s) = (s_label as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)) else { continue };
+            grid.candidates_in(&fieldcraft_fem::contact::bounds(&[p_s], 0.0), &mut candidates);
+
+            let mut best: Option<(&ThermalTieMainFace, fieldcraft_fem::contact::Projection)> = None;
+            for &c in &candidates {
+                let Some(mf) = main_faces.get(c as usize) else { continue };
+                if mf.nodes.contains(&s_label) {
+                    continue;
+                }
+                let Some(proj) = fieldcraft_fem::contact::closest_point(&mf.corners, p_s) else { continue };
+                let lateral_tol = 1e-4 * mf.max_edge.max(1e-6) + 1e-9;
+                if proj.gap.abs() > mf.reach || proj.lateral > lateral_tol {
+                    continue;
+                }
+                let better = best.as_ref().is_none_or(|(_, prev)| proj.distance < prev.distance);
+                if better {
+                    best = Some((mf, proj));
+                }
+            }
+
+            let Some((mf, proj)) = best else { continue };
+            let [l0, l1, l2] = [proj.weights[0], proj.weights[1], proj.weights[2]];
+            let (weights, active): (Vec<f64>, Vec<bool>) = if mf.nodes.len() == 6 {
+                (
+                    vec![l0 * (2.0 * l0 - 1.0), l1 * (2.0 * l1 - 1.0), l2 * (2.0 * l2 - 1.0), 4.0 * l0 * l1, 4.0 * l1 * l2, 4.0 * l2 * l0],
+                    vec![
+                        l0 > ACTIVE_EPS,
+                        l1 > ACTIVE_EPS,
+                        l2 > ACTIVE_EPS,
+                        l0 > ACTIVE_EPS && l1 > ACTIVE_EPS,
+                        l1 > ACTIVE_EPS && l2 > ACTIVE_EPS,
+                        l2 > ACTIVE_EPS && l0 > ACTIVE_EPS,
+                    ],
+                )
+            } else {
+                (vec![l0, l1, l2], vec![l0 > ACTIVE_EPS, l1 > ACTIVE_EPS, l2 > ACTIVE_EPS])
+            };
+
+            let mut all_prescribed = true;
+            let mut active_count = 0usize;
+            let mut t_main_k = 0.0;
+            for ((&node_label, &w), &is_active) in mf.nodes.iter().zip(&weights).zip(&active) {
+                if !is_active {
+                    continue;
+                }
+                active_count += 1;
+                if let Some(&(tk, _)) = prescribed.get(&node_label) {
+                    t_main_k += w * tk;
+                } else {
+                    all_prescribed = false;
+                    break;
+                }
+            }
+            if all_prescribed && active_count > 0 {
+                if (t_main_k - *t_sec_k).abs() <= TEMP_COMPAT_TOL_K {
+                    redundant.insert(s_label);
+                } else {
+                    return Err(WorkerError::invalid_hint(
+                        Some(&tie.name),
+                        format!(
+                            "tie '{}' connects conflicting prescribed temperatures ({:.2} °C from '{}' and {:.2} °C on the opposite side)",
+                            tie.name,
+                            thermal::celsius(*t_sec_k),
+                            sec_bc_name,
+                            thermal::celsius(t_main_k),
+                        ),
+                        errors::THERMAL_TIE_PRESCRIBED_HINT,
+                    ));
+                }
+            }
+        }
+    }
+
+    if !redundant.is_empty() {
+        for (_, c, group) in constraints.iter_mut() {
+            if matches!(c, WireConstraint::Temperature { .. }) {
+                group.nodes.retain(|n| !redundant.contains(n));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Solve a prepared static study and recover its stresses, surface field and summary.
 fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
     let Prepared { qmesh, model, warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
@@ -1310,9 +1579,219 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
     progress(WireStage::RecoveringStress, "Recovering stresses", 0.85);
     let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
     let (mut summary, surface_field) = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
+    apply_equilibrium_diagnostics(&mut summary, &model, STATIC_STEP, &qmesh, &layout, &res, 0.0);
     let volume_vtu = if job.export_volume_vtu { Some(vtu::volume_vtu(&qmesh, &res, &layout.cell_body_ids())?) } else { None };
     let volume_field = volume_field::from_static(&qmesh, &res, &[], &mut summary.warnings);
     Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
+}
+
+/// Compute exact gross-scale force equilibrium and centroidal moment equilibrium for a solved
+/// static or thermal-stress step, populating Protocol v4's equilibrium fields on `summary`.
+pub(crate) fn apply_equilibrium_diagnostics(
+    summary: &mut WireResultSummary,
+    model: &Model,
+    step_name: &str,
+    qmesh: &QualityMesh,
+    layout: &BodyLayout,
+    res: &fieldcraft_solver::StaticResult,
+    min_force_scale_n: f64,
+) {
+    let (centroid, l_char) = mesh_centroid_and_diag(qmesh);
+    let n = qmesh.points.len();
+    let mut f_applied = vec![[0.0_f64; 3]; n];
+    let add_node = |vec: &mut [[f64; 3]], label_1based: u32, force: [f64; 3]| {
+        if let Some(slot) = (label_1based as usize).checked_sub(1).and_then(|i| vec.get_mut(i)) {
+            for k in 0..3 {
+                if force[k].is_finite() {
+                    slot[k] += force[k];
+                }
+            }
+        }
+    };
+
+    if let (Ok(resolved), Some(step)) = (model.resolve(), model.step(step_name)) {
+        for load_name in &step.loads {
+            let Some(load) = model.load(load_name) else { continue };
+            match load {
+                Load::Force { .. }
+                | Load::Traction { .. }
+                | Load::HydrostaticPressure { .. }
+                | Load::BearingLoad { .. }
+                | Load::RemoteLoad { .. } => {
+                    for &(label, force) in resolved.nodal_loads.get(load_name).map(Vec::as_slice).unwrap_or_default() {
+                        add_node(&mut f_applied, label, force);
+                    }
+                }
+                Load::Pressure { set, magnitude } => {
+                    let faces = resolved.sets.get(set).map(|s| s.faces.as_slice()).unwrap_or_default();
+                    for fc in faces {
+                        let Some(labels) = model.face_nodes(*fc) else { continue };
+                        let mut xyz = Vec::with_capacity(labels.len());
+                        let mut ok = true;
+                        for &lbl in &labels {
+                            if let Some(&p) = (lbl as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)) {
+                                xyz.push(p);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        if let Ok(forces) = fieldcraft_fem::face::pressure(&xyz, *magnitude) {
+                            for (&lbl, force) in labels.iter().zip(forces) {
+                                add_node(&mut f_applied, lbl, force);
+                            }
+                        }
+                    }
+                }
+                Load::Gravity { acceleration, set } => {
+                    let chosen = set.as_ref().map(|s| resolved.sets.get(s).map(|r| r.elements.as_slice()).unwrap_or_default());
+                    for (e, conn) in qmesh.elements.iter().enumerate() {
+                        let label = (e + 1) as u32;
+                        if chosen.is_some_and(|c| c.binary_search(&label).is_err()) {
+                            continue;
+                        }
+                        let Some(rho) = layout.material_of_element(e).and_then(|m| m.density_kg_m3).filter(|d| d.is_finite() && *d > 0.0) else {
+                            continue;
+                        };
+                        let mut xyz = Vec::with_capacity(conn.len());
+                        let mut ok = true;
+                        for &ni in conn {
+                            if let Some(&p) = qmesh.points.get(ni as usize) {
+                                xyz.push(p);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        if let Ok(solid) = fieldcraft_fem::element::Solid::new(qmesh.kind, &xyz, fieldcraft_fem::element::Formulation::Full)
+                            && let Ok(forces) = solid.body_force(acceleration.map(|a| rho * a))
+                        {
+                            for (&ni, force) in conn.iter().zip(forces) {
+                                add_node(&mut f_applied, ni + 1, force);
+                            }
+                        }
+                    }
+                }
+                Load::Centrifugal { angular_velocity, point, axis, set } => {
+                    let chosen = set.as_ref().map(|s| resolved.sets.get(s).map(|r| r.elements.as_slice()).unwrap_or_default());
+                    for (e, conn) in qmesh.elements.iter().enumerate() {
+                        let label = (e + 1) as u32;
+                        if chosen.is_some_and(|c| c.binary_search(&label).is_err()) {
+                            continue;
+                        }
+                        let Some(rho) = layout.material_of_element(e).and_then(|m| m.density_kg_m3).filter(|d| d.is_finite() && *d > 0.0) else {
+                            continue;
+                        };
+                        let mut xyz = Vec::with_capacity(conn.len());
+                        let mut ok = true;
+                        for &ni in conn {
+                            if let Some(&p) = qmesh.points.get(ni as usize) {
+                                xyz.push(p);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        if let Ok(solid) = fieldcraft_fem::element::Solid::new(qmesh.kind, &xyz, fieldcraft_fem::element::Formulation::Full)
+                            && let Ok(forces) = solid.body_force_field(|x| {
+                                fieldcraft_model::centrifugal_acceleration(*angular_velocity, *point, *axis, x).map(|a| rho * a)
+                            })
+                        {
+                            for (&ni, force) in conn.iter().zip(forces) {
+                                add_node(&mut f_applied, ni + 1, force);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut nodal_applied_gross = 0.0_f64;
+    let mut applied_moment = [0.0_f64; 3];
+    let mut nodal_applied_moment_gross = 0.0_f64;
+    for (p, f) in qmesh.points.iter().zip(&f_applied) {
+        let fn_norm = vec3_norm(*f);
+        if fn_norm > 0.0 {
+            nodal_applied_gross += fn_norm;
+            let r = [p[0] - centroid[0], p[1] - centroid[1], p[2] - centroid[2]];
+            let m = vec3_cross(r, *f);
+            for k in 0..3 {
+                applied_moment[k] += m[k];
+            }
+            nodal_applied_moment_gross += vec3_norm(m);
+        }
+    }
+
+    let mut nodal_reaction_gross = 0.0_f64;
+    let mut reaction_moment = [0.0_f64; 3];
+    let mut nodal_reaction_moment_gross = 0.0_f64;
+    for (idx, &label) in res.nodes.iter().enumerate() {
+        let rf = res.reaction.get(idx).copied().unwrap_or_default();
+        let rm = res.reaction_moment.get(idx).copied().unwrap_or_default();
+        let rf_norm = vec3_norm(rf);
+        let rm_norm = vec3_norm(rm);
+        if rf_norm > 0.0 || rm_norm > 0.0 {
+            nodal_reaction_gross += rf_norm;
+            let p = (label as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)).copied().unwrap_or(centroid);
+            let arm = [p[0] - centroid[0], p[1] - centroid[1], p[2] - centroid[2]];
+            let cross_r = vec3_cross(arm, rf);
+            let m = [cross_r[0] + rm[0], cross_r[1] + rm[1], cross_r[2] + rm[2]];
+            for k in 0..3 {
+                reaction_moment[k] += m[k];
+            }
+            nodal_reaction_moment_gross += vec3_norm(m);
+        }
+    }
+    for rp in &res.reference_points {
+        let rf = [rp.reaction[0], rp.reaction[1], rp.reaction[2]];
+        let rm = [rp.reaction[3], rp.reaction[4], rp.reaction[5]];
+        nodal_reaction_gross += vec3_norm(rf);
+        let p = model.node(rp.label).map_or(centroid, |node| node.xyz);
+        let arm = [p[0] - centroid[0], p[1] - centroid[1], p[2] - centroid[2]];
+        let cross_r = vec3_cross(arm, rf);
+        let m = [cross_r[0] + rm[0], cross_r[1] + rm[1], cross_r[2] + rm[2]];
+        for k in 0..3 {
+            reaction_moment[k] += m[k];
+        }
+        nodal_reaction_moment_gross += vec3_norm(m);
+    }
+
+    let force_residual_n = vec3_norm([
+        res.applied_total[0] + res.reaction_total[0],
+        res.applied_total[1] + res.reaction_total[1],
+        res.applied_total[2] + res.reaction_total[2],
+    ]);
+    let moment_equiv_force = vec3_norm(applied_moment).max(vec3_norm(reaction_moment)) / l_char;
+    let force_scale_n = nodal_applied_gross
+        .max(nodal_reaction_gross)
+        .max(vec3_norm(res.applied_total))
+        .max(vec3_norm(res.reaction_total))
+        .max(moment_equiv_force)
+        .max(min_force_scale_n);
+    let force_err_rel = if force_scale_n > 1e-12 { force_residual_n / force_scale_n } else { 0.0 };
+
+    let moment_residual_n_m =
+        vec3_norm([applied_moment[0] + reaction_moment[0], applied_moment[1] + reaction_moment[1], applied_moment[2] + reaction_moment[2]]);
+    let raw_moment_scale = nodal_applied_moment_gross.max(nodal_reaction_moment_gross).max(vec3_norm(applied_moment)).max(vec3_norm(reaction_moment));
+    let moment_scale_n_m = (if raw_moment_scale > 1e-12 { raw_moment_scale } else { force_scale_n * l_char }).max(min_force_scale_n * l_char);
+    let moment_err_rel = if moment_scale_n_m > 1e-12 { moment_residual_n_m / moment_scale_n_m } else { 0.0 };
+
+    summary.equilibrium_error_rel = force_err_rel;
+    summary.equilibrium_force_residual_n = Some(force_residual_n);
+    summary.equilibrium_force_scale_n = Some(force_scale_n);
+    summary.moment_equilibrium_residual_n_m = Some(moment_residual_n_m);
+    summary.moment_equilibrium_error_rel = Some(moment_err_rel);
 }
 
 /// How long meshing and solving took, and how far the mesh volume is from the CAD volume.
@@ -1350,9 +1829,20 @@ fn static_results(
 
     let applied = res.applied_total;
     let reaction = res.reaction_total;
-    let imbalance = [applied[0] + reaction[0], applied[1] + reaction[1], applied[2] + reaction[2]];
-    let applied_norm = vec3_norm(applied);
-    let equilibrium_error_rel = if applied_norm > 1e-12 { vec3_norm(imbalance) / applied_norm } else { vec3_norm(imbalance) };
+    let force_residual_n = vec3_norm([applied[0] + reaction[0], applied[1] + reaction[1], applied[2] + reaction[2]]);
+    let l_char = mesh_bbox_diag(qmesh);
+    let reaction_gross: f64 = res.reaction.iter().map(|r| vec3_norm(*r)).filter(|v| v.is_finite()).sum();
+    let load_gross: f64 = active_loads(job)
+        .into_iter()
+        .map(|l| match l {
+            WireLoad::ForceOnFaces { force_n, .. } | WireLoad::BearingLoad { force_n, .. } => vec3_norm(*force_n),
+            WireLoad::RemoteLoad { force_n, moment_n_m, .. } => vec3_norm(*force_n) + vec3_norm(*moment_n_m) / l_char,
+            _ => 0.0,
+        })
+        .filter(|v| v.is_finite())
+        .sum();
+    let force_scale_n = vec3_norm(applied).max(vec3_norm(reaction)).max(reaction_gross).max(load_gross);
+    let equilibrium_error_rel = if force_scale_n > 1e-12 { force_residual_n / force_scale_n } else { 0.0 };
 
     // Approximate external work U = 0.5 * sum(F_ext . u) using reaction + applied work check:
     // For uniform end load / pressure, compute strain energy from nodal stress/displacement or
@@ -1425,6 +1915,10 @@ fn static_results(
         drop_test: None,
         psd: None,
         cfd: None,
+        equilibrium_force_residual_n: Some(force_residual_n),
+        equilibrium_force_scale_n: Some(force_scale_n),
+        moment_equilibrium_error_rel: None,
+        moment_equilibrium_residual_n_m: None,
     };
 
     (summary, surface_field)
@@ -2775,6 +3269,7 @@ fn version_command(args: &[String]) {
         println!("  git revision:      {}", info.worker_git_rev);
         println!("  FieldCraft:        {}", info.fieldcraft_rev);
         println!("  cache fingerprint: {}", info.cache_fingerprint());
+        println!("  capabilities:      {}", info.capabilities.join(", "));
     }
 }
 
@@ -3574,5 +4069,105 @@ mod tests {
         assert_eq!(o1.summary.max_displacement_m.to_bits(), o4.summary.max_displacement_m.to_bits(), "max displacement");
         assert_eq!(o1.summary.max_von_mises_pa.to_bits(), o4.summary.max_von_mises_pa.to_bits(), "max von Mises");
         assert_eq!(o1.surface_field.to_bytes().expect("encode 1t"), o4.surface_field.to_bytes().expect("encode 4t"), "surface field");
+    }
+
+    /// F1: worker advertises Protocol v4 and every capability in `WORKER_CAPABILITIES`, and JSON
+    /// output round-trips them cleanly.
+    #[test]
+    fn f1_worker_info_advertises_protocol_v4_capabilities() {
+        let info = worker_info();
+        assert_eq!(info.protocol_version, PROTOCOL_VERSION);
+        let expected: Vec<String> = fx_sim_wire::WORKER_CAPABILITIES.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(info.capabilities, expected);
+        assert!(info.missing_capabilities(fx_sim_wire::WORKER_CAPABILITIES).is_empty());
+        let json = serde_json::to_string(&info).expect("serialize worker info");
+        let back: WireWorkerInfo = serde_json::from_str(&json).expect("deserialize worker info");
+        assert_eq!(back, info);
+    }
+
+    /// B11: exact reproduction of `physics/03-pure-moment-equilibrium-blowup`: a 10 N·m pure
+    /// bending moment on a 100×10×10 mm bar (σ = 60 MPa) has near-zero net force, so force
+    /// equilibrium must normalize by a physical gross force scale rather than residual cancellation
+    /// noise, and moment equilibrium must balance independently.
+    #[test]
+    fn b11_pure_moment_has_well_scaled_force_and_moment_equilibrium() {
+        let mut job = oracles::job(
+            "b11-pure-moment",
+            build_box_geometry_mm(100.0, 10.0, 10.0),
+            oracles::mesh(0.004),
+            vec![oracles::fixed("Clamp", &["X_MIN"])],
+            vec![WireLoad::RemoteLoad {
+                name: "Moment".into(),
+                face_refs: Vec::new(),
+                face_names: vec!["X_MAX".into()],
+                point_m: None,
+                force_n: [0.0, 0.0, 0.0],
+                moment_n_m: [0.0, 10.0, 0.0],
+            }],
+        );
+        job.material = steel_no_poisson();
+        let (summary, _) = run(&job).0.expect("pure moment solves");
+        assert!((summary.max_von_mises_pa - 60e6).abs() / 60e6 < 1e-3, "von Mises {}", summary.max_von_mises_pa);
+        assert!(summary.equilibrium_error_rel < 1e-6, "force eq err {} (was 610.77!)", summary.equilibrium_error_rel);
+        let scale = summary.equilibrium_force_scale_n.expect("equilibrium_force_scale_n");
+        let residual = summary.equilibrium_force_residual_n.expect("equilibrium_force_residual_n");
+        assert!(scale > 50.0, "gross force scale should be physically large, got {scale}");
+        assert!(residual < 1e-4, "force residual {residual}");
+        let m_err = summary.moment_equilibrium_error_rel.expect("moment_equilibrium_error_rel");
+        let m_res = summary.moment_equilibrium_residual_n_m.expect("moment_equilibrium_residual_n_m");
+        assert!(m_err < 1e-6, "moment eq err {m_err}");
+        assert!(m_res < 1e-6, "moment residual {m_res}");
+    }
+
+    /// B11: opposing equal forces whose resultant cancels to zero still have a physical gross load
+    /// scale, and an ordinary single-force bar populates both force and moment equilibrium fields.
+    #[test]
+    fn b11_opposing_forces_and_single_force_bar_equilibrium() {
+        // Opposing equal forces (+500 N on Y_MAX and -500 N on Y_MIN): net applied force is 0 N.
+        let mut opposing = axial_bar_job();
+        opposing.job_id = "b11-opposing".into();
+        opposing.loads = vec![
+            WireLoad::ForceOnFaces { name: "PushTop".into(), face_refs: Vec::new(), face_names: vec!["Y_MAX".into()], force_n: [0.0, 500.0, 0.0] },
+            WireLoad::ForceOnFaces {
+                name: "PushBottom".into(),
+                face_refs: Vec::new(),
+                face_names: vec!["Y_MIN".into()],
+                force_n: [0.0, -500.0, 0.0],
+            },
+        ];
+        let (s_opp, _) = run(&opposing).0.expect("opposing forces solve");
+        assert!(vec3_norm(s_opp.applied_force_n) < 1e-6, "net applied should cancel: {:?}", s_opp.applied_force_n);
+        assert!(s_opp.equilibrium_error_rel < 1e-6, "opposing eq err {}", s_opp.equilibrium_error_rel);
+        assert!(s_opp.equilibrium_force_scale_n.is_some_and(|v| v > 999.0), "{:?}", s_opp.equilibrium_force_scale_n);
+        assert!(s_opp.moment_equilibrium_error_rel.is_some_and(|v| v < 1e-6), "{:?}", s_opp.moment_equilibrium_error_rel);
+
+        // Ordinary single-force bar.
+        let (s_bar, _) = run(&axial_bar_job()).0.expect("axial bar solves");
+        assert!(s_bar.equilibrium_error_rel < 1e-9, "bar eq err {}", s_bar.equilibrium_error_rel);
+        assert!(s_bar.equilibrium_force_scale_n.is_some_and(|v| v > 999.0), "{:?}", s_bar.equilibrium_force_scale_n);
+        assert!(s_bar.equilibrium_force_residual_n.is_some_and(|v| v < 1e-6), "{:?}", s_bar.equilibrium_force_residual_n);
+        assert!(s_bar.moment_equilibrium_error_rel.is_some_and(|v| v < 1e-9), "{:?}", s_bar.moment_equilibrium_error_rel);
+        assert!(s_bar.moment_equilibrium_residual_n_m.is_some_and(|v| v < 1e-6), "{:?}", s_bar.moment_equilibrium_residual_n_m);
+    }
+
+    /// E3: volume VTU for a fatigue study is augmented after fatigue post-processing and carries
+    /// `fatigue_log_life_log10_n_`, `fatigue_damage`, and `fatigue_sf` matching the surface VTU.
+    #[test]
+    fn e3_fatigue_volume_vtu_includes_aligned_fatigue_arrays() {
+        let mut job = fatigue::oracle_bar_job("e3-fatigue-vtu", 300e6, fatigue::oracle_config(-1.0, fx_sim_wire::WireMeanStressCorrection::Goodman));
+        job.export_volume_vtu = true;
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("fatigue bar solves");
+        let doc = String::from_utf8(out.volume_vtu.expect("volume VTU written")).expect("ASCII VTU");
+        assert_balanced_xml(&doc);
+        let nodes = out.summary.node_count;
+        for name in [vtu::VTU_FATIGUE_LOG_LIFE, vtu::VTU_FATIGUE_DAMAGE, vtu::VTU_FATIGUE_SF] {
+            let arr = vtu::extract_point_scalar(&doc, name).unwrap_or_else(|| panic!("missing `{name}` in volume VTU"));
+            assert_eq!(arr.len(), nodes, "`{name}` node count mismatch");
+            assert!(arr.iter().all(|v| v.is_finite()), "`{name}` has non-finite values");
+        }
+        let fat = out.summary.fatigue.as_ref().expect("fatigue summary");
+        let sf = vtu::extract_point_scalar(&doc, vtu::VTU_FATIGUE_SF).expect("fatigue_sf");
+        let min_vtu_sf = sf.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!((min_vtu_sf - fat.min_fatigue_sf).abs() < 1e-3, "volume min SF {min_vtu_sf} vs summary {}", fat.min_fatigue_sf);
     }
 }

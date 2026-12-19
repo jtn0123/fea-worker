@@ -6,8 +6,9 @@
 //! average-nodal-pressure tetrahedra, so the mesh is always linear (Tet4): a quadratic setting is
 //! ignored with a warning.
 //!
-//! - Every node starts with the drop velocity: the given `initial_velocity_m_s`, or else
-//!   `√(2 g₀ h)` toward the floor (`h` the drop height, `g₀ = 9.80665 m/s²`).
+//! - Every node starts with the drop velocity: by default (`AddToDropHeight`), `√(2 g₀ h)` toward
+//!   the floor (`h` the drop height, `g₀ = 9.80665 m/s²`) plus `initial_velocity_m_s`; in
+//!   `ReplaceDropHeight` mode, `initial_velocity_m_s` directly (`drop_height_m` is ignored).
 //! - The floor is a rigid wall perpendicular to the unit `floor_normal` `n`, `floor_offset_m`
 //!   below the lowest node (`min_i x_i · n`), acting on every node with Coulomb friction.
 //! - Gravity `−g₀ n` acts unless the study has its own gravity load; other mechanical loads act
@@ -39,7 +40,7 @@ use fieldcraft_explicit::{ExplicitResult, Frame, Limits as ExplicitLimits, solve
 use fieldcraft_model::{ExplicitDynamic, Friction, InitialVelocity, Load, Procedure, RigidWall, Set};
 use fx_sim_wire::{
     FIELD_PLASTIC_STRAIN, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireConstraint, WireDropHistoryPoint,
-    WireDropSummary, WireJob, WireLoad, WireMaterial, WireResultSummary, WireStage, WireSurfaceField, WireVolumeField,
+    WireDropSummary, WireDropVelocityMode, WireJob, WireLoad, WireMaterial, WireResultSummary, WireStage, WireSurfaceField, WireVolumeField,
 };
 
 use crate::assembly::Assembly;
@@ -104,6 +105,7 @@ pub const LINEAR_MESH_WARNING: &str = "The drop test meshes with linear tetrahed
 pub struct DropSettings {
     pub drop_height_m: f64,
     pub initial_velocity_m_s: [f64; 3],
+    pub velocity_mode: WireDropVelocityMode,
     pub floor_normal: [f64; 3],
     pub floor_offset_m: f64,
     pub floor_friction: f64,
@@ -120,6 +122,7 @@ impl DropSettings {
             WireAnalysisType::DropTest {
                 drop_height_m,
                 initial_velocity_m_s,
+                velocity_mode,
                 floor_normal,
                 floor_offset_m,
                 floor_friction,
@@ -130,6 +133,7 @@ impl DropSettings {
             } => Ok(DropSettings {
                 drop_height_m,
                 initial_velocity_m_s,
+                velocity_mode,
                 floor_normal,
                 floor_offset_m,
                 floor_friction,
@@ -148,14 +152,20 @@ impl DropSettings {
         (len.is_finite() && len > 0.0).then(|| self.floor_normal.map(|c| c / len))
     }
 
-    /// The velocity every node starts with: the given one when not zero, else `√(2 g₀ h)`
-    /// toward the floor.
+    /// The velocity every node starts with:
+    /// - [`WireDropVelocityMode::AddToDropHeight`]: `√(2 g₀ h)` toward the floor (`-floor_normal`)
+    ///   plus `initial_velocity_m_s`;
+    /// - [`WireDropVelocityMode::ReplaceDropHeight`]: `initial_velocity_m_s` directly
+    ///   (`drop_height_m` is ignored).
     pub fn initial_velocity(&self) -> [f64; 3] {
-        if vec3_norm(self.initial_velocity_m_s) > 0.0 {
-            return self.initial_velocity_m_s;
+        match self.velocity_mode {
+            WireDropVelocityMode::AddToDropHeight => {
+                let speed = (2.0 * G0 * self.drop_height_m.max(0.0)).sqrt();
+                let v_drop = self.unit_normal().map_or([0.0; 3], |n| n.map(|c| -speed * c));
+                std::array::from_fn(|k| v_drop[k] + self.initial_velocity_m_s[k])
+            }
+            WireDropVelocityMode::ReplaceDropHeight => self.initial_velocity_m_s,
         }
-        let speed = (2.0 * G0 * self.drop_height_m.max(0.0)).sqrt();
-        self.unit_normal().map_or([0.0; 3], |n| n.map(|c| -speed * c))
     }
 
     /// The explicit step without its floor and initial velocity (added once the mesh is known).
@@ -203,11 +213,21 @@ pub fn validate_drop_test_job(job: &WireJob, asm: &Assembly<'_>, s: &DropSetting
         ));
     }
     if vec3_norm(s.initial_velocity()) == 0.0 {
-        return Err(WorkerError::invalid_hint(
-            owner,
-            "the part starts at rest: the drop height and the initial velocity are both zero",
-            "Give a drop height (m) or an initial velocity toward the floor.",
-        ));
+        return match s.velocity_mode {
+            WireDropVelocityMode::ReplaceDropHeight => Err(WorkerError::invalid_hint(
+                owner,
+                "the part starts at rest: velocity_mode is replace_drop_height, so drop_height_m is ignored and initial_velocity_m_s is zero",
+                "Give a non-zero initial velocity, or use velocity_mode add_to_drop_height with a positive drop height.",
+            )),
+            WireDropVelocityMode::AddToDropHeight => {
+                let message = if s.drop_height_m == 0.0 && vec3_norm(s.initial_velocity_m_s) == 0.0 {
+                    "the part starts at rest: the drop height and the initial velocity are both zero"
+                } else {
+                    "the part starts at rest: the drop-height fall velocity and initial_velocity_m_s cancel to zero"
+                };
+                Err(WorkerError::invalid_hint(owner, message, "Give a drop height (m) or an initial velocity toward the floor."))
+            }
+        };
     }
     if !(s.floor_offset_m.is_finite() && (0.0..=MAX_DROP_HEIGHT_M).contains(&s.floor_offset_m)) {
         return Err(WorkerError::invalid(
@@ -412,7 +432,7 @@ pub fn solve_drop_test_job(
     let solve_elapsed_ms = solve_elapsed_ms + peak_start.elapsed().as_millis() as u64;
 
     progress(WireStage::RecoveringStress, "Recovering the impact frames", 0.85);
-    finish(job, &s, &qmesh, &layout, &res, impact, v0, gravity, warnings, (mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel))
+    finish(job, &s, &qmesh, &layout, &res, impact, v0, warnings, (mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel))
 }
 
 /// How an explicit run's progress snapshot reads: `Impact time 1.20 ms of 5.00 ms`, or in µs
@@ -624,6 +644,8 @@ struct ImpactPeak {
     peak_contact_force_n: f64,
     /// First and last time with a floor force (s), at step resolution.
     contact: Option<(f64, f64)>,
+    /// Observed center-of-mass speed immediately before first floor contact (m/s), when contact occurred.
+    observed_impact_speed_m_s: Option<f64>,
     /// Time between the pass's frames (s) and the smallest time step it took (s).
     spacing_s: f64,
     min_dt_s: f64,
@@ -631,6 +653,23 @@ struct ImpactPeak {
     /// impact pass (empty for a single-body study).
     body_peak_vm: Vec<f64>,
     body_peak_disp: Vec<f64>,
+}
+
+/// Observed center-of-mass speed magnitude `|momentum| / total_mass` immediately before the first
+/// history sample with a positive normal floor force (or at sample 0 when the body starts touching
+/// the floor). Returns `None` when no floor contact occurred in `history`.
+fn observed_contact_speed(history: &fieldcraft_explicit::History, total_mass: f64, n_unit: [f64; 3]) -> Option<f64> {
+    if !(total_mass.is_finite() && total_mass > 0.0) {
+        return None;
+    }
+    let first = history.constraint_force.iter().position(|f| {
+        let fn_n = f[0] * n_unit[0] + f[1] * n_unit[1] + f[2] * n_unit[2];
+        fn_n.is_finite() && fn_n > 0.0
+    })?;
+    let pre = first.saturating_sub(1);
+    let p = history.momentum.get(pre)?;
+    let speed = vec3_norm(*p) / total_mass;
+    speed.is_finite().then_some(speed)
 }
 
 fn max_preserving_nan(a: f64, b: f64) -> f64 {
@@ -836,12 +875,14 @@ fn impact_pass(
     });
     let at = frame.as_ref().and_then(|f| nearest_sample(&times, f.time));
     let min_dt_s = smallest_increment(&oh.increment, out.initial_increment);
+    let observed_impact_speed_m_s = observed_contact_speed(oh, out.total_mass, n_unit);
     Ok(Some(ImpactPeak {
         frame,
         contact_force_n: at.and_then(|k| contact.get(k)).copied().unwrap_or(0.0),
         energies: at.and_then(|k| oh.energies.get(k)).copied().unwrap_or_default(),
         peak_contact_force_n,
         contact: contact_span,
+        observed_impact_speed_m_s,
         spacing_s: spacing,
         min_dt_s,
         body_peak_vm,
@@ -859,7 +900,6 @@ fn finish(
     res: &ExplicitResult,
     impact: Option<ImpactPeak>,
     v0: [f64; 3],
-    gravity: [f64; 3],
     mut warnings: Vec<String>,
     timing: (u64, u64, Option<f64>),
 ) -> Result<SolveOutput, WorkerError> {
@@ -877,10 +917,22 @@ fn finish(
     let sampled_contact_force_n = contact.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
     // The impact pass covers every floor contact of the run (to past the last one), at every step.
     let peak_contact_force_n = impact.as_ref().map_or(sampled_contact_force_n, |p| p.peak_contact_force_n);
-    if peak_contact_force_n == 0.0 {
-        warnings.push("The part did not reach the floor within the simulated duration; lengthen the duration or lower the floor clearance".into());
+    let floor_contact_detected = peak_contact_force_n > 0.0;
+    if !floor_contact_detected {
+        warnings.push(
+            "No floor contact occurred during the simulated interval: the part did not reach the floor; lengthen the duration, lower the floor \
+clearance, or direct the initial velocity toward the floor"
+                .into(),
+        );
     }
     let mass = res.total_mass;
+    let launch_speed_m_s = Some(vec3_norm(v0));
+    let observed_impact_speed_m_s = if floor_contact_detected {
+        impact.as_ref().and_then(|p| p.observed_impact_speed_m_s).or_else(|| observed_contact_speed(h, mass, n_unit)).or(launch_speed_m_s)
+    } else {
+        None
+    };
+    let impact_velocity_m_s = observed_impact_speed_m_s.unwrap_or(0.0);
     let peak_deceleration_g = if mass > 0.0 { peak_contact_force_n / (mass * G0) } else { 0.0 };
     let min_dt_s = smallest_increment(&h.increment, res.initial_increment);
     let min_dt_s = impact.as_ref().map_or(min_dt_s, |p| p.min_dt_s.min(min_dt_s));
@@ -961,10 +1013,6 @@ peak needs a coarser mesh",
         warnings.extend(point_contact_warning(c.touching, nonlinear::fieldcraft_plastic(&job.analysis, struck).is_some()));
     }
 
-    // Clearance fallen under the gravity toward the floor before the impact.
-    let toward = -(gravity[0] * n_unit[0] + gravity[1] * n_unit[1] + gravity[2] * n_unit[2]);
-    let impact_velocity_m_s = (vec3_norm(v0).powi(2) + 2.0 * toward.max(0.0) * s.floor_offset_m).sqrt();
-
     // Frames: at most `frames`, evenly thinned, keeping the first and the last.
     let surface = SurfaceMesh::new(qmesh);
     // The peak frame is always kept (one frame over `frames` at most).
@@ -1008,7 +1056,13 @@ peak needs a coarser mesh",
     let volume_field: Option<WireVolumeField> =
         volume_field::or_warn(volume_field::build(qmesh, &peak_frame.displacement, &volume_fields), &mut warnings);
     let volume_vtu = if job.export_volume_vtu {
-        Some(vtu::fields_volume_vtu(qmesh, &peak_frame.displacement, &volume_fields, &layout.cell_body_ids())?)
+        // The surface frames' own field keys: the volume export names them as the surface export
+        // does, and writes the displacement's magnitude and components as the frames have them.
+        let mut vtu_fields: Vec<(&str, &[f64])> = vec![(volume_field::VON_MISES, &peak_frame.von_mises)];
+        if plastic && let Some(p) = &peak_frame.plastic_strain {
+            vtu_fields.push((FIELD_PLASTIC_STRAIN, p));
+        }
+        Some(vtu::fields_volume_vtu(qmesh, &peak_frame.displacement, true, &vtu_fields, &layout.cell_body_ids())?)
     } else {
         None
     };
@@ -1024,6 +1078,9 @@ peak needs a coarser mesh",
         peak_deceleration_g,
         energy_balance_rel: res.energy.relative_error(res.initial_kinetic),
         history,
+        launch_speed_m_s,
+        observed_impact_speed_m_s,
+        floor_contact_detected,
     };
     let body_summaries: Vec<WireBodySummary> = if !layout.is_multi() {
         Vec::new()
@@ -1116,6 +1173,10 @@ peak needs a coarser mesh",
         drop_test: Some(drop),
         psd: None,
         cfd: None,
+        equilibrium_force_residual_n: None,
+        equilibrium_force_scale_n: None,
+        moment_equilibrium_error_rel: None,
+        moment_equilibrium_residual_n_m: None,
     };
     Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
 }
@@ -1138,6 +1199,7 @@ pub fn drop_block_job() -> WireJob {
     job.analysis = WireAnalysisType::DropTest {
         drop_height_m: 0.0,
         initial_velocity_m_s: [0.0, 0.0, -ORACLE_SPEED_M_S],
+        velocity_mode: WireDropVelocityMode::AddToDropHeight,
         floor_normal: [0.0, 0.0, 1.0],
         floor_offset_m: 0.0001,
         floor_friction: 0.0,
@@ -1231,6 +1293,7 @@ mod tests {
         job.analysis = WireAnalysisType::DropTest {
             drop_height_m: s.drop_height_m,
             initial_velocity_m_s: s.initial_velocity_m_s,
+            velocity_mode: s.velocity_mode,
             floor_normal: s.floor_normal,
             floor_offset_m: s.floor_offset_m,
             floor_friction: s.floor_friction,
@@ -1462,6 +1525,7 @@ mod tests {
         job.analysis = WireAnalysisType::DropTest {
             drop_height_m: 0.0,
             initial_velocity_m_s: [0.0, 0.0, -ORACLE_SPEED_M_S],
+            velocity_mode: WireDropVelocityMode::AddToDropHeight,
             floor_normal: [0.0, 0.0, 1.0],
             floor_offset_m: 0.0001,
             floor_friction: 0.0,
@@ -1558,6 +1622,7 @@ mod tests {
         job.analysis = WireAnalysisType::DropTest {
             drop_height_m: 0.5,
             initial_velocity_m_s: [0.0; 3],
+            velocity_mode: WireDropVelocityMode::AddToDropHeight,
             floor_normal: [0.35, 0.25, 1.0],
             floor_offset_m: 0.0001,
             floor_friction: 0.0,
@@ -1688,5 +1753,130 @@ mod tests {
         crate::progress::capture::band(&events, "Impact time ", 0.5, 0.75, 3);
         crate::progress::capture::band(&events, "Impact peak pass ", 0.75, 0.85, 1);
         assert!(events.iter().any(|e| e.1.starts_with("Impact time ") && e.1.ends_with(" µs")), "the 0.25 ms drop reads in µs: {events:?}");
+    }
+
+    #[test]
+    fn add_to_drop_height_adds_downward_velocity_and_increases_impact() {
+        let make = |v_z: f64| {
+            let mut job = edit(|s| {
+                s.drop_height_m = 1.0;
+                s.initial_velocity_m_s = [0.0, 0.0, v_z];
+                s.velocity_mode = WireDropVelocityMode::AddToDropHeight;
+                s.floor_offset_m = 0.0001;
+                s.floor_friction = 0.2;
+                s.duration_s = 0.0005;
+                s.frames = 6;
+            });
+            job.mesh = fx_sim_wire::WireMeshSettings { quadratic: false, ..oracles::mesh(0.008) };
+            job
+        };
+        let v_drop = (2.0 * G0 * 1.0_f64).sqrt();
+        let drop_only = FieldCraftBackend.solve(&make(0.0), &mut no_progress()).expect("drop-only solves");
+        let drop_plus = FieldCraftBackend.solve(&make(-0.5), &mut no_progress()).expect("drop+downward solves");
+        let d0 = drop_only.summary.drop_test.as_ref().expect("drop summary 0");
+        let d1 = drop_plus.summary.drop_test.as_ref().expect("drop summary 1");
+
+        assert!(d0.floor_contact_detected && d1.floor_contact_detected);
+        assert!((d0.launch_speed_m_s.expect("launch 0") - v_drop).abs() < 1e-6, "{d0:?}");
+        assert!((d1.launch_speed_m_s.expect("launch 1") - (v_drop + 0.5)).abs() < 1e-6, "{d1:?}");
+        let v0_obs = d0.observed_impact_speed_m_s.expect("observed 0");
+        let v1_obs = d1.observed_impact_speed_m_s.expect("observed 1");
+        assert!((d0.impact_velocity_m_s - v0_obs).abs() < 1e-12);
+        assert!((d1.impact_velocity_m_s - v1_obs).abs() < 1e-12);
+        assert!((v1_obs - (v0_obs + 0.5)).abs() < 1e-2, "1m + 0.5 m/s downward must be ~0.5 m/s faster: {v0_obs} vs {v1_obs}");
+        assert!(
+            d1.peak_von_mises_pa > d0.peak_von_mises_pa,
+            "added downward velocity must increase peak stress: {} vs {}",
+            d1.peak_von_mises_pa,
+            d0.peak_von_mises_pa
+        );
+        assert!(d1.peak_contact_force_n > d0.peak_contact_force_n, "added downward velocity must increase floor force");
+    }
+
+    #[test]
+    fn replace_drop_height_ignores_drop_height_and_refuses_zero_velocity() {
+        let mut job = edit(|s| {
+            s.drop_height_m = 1.0;
+            s.initial_velocity_m_s = [0.0, 0.0, -0.5];
+            s.velocity_mode = WireDropVelocityMode::ReplaceDropHeight;
+            s.floor_offset_m = 0.0001;
+            s.duration_s = 0.0005;
+            s.frames = 6;
+        });
+        job.mesh = fx_sim_wire::WireMeshSettings { quadratic: false, ..oracles::mesh(0.008) };
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("replace mode solves");
+        let d = out.summary.drop_test.as_ref().expect("drop summary");
+        assert!(d.floor_contact_detected);
+        assert!((d.launch_speed_m_s.expect("launch") - 0.5).abs() < 1e-9, "{d:?}");
+        let obs = d.observed_impact_speed_m_s.expect("observed");
+        assert!((obs - 0.5).abs() < 0.01, "expected ~0.502 m/s ignoring 1m drop height, got {obs}");
+        assert_eq!(d.impact_velocity_m_s, obs);
+
+        // ReplaceDropHeight with zero initial_velocity_m_s must be refused even with drop_height_m > 0.
+        let zero = edit(|s| {
+            s.drop_height_m = 1.0;
+            s.initial_velocity_m_s = [0.0; 3];
+            s.velocity_mode = WireDropVelocityMode::ReplaceDropHeight;
+        });
+        let err = FieldCraftBackend.solve(&zero, &mut no_progress()).err().expect("refused").to_wire();
+        assert_eq!(err.code, WireErrorCode::InvalidInput, "{err:?}");
+        assert!(err.message.contains("replace_drop_height"), "{}", err.message);
+    }
+
+    #[test]
+    fn lateral_only_no_contact_reports_none_observed_impact_and_warns() {
+        let mut job = edit(|s| {
+            s.drop_height_m = 1.0;
+            s.initial_velocity_m_s = [1.0, 0.0, 0.0];
+            s.velocity_mode = WireDropVelocityMode::ReplaceDropHeight;
+            s.floor_offset_m = 0.0001;
+            s.duration_s = 0.0005;
+            s.frames = 6;
+        });
+        job.mesh = fx_sim_wire::WireMeshSettings { quadratic: false, ..oracles::mesh(0.008) };
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("lateral no-contact solves");
+        let d = out.summary.drop_test.as_ref().expect("drop summary");
+        assert!(!d.floor_contact_detected, "{d:?}");
+        assert_eq!(d.launch_speed_m_s, Some(1.0));
+        assert_eq!(d.observed_impact_speed_m_s, None);
+        assert_eq!(d.impact_velocity_m_s, 0.0);
+        assert_eq!(d.peak_contact_force_n, 0.0);
+        assert!(
+            out.summary.warnings.iter().any(|w| w.contains("No floor contact occurred") && w.contains("did not reach the floor")),
+            "expected no-contact warning: {:?}",
+            out.summary.warnings
+        );
+    }
+
+    #[test]
+    fn drop_volume_vtu_aligns_field_names_with_surface_vtu() {
+        let mut job = drop_block_job();
+        job.mesh = fx_sim_wire::WireMeshSettings { quadratic: false, ..oracles::mesh(0.008) };
+        job.export_volume_vtu = true;
+        let elastic = FieldCraftBackend.solve(&job, &mut no_progress()).expect("elastic drop solves");
+        let doc = elastic.volume_vtu.as_deref().and_then(|b| std::str::from_utf8(b).ok()).expect("ASCII volume VTU");
+        assert!(doc.contains("Vectors=\"Displacement\" Scalars=\"von_mises_avg_pa\""), "{doc}");
+        for want in [
+            "Name=\"Displacement\"",
+            "Name=\"von_mises_avg_pa\"",
+            "Name=\"disp_mag_m\"",
+            "Name=\"disp_x_m\"",
+            "Name=\"disp_y_m\"",
+            "Name=\"disp_z_m\"",
+        ] {
+            assert!(doc.contains(want), "missing {want}");
+        }
+        assert!(!doc.contains("Name=\"von_mises_avg\""), "unaligned bare von_mises_avg name");
+        assert!(!doc.contains("Name=\"disp_mag\""), "unaligned bare disp_mag name");
+        // FXVF section-cut field keeps its internal field keys.
+        let vf = elastic.volume_field.as_ref().expect("FXVF");
+        assert!(vf.field(volume_field::VON_MISES).is_some() && vf.field(volume_field::DISP_MAG).is_some());
+
+        // Plastic drop adds PlasticStrain_PEEQ (not bare plastic_strain).
+        job.material.hardening_modulus_pa = Some(2e9);
+        let plastic = FieldCraftBackend.solve(&job, &mut no_progress()).expect("plastic drop solves");
+        let pdoc = plastic.volume_vtu.as_deref().and_then(|b| std::str::from_utf8(b).ok()).expect("plastic VTU");
+        assert!(pdoc.contains("Name=\"PlasticStrain_PEEQ\""), "missing PlasticStrain_PEEQ");
+        assert!(!pdoc.contains("Name=\"plastic_strain\""), "unaligned bare plastic_strain name");
     }
 }

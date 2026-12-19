@@ -32,6 +32,10 @@ pub enum WorkerError {
     Model(#[from] fieldcraft_model::Error),
     #[error("solver error: {0}")]
     Solver(#[from] fieldcraft_solver::Error),
+    /// A solver error originating from a heat transfer step (so hints refer to temperatures and
+    /// thermal ties rather than mechanical supports or forces).
+    #[error("solver error: {0}")]
+    ThermalSolver(fieldcraft_solver::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("request.json is not a valid job: {0}")]
@@ -130,6 +134,10 @@ impl WorkerError {
                 let (code, owner, hint) = solver_code(e);
                 (code, owner, hint, Vec::new())
             }
+            WorkerError::ThermalSolver(e) => {
+                let (code, owner, hint) = thermal_solver_code(e);
+                (code, owner, hint, Vec::new())
+            }
         };
         WireError { protocol_version: PROTOCOL_VERSION, code, message: self.to_string(), owner, hint: hint.map(str::to_string), free_motions }
     }
@@ -179,7 +187,25 @@ fn node_owner(message: &str) -> Option<String> {
 /// A tie's secondary face meets a support that moves it by a nonzero amount.
 const TIE_PRESCRIBED_HINT: &str = "A support with a nonzero displacement touches the secondary faces of a tie. Apply the motion as a force or remote load instead, or move the support off the tied edge.";
 
+/// A tie's secondary face meets a conflicting prescribed temperature boundary.
+pub const THERMAL_TIE_PRESCRIBED_HINT: &str = "A fixed-temperature boundary conflicts with a tied thermal interface. Use matching temperatures across the bonded interface, or move the temperature boundary off the tied edge.";
+
+const THERMAL_SINGULAR_HINT: &str =
+    "Part of the model has no fixed temperature level: add a Temperature or Convection boundary condition, or tie disconnected bodies.";
+
 fn solver_code(e: &fieldcraft_solver::Error) -> (WireErrorCode, Option<String>, Option<&'static str>) {
+    solver_code_for(e, TIE_PRESCRIBED_HINT, SINGULAR_HINT)
+}
+
+fn thermal_solver_code(e: &fieldcraft_solver::Error) -> (WireErrorCode, Option<String>, Option<&'static str>) {
+    solver_code_for(e, THERMAL_TIE_PRESCRIBED_HINT, THERMAL_SINGULAR_HINT)
+}
+
+fn solver_code_for(
+    e: &fieldcraft_solver::Error,
+    tie_hint: &'static str,
+    singular_hint: &'static str,
+) -> (WireErrorCode, Option<String>, Option<&'static str>) {
     use fieldcraft_solver::Error;
     match e {
         Error::Model(m) => {
@@ -187,7 +213,7 @@ fn solver_code(e: &fieldcraft_solver::Error) -> (WireErrorCode, Option<String>, 
             (code, None, hint)
         }
         Error::Invalid(msg) if msg.starts_with("tie `") && msg.contains("contradicts the prescribed values") => {
-            (WireErrorCode::InvalidInput, None, Some(TIE_PRESCRIBED_HINT))
+            (WireErrorCode::InvalidInput, None, Some(tie_hint))
         }
         Error::Invalid(_) | Error::NotSupported(_) => (WireErrorCode::InvalidInput, None, None),
         Error::Element { label, .. } => (
@@ -195,7 +221,7 @@ fn solver_code(e: &fieldcraft_solver::Error) -> (WireErrorCode, Option<String>, 
             Some(format!("element {label}")),
             Some("An element is inverted or degenerate; use a smaller element size near curved or thin features."),
         ),
-        Error::Singular(msg) => (WireErrorCode::SingularMatrix, node_owner(msg), Some(SINGULAR_HINT)),
+        Error::Singular(msg) => (WireErrorCode::SingularMatrix, node_owner(msg), Some(singular_hint)),
         Error::Limit(msg) => {
             let hint = if msg.contains("factor") { FACTOR_HINT } else { LIMIT_HINT };
             (WireErrorCode::LimitExceeded, None, Some(hint))
@@ -234,6 +260,35 @@ mod tests {
         let w = e.to_wire();
         assert_eq!(w.code, WireErrorCode::InvalidInput);
         assert!(w.hint.unwrap_or_default().contains("secondary faces of a tie"));
+    }
+
+    #[test]
+    fn thermal_tie_contradiction_uses_thermal_hint_never_mechanical() {
+        let e = WorkerError::ThermalSolver(fieldcraft_solver::Error::Invalid(
+            "tie `TIE_0_Bond` contradicts the prescribed values (boundary conditions or couplings hold its nodes in a way it cannot follow)".into(),
+        ));
+        let w = e.to_wire();
+        assert_eq!(w.code, WireErrorCode::InvalidInput);
+        let hint = w.hint.as_deref().unwrap_or_default();
+        assert_eq!(hint, THERMAL_TIE_PRESCRIBED_HINT);
+        assert!(hint.contains("fixed-temperature") && hint.contains("tied thermal interface"), "{hint}");
+        let lower = hint.to_ascii_lowercase();
+        for forbidden in ["displacement", "force", "remote load", "support"] {
+            assert!(!lower.contains(forbidden), "thermal hint must not mention `{forbidden}`: {hint}");
+        }
+    }
+
+    #[test]
+    fn thermal_singular_pivot_uses_thermal_hint() {
+        let e = WorkerError::ThermalSolver(fieldcraft_solver::Error::Singular(
+            "the temperature is undetermined at node 7: no temperature boundary condition".into(),
+        ));
+        let w = e.to_wire();
+        assert_eq!(w.code, WireErrorCode::SingularMatrix);
+        assert_eq!(w.owner.as_deref(), Some("node 7"));
+        let hint = w.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("Temperature") && hint.contains("Convection"), "{hint}");
+        assert!(!hint.to_ascii_lowercase().contains("move without straining"), "{hint}");
     }
 
     #[test]

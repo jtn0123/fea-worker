@@ -56,7 +56,7 @@
 //! always the first and the delivered one, labelled `"iter k"` and `"final"`) carrying
 //! [`FIELD_DENSITY`] (node-averaged, volume-weighted density), `disp_mag` and `von_mises_avg`
 //! (the density-scaled stress `s_e σ⁰`), the `FXVF` section-cut field of the final design with the
-//! same fields, and optionally the volume VTU with `Density` point and `Density_elem` cell data.
+//! same fields, and optionally the volume VTU with `density` point and `Density_elem` cell data.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
@@ -2297,7 +2297,7 @@ mod tests {
         assert_eq!(sf.frames.first().map(|f| f.label.as_str()), Some("iter 0"));
         assert!(vf.field(FIELD_DENSITY).is_some_and(|d| d.values.iter().all(|v| (0.0..=1.0).contains(v))));
         let vtu = String::from_utf8(out.volume_vtu.expect("volume VTU")).expect("ASCII mesh.vtu");
-        assert!(vtu.contains("Name=\"Density\"") && vtu.contains("Name=\"Density_elem\""));
+        assert!(vtu.contains("Name=\"density\"") && vtu.contains("Name=\"Density_elem\""));
     }
 
     /// The same study gives the same design bit for bit, whatever the thread count.
