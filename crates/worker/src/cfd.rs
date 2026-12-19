@@ -10,18 +10,20 @@
 //!   convective pressure outlet, the four side faces slip walls; every body is an obstacle.
 //! - **Internal flow** (`WireFlowMode::Internal`): the box is the bodies' bounding box. A body
 //!   whose bore runs through it (a hollow part: fluid cells outside the body, not connected to
-//!   the walls, in the inlet layer) is an obstacle and the flow runs through its bore;
-//!   otherwise the solid block is taken as the fluid volume itself (a duct's air). The mode
-//!   detected is reported in a warning. Every box face but the inlet and the outlet is a no-slip
-//!   wall, and any cells the flow may not enter are blocked with box obstacles. The inlet and the
-//!   outlet are the box faces at either end of `flow_axis`, or the box faces that named CAD faces
-//!   (`inlet_face_refs`/`outlet_face_refs`, body-qualified, else `inlet_faces`/`outlet_faces`)
-//!   look out of: their area-weighted normal is snapped to the nearest box face, so an L-bend
-//!   (in on `XMin`, out on `YMax`) or any other pair of distinct box faces works; the inlet blows
-//!   inward along its face's normal. A named port opens its box face only over the outline of
-//!   its faces (each face's convex hull across the box face, half a cell wider): the fluid cells
-//!   of that box face off the outline, other openings on that side, are blocked, with a
-//!   warning. Faces of one port looking out of different sides are refused.
+//!   the walls, forming a path from the inlet layer to the outlet layer) is an obstacle and the
+//!   flow runs through its bore; otherwise the solid block is taken as the fluid volume itself (a
+//!   duct's air). The mode detected is reported in a warning. Every box face but the inlet and
+//!   the outlet is a no-slip wall, and any cells the flow may not enter are blocked with box
+//!   obstacles. The inlet and the outlet are the box faces at either end of `flow_axis`, or the
+//!   box faces that named CAD faces (`inlet_face_refs`/`outlet_face_refs`, body-qualified, else
+//!   `inlet_faces`/`outlet_faces`) look out of: their area-weighted normal is snapped to the
+//!   nearest box face, so an L-bend (in on `XMin`, out on `YMax`) or any other pair of distinct
+//!   box faces works; the inlet blows inward along its face's normal. A named port opens its box
+//!   face only over the selected passage: for a fluid-volume model, fluid cells belonging to a
+//!   picked face's body whose centres lie inside that face's projected triangles (preserving
+//!   concavities and holes) on the port layer; for a hollow part, bore openings enclosed by and
+//!   connected to the selected wall faces on that layer. Other fluid cells on that box face are
+//!   blocked, with a warning. Faces of one port looking out of different sides are refused.
 //! - **CHT** (`thermal_coupling`): the fluid carries heat, entering at `inlet_temp_c`; every
 //!   obstacle body with a density, a conductivity and a specific heat conducts heat and
 //!   generates its volume's share of `solid_heat_power_w`.
@@ -358,14 +360,16 @@ struct PortFaces {
     faces: Vec<PickedFace>,
 }
 
-/// One picked CAD face of a port: its global name (for messages), its area, its area-weighted
-/// outward normal vector (length = net projected area) and its triangles' corners.
+/// One picked CAD face of a port: its global name (for messages), its 0-based body index, its
+/// area, its area-weighted outward normal vector (length = net projected area) and its
+/// triangulation in metres.
 #[derive(Debug, Clone, Default)]
 struct PickedFace {
     name: String,
+    body: usize,
     area: f64,
     vector: [f64; 3],
-    points: Vec<[f64; 3]>,
+    triangles: Vec<[[f64; 3]; 3]>,
 }
 
 /// The global face indices of a port: its body-qualified `refs` when there are any, else its
@@ -394,6 +398,7 @@ fn port_faces(asm: &Assembly<'_>, owner: &str, ids: &[u32]) -> Result<PortFaces,
         .iter()
         .map(|&id| PickedFace {
             name: g.faces.get(id as usize).map_or_else(|| id.to_string(), |f| f.persistent_name.clone()),
+            body: asm.body_of_face(id),
             ..PickedFace::default()
         })
         .collect();
@@ -407,7 +412,7 @@ fn port_faces(asm: &Assembly<'_>, owner: &str, ids: &[u32]) -> Result<PortFaces,
         let da = 0.5 * norm(n);
         area += da;
         picked.area += da;
-        picked.points.extend([a, b, c]);
+        picked.triangles.push([a, b, c]);
         for k in 0..3 {
             moment[k] += da * (a[k] + b[k] + c[k]) / 3.0;
             vector[k] += 0.5 * n[k];
@@ -431,34 +436,115 @@ fn snap(normal: [f64; 3]) -> BoxFace {
     BoxFace::of(axis, normal[axis] > 0.0)
 }
 
-/// A named port's extent on its box face: the convex outline of each picked CAD face projected
-/// on the face's plane, in the face's two transverse coordinates ([`transverse`]). The flow
-/// crosses the box face only at the cells whose centres lie within half a cell of an outline.
+/// One triangle of a named port face projected onto its box face's transverse plane `(u, v)`,
+/// together with its corners' axial coordinates along the box face's normal axis.
+#[derive(Debug, Clone, Copy)]
+struct PortTriangle {
+    uv: [[f64; 2]; 3],
+    axial: [f64; 3],
+    bbox: [f64; 4],
+    area2: f64,
+}
+
+impl PortTriangle {
+    fn from_3d(tri: [[f64; 3]; 3], axis: usize, [u, v]: [usize; 2]) -> Option<PortTriangle> {
+        if !tri.iter().flatten().all(|c| c.is_finite()) {
+            return None;
+        }
+        let uv = tri.map(|p| [p[u], p[v]]);
+        let area2 = cross2(uv[0], uv[1], uv[2]);
+        if !area2.is_finite() || area2.abs() <= 1e-24 {
+            return None;
+        }
+        let u_min = uv[0][0].min(uv[1][0]).min(uv[2][0]);
+        let v_min = uv[0][1].min(uv[1][1]).min(uv[2][1]);
+        let u_max = uv[0][0].max(uv[1][0]).max(uv[2][0]);
+        let v_max = uv[0][1].max(uv[1][1]).max(uv[2][1]);
+        Some(PortTriangle { uv, axial: tri.map(|p| p[axis]), bbox: [u_min, v_min, u_max, v_max], area2 })
+    }
+
+    /// If `q` lies inside the projected triangle or within `eps` of its boundary, returns the
+    /// linearly interpolated axial coordinate of the triangle at `q`.
+    fn axial_at(&self, q: [f64; 2], eps: f64) -> Option<f64> {
+        if q[0] < self.bbox[0] - eps || q[0] > self.bbox[2] + eps || q[1] < self.bbox[1] - eps || q[1] > self.bbox[3] + eps {
+            return None;
+        }
+        let [a, b, c] = self.uv;
+        let inv = 1.0 / self.area2;
+        let w0 = cross2(b, c, q) * inv;
+        let w1 = cross2(c, a, q) * inv;
+        let w2 = cross2(a, b, q) * inv;
+        if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+            return Some(w0 * self.axial[0] + w1 * self.axial[1] + w2 * self.axial[2]);
+        }
+        if segment_distance(a, b, q) <= eps || segment_distance(b, c, q) <= eps || segment_distance(c, a, q) <= eps {
+            let c0 = w0.max(0.0);
+            let c1 = w1.max(0.0);
+            let c2 = w2.max(0.0);
+            let sum = c0 + c1 + c2;
+            if sum > 0.0 {
+                return Some((c0 * self.axial[0] + c1 * self.axial[1] + c2 * self.axial[2]) / sum);
+            }
+        }
+        None
+    }
+}
+
+/// One picked CAD face projected onto its box face, keeping its owning body and exact
+/// triangulation (preserving concavities and holes).
+#[derive(Debug, Clone)]
+struct PortFace {
+    body: usize,
+    bbox: [f64; 4],
+    triangles: Vec<PortTriangle>,
+}
+
+impl PortFace {
+    fn new(face: BoxFace, picked: &PickedFace) -> Option<PortFace> {
+        if !picked.area.is_finite() || picked.area <= 0.0 {
+            return None;
+        }
+        let axis = face.axis();
+        let uv = transverse(axis);
+        let triangles: Vec<PortTriangle> = picked.triangles.iter().filter_map(|&t| PortTriangle::from_3d(t, axis, uv)).collect();
+        let first = triangles.first()?;
+        let bbox = triangles
+            .iter()
+            .skip(1)
+            .fold(first.bbox, |acc, t| [acc[0].min(t.bbox[0]), acc[1].min(t.bbox[1]), acc[2].max(t.bbox[2]), acc[3].max(t.bbox[3])]);
+        Some(PortFace { body: picked.body, bbox, triangles })
+    }
+
+    /// Whether `q` (in transverse `(u, v)` coordinates) lies on one of this face's triangles
+    /// whose axial coordinate sits within the port's box-face cell layer `[0, spacing]`.
+    fn covers_in_layer(&self, q: [f64; 2], face: BoxFace, box_plane: f64, spacing: f64, eps: f64) -> bool {
+        if q[0] < self.bbox[0] - eps || q[0] > self.bbox[2] + eps || q[1] < self.bbox[1] - eps || q[1] > self.bbox[3] + eps {
+            return false;
+        }
+        self.triangles.iter().any(|tri| {
+            let Some(axial) = tri.axial_at(q, eps) else {
+                return false;
+            };
+            let depth = if face.is_max() { box_plane - axial } else { axial - box_plane };
+            depth >= -eps && depth <= spacing + eps
+        })
+    }
+}
+
+/// A named port's extent on its box face: each picked CAD face's owning body and exact
+/// projected triangles in the face's two transverse coordinates ([`transverse`]).
 #[derive(Debug, Clone)]
 struct PortMask {
     /// `"inlet"` or `"outlet"`, for messages.
     what: &'static str,
     face: BoxFace,
-    outlines: Vec<Vec<[f64; 2]>>,
+    faces: Vec<PortFace>,
 }
 
 impl PortMask {
     fn new(what: &'static str, face: BoxFace, port: &PortFaces) -> PortMask {
-        let [u, v] = transverse(face.axis());
-        let outlines = port
-            .faces
-            .iter()
-            .filter(|f| f.area > 0.0)
-            .map(|f| convex_hull(f.points.iter().map(|p| [p[u], p[v]]).collect()))
-            .filter(|h| !h.is_empty())
-            .collect();
-        PortMask { what, face, outlines }
-    }
-
-    /// Whether the point `x` lies within `tolerance` of one of the outlines, across the face.
-    fn covers(&self, x: [f64; 3], tolerance: f64) -> bool {
-        let [u, v] = transverse(self.face.axis());
-        self.outlines.iter().any(|h| within_outline(h, [x[u], x[v]], tolerance))
+        let faces = port.faces.iter().filter_map(|f| PortFace::new(face, f)).collect();
+        PortMask { what, face, faces }
     }
 }
 
@@ -475,35 +561,6 @@ fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
-/// The convex hull of `points` counter-clockwise without collinear corners (Andrew's monotone
-/// chain): a point or a segment for degenerate input, empty for none (non-finite points are
-/// dropped).
-fn convex_hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
-    points.retain(|p| p.iter().all(|c| c.is_finite()));
-    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    points.dedup();
-    if points.len() < 3 {
-        return points;
-    }
-    let half = |ordered: &mut dyn Iterator<Item = [f64; 2]>| {
-        let mut chain: Vec<[f64; 2]> = Vec::new();
-        for p in ordered {
-            while let &[.., a, b] = chain.as_slice() {
-                if cross2(a, b, p) > 0.0 {
-                    break;
-                }
-                chain.pop();
-            }
-            chain.push(p);
-        }
-        chain.pop();
-        chain
-    };
-    let mut hull = half(&mut points.iter().copied());
-    hull.extend(half(&mut points.iter().rev().copied()));
-    hull
-}
-
 /// Distance from `q` to the segment `[a, b]` in the plane.
 fn segment_distance(a: [f64; 2], b: [f64; 2], q: [f64; 2]) -> f64 {
     let d = [b[0] - a[0], b[1] - a[1]];
@@ -513,17 +570,10 @@ fn segment_distance(a: [f64; 2], b: [f64; 2], q: [f64; 2]) -> f64 {
     (x * x + y * y).sqrt()
 }
 
-/// Whether `q` lies inside the counter-clockwise convex `hull` or within `tolerance` of its
-/// boundary (for a point or a segment, within `tolerance` of it).
-fn within_outline(hull: &[[f64; 2]], q: [f64; 2], tolerance: f64) -> bool {
-    let edges = || hull.iter().zip(hull.iter().cycle().skip(1));
-    let inside = hull.len() >= 3 && edges().all(|(&a, &b)| cross2(a, b, q) >= 0.0);
-    let near = match hull {
-        [] => false,
-        [a] => segment_distance(*a, *a, q) <= tolerance,
-        _ => edges().any(|(&a, &b)| segment_distance(a, b, q) <= tolerance),
-    };
-    inside || near
+/// The coordinate of box face `face` along its normal axis.
+fn box_plane(grid: &Grid, face: BoxFace) -> f64 {
+    let a = face.axis();
+    grid.origin[a] + if face.is_max() { grid.cells[a] as f64 * grid.spacing } else { 0.0 }
 }
 
 /// An internal study's inlet and outlet box faces from its named faces (the ends of the flow
@@ -605,23 +655,288 @@ fn one_side(what: &str, port: &PortFaces, side: BoxFace) -> Result<(), WorkerErr
     Ok(())
 }
 
-/// Close the fluid cells of each named port's box face that lie off the port's outline (other
-/// openings on that side), turning them into blocked cells; a port with no fluid cell left is
-/// an input error.
-fn mask_ports(grid: &Grid, masks: &[PortMask], fluid: &mut [bool], blocked: &mut [bool], warnings: &mut Vec<String>) -> Result<(), WorkerError> {
-    let tolerance = 0.5 * grid.spacing;
-    for mask in masks {
-        let (mut open, mut closed) = (0usize, 0usize);
-        for c in (0..grid.len()).filter(|c| on_face(grid, *c, mask.face)) {
-            let (Some(f), Some(b)) = (fluid.get_mut(c), blocked.get_mut(c)) else { continue };
-            if !*f {
+/// For a hollow-pipe internal study (`Layout::Hollow`), returns a 2D mask over the port's box
+/// face (`nu × nv`, index `iu + nu * iv`) marking the fluid cells belonging to bore openings
+/// enclosed by and connected to the selected wall faces of `mask`.
+fn open_hollow_port_cells(grid: &Grid, mask: &PortMask, body_masks: &[Vec<bool>], fluid: &[bool]) -> Vec<bool> {
+    let axis = mask.face.axis();
+    let [u, v] = transverse(axis);
+    let layer = face_layer(grid, mask.face);
+    let (nu, nv) = (grid.cells[u], grid.cells[v]);
+    let count = nu * nv;
+    if count == 0 {
+        return Vec::new();
+    }
+    let plane = box_plane(grid, mask.face);
+    let eps = 1e-9 * grid.spacing.max(1e-12);
+    let cell_of = |iu: usize, iv: usize| {
+        let mut ijk = [0usize; 3];
+        ijk[axis] = layer;
+        ijk[u] = iu;
+        ijk[v] = iv;
+        grid.index(ijk)
+    };
+    let idx_of = |iu: usize, iv: usize| iu + nu * iv;
+
+    // 1. Classify every 2D cell on the port plane: fluid bore vs selected wall cell.
+    let mut is_fluid = vec![false; count];
+    let mut wall_selected = vec![false; count];
+    let mut wall_bodies: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for iv in 0..nv {
+        for iu in 0..nu {
+            let idx = idx_of(iu, iv);
+            let c = cell_of(iu, iv);
+            if fluid.get(c).copied().unwrap_or(false) {
+                is_fluid[idx] = true;
                 continue;
             }
-            if mask.covers(grid.centre(c), tolerance) {
-                open += 1;
-            } else {
-                (*f, *b) = (false, true);
-                closed += 1;
+            let x = grid.centre(c);
+            let q = [x[u], x[v]];
+            for pf in &mask.faces {
+                if body_masks.get(pf.body).and_then(|m| m.get(c)).copied().unwrap_or(false)
+                    && pf.covers_in_layer(q, mask.face, plane, grid.spacing, eps)
+                {
+                    wall_selected[idx] = true;
+                    if !wall_bodies[idx].contains(&pf.body) {
+                        wall_bodies[idx].push(pf.body);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Partition fluid cells on the port plane into 4-connected bore openings.
+    let mut bore_id: Vec<Option<usize>> = vec![None; count];
+    let mut bore_count = 0usize;
+    let mut queue = VecDeque::new();
+    for start in 0..count {
+        if !is_fluid[start] || bore_id[start].is_some() {
+            continue;
+        }
+        let id = bore_count;
+        bore_count += 1;
+        bore_id[start] = Some(id);
+        queue.push_back(start);
+        while let Some(cur) = queue.pop_front() {
+            let (iu, iv) = (cur % nu, cur / nu);
+            for (du, dv) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                let (Some(nu_i), Some(nv_i)) = (iu.checked_add_signed(du), iv.checked_add_signed(dv)) else {
+                    continue;
+                };
+                if nu_i >= nu || nv_i >= nv {
+                    continue;
+                }
+                let next = idx_of(nu_i, nv_i);
+                if is_fluid[next] && bore_id[next].is_none() {
+                    bore_id[next] = Some(id);
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    if bore_count == 0 {
+        return vec![false; count];
+    }
+
+    // 3. Partition selected wall cells into 8-connected components so disconnected concentric
+    //    pipes are evaluated independently (an 8-connected thin wall still blocks a 4-connected
+    //    outside flood).
+    let mut wall_seen = vec![false; count];
+    let mut open_bore = vec![false; bore_count];
+    for start in 0..count {
+        if !wall_selected[start] || wall_seen[start] {
+            continue;
+        }
+        let mut comp_cells = Vec::new();
+        let mut comp_bodies = Vec::new();
+        let mut in_comp = vec![false; count];
+        wall_seen[start] = true;
+        in_comp[start] = true;
+        queue.push_back(start);
+        while let Some(cur) = queue.pop_front() {
+            comp_cells.push(cur);
+            for &b in &wall_bodies[cur] {
+                if !comp_bodies.contains(&b) {
+                    comp_bodies.push(b);
+                }
+            }
+            let (iu, iv) = (cur % nu, cur / nu);
+            for dv in -1isize..=1 {
+                for du in -1isize..=1 {
+                    if du == 0 && dv == 0 {
+                        continue;
+                    }
+                    let (Some(nu_i), Some(nv_i)) = (iu.checked_add_signed(du), iv.checked_add_signed(dv)) else {
+                        continue;
+                    };
+                    if nu_i >= nu || nv_i >= nv {
+                        continue;
+                    }
+                    let next = idx_of(nu_i, nv_i);
+                    if wall_selected[next] && !wall_seen[next] {
+                        wall_seen[next] = true;
+                        in_comp[next] = true;
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+
+        // 3a. Flood outside the wall component from the 2D port boundary using 4-connectivity.
+        //     Cells not reached (and not in the wall component) are enclosed by it.
+        let mut outside = vec![false; count];
+        for iv in 0..nv {
+            for iu in 0..nu {
+                if iu == 0 || iu + 1 == nu || iv == 0 || iv + 1 == nv {
+                    let idx = idx_of(iu, iv);
+                    if !in_comp[idx] && !outside[idx] {
+                        outside[idx] = true;
+                        queue.push_back(idx);
+                    }
+                }
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            let (iu, iv) = (cur % nu, cur / nu);
+            for (du, dv) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                let (Some(nu_i), Some(nv_i)) = (iu.checked_add_signed(du), iv.checked_add_signed(dv)) else {
+                    continue;
+                };
+                if nu_i >= nu || nv_i >= nv {
+                    continue;
+                }
+                let next = idx_of(nu_i, nv_i);
+                if !in_comp[next] && !outside[next] {
+                    outside[next] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+        let enclosed: Vec<bool> = in_comp.iter().zip(&outside).map(|(w, o)| !*w && !*o).collect();
+
+        // 3b. Tier 1: open every bore opening enclosed by this wall component and directly
+        //     4-adjacent to it.
+        let mut found = false;
+        for &w in &comp_cells {
+            let (iu, iv) = (w % nu, w / nu);
+            for (du, dv) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                let (Some(nu_i), Some(nv_i)) = (iu.checked_add_signed(du), iv.checked_add_signed(dv)) else {
+                    continue;
+                };
+                if nu_i >= nu || nv_i >= nv {
+                    continue;
+                }
+                let next = idx_of(nu_i, nv_i);
+                if enclosed[next]
+                    && let Some(bid) = bore_id[next]
+                {
+                    open_bore[bid] = true;
+                    found = true;
+                }
+            }
+        }
+
+        // 3c. Tier 2: only when Tier 1 found nothing (e.g. a chamfered/filleted inner lip of
+        //     the same body separates the flat end face from the bore), expand through enclosed
+        //     solid cells of the component's body(ies) to find its enclosed bore.
+        if !found {
+            let mut expanded = in_comp;
+            for &w in &comp_cells {
+                queue.push_back(w);
+            }
+            while let Some(cur) = queue.pop_front() {
+                let (iu, iv) = (cur % nu, cur / nu);
+                for (du, dv) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                    let (Some(nu_i), Some(nv_i)) = (iu.checked_add_signed(du), iv.checked_add_signed(dv)) else {
+                        continue;
+                    };
+                    if nu_i >= nu || nv_i >= nv {
+                        continue;
+                    }
+                    let next = idx_of(nu_i, nv_i);
+                    if !enclosed[next] {
+                        continue;
+                    }
+                    if let Some(bid) = bore_id[next] {
+                        open_bore[bid] = true;
+                    } else if !expanded[next] && !is_fluid[next] {
+                        let c = cell_of(nu_i, nv_i);
+                        let same_body = comp_bodies.iter().any(|&b| body_masks.get(b).and_then(|m| m.get(c)).copied().unwrap_or(false));
+                        if same_body {
+                            expanded[next] = true;
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    bore_id.into_iter().map(|b| b.is_some_and(|bid| open_bore[bid])).collect()
+}
+
+/// Close the fluid cells of each named port's box face that do not belong to the named port's
+/// passage (other openings on that side), turning them into blocked cells; a port with no fluid
+/// cell left is an input error.
+fn mask_ports(
+    grid: &Grid,
+    layout: Layout,
+    body_masks: &[Vec<bool>],
+    masks: &[PortMask],
+    fluid: &mut [bool],
+    blocked: &mut [bool],
+    warnings: &mut Vec<String>,
+) -> Result<(), WorkerError> {
+    let eps = 1e-9 * grid.spacing.max(1e-12);
+    for mask in masks {
+        let plane = box_plane(grid, mask.face);
+        let axis = mask.face.axis();
+        let [u, v] = transverse(axis);
+        let (mut open, mut closed) = (0usize, 0usize);
+        match layout {
+            Layout::Hollow => {
+                let keep = open_hollow_port_cells(grid, mask, body_masks, fluid);
+                let layer = face_layer(grid, mask.face);
+                let (nu, nv) = (grid.cells[u], grid.cells[v]);
+                for iv in 0..nv {
+                    for iu in 0..nu {
+                        let mut ijk = [0usize; 3];
+                        ijk[axis] = layer;
+                        ijk[u] = iu;
+                        ijk[v] = iv;
+                        let c = grid.index(ijk);
+                        let (Some(f), Some(b)) = (fluid.get_mut(c), blocked.get_mut(c)) else { continue };
+                        if !*f {
+                            continue;
+                        }
+                        if keep.get(iu + nu * iv).copied().unwrap_or(false) {
+                            open += 1;
+                        } else {
+                            (*f, *b) = (false, true);
+                            closed += 1;
+                        }
+                    }
+                }
+            }
+            Layout::FluidVolume | Layout::External => {
+                for c in (0..grid.len()).filter(|c| on_face(grid, *c, mask.face)) {
+                    let (Some(f), Some(b)) = (fluid.get_mut(c), blocked.get_mut(c)) else { continue };
+                    if !*f {
+                        continue;
+                    }
+                    let x = grid.centre(c);
+                    let q = [x[u], x[v]];
+                    let covered = mask.faces.iter().any(|pf| {
+                        body_masks.get(pf.body).and_then(|m| m.get(c)).copied().unwrap_or(false)
+                            && pf.covers_in_layer(q, mask.face, plane, grid.spacing, eps)
+                    });
+                    if covered {
+                        open += 1;
+                    } else {
+                        (*f, *b) = (false, true);
+                        closed += 1;
+                    }
+                }
             }
         }
         if open == 0 {
@@ -1303,7 +1618,8 @@ fn build_model(
         WireFlowMode::Internal => {
             let exterior = flood(&grid, &outside, (0..n).filter(|c| on_wall(&grid, *c, p)));
             let bore: Vec<bool> = outside.iter().zip(&exterior).map(|(o, e)| *o && !e).collect();
-            let hollow = (0..n).any(|c| bore[c] && on_face(&grid, c, p.inlet));
+            let bore_from_inlet = flood(&grid, &bore, (0..n).filter(|c| on_face(&grid, *c, p.inlet)));
+            let hollow = (0..n).any(|c| bore_from_inlet[c] && on_face(&grid, c, p.outlet));
             if hollow {
                 warnings.push("Internal flow: the part is hollow, so the flow runs through its bore and the part is a wall".to_string());
                 (Layout::Hollow, exterior, bore)
@@ -1318,7 +1634,7 @@ fn build_model(
     if !fluid.iter().any(|f| *f) {
         return Err(WorkerError::invalid_hint(Some(OWNER), "the flow has no fluid cells", "Give a smaller cell size."));
     }
-    mask_ports(&grid, masks, &mut fluid, &mut blocked, warnings)?;
+    mask_ports(&grid, layout, &body_masks, masks, &mut fluid, &mut blocked, warnings)?;
     let from_inlet = flood(&grid, &fluid, (0..n).filter(|c| on_face(&grid, *c, p.inlet)));
     if !(0..n).any(|c| from_inlet[c] && on_face(&grid, c, p.outlet)) {
         return Err(WorkerError::invalid_hint(
@@ -1455,10 +1771,11 @@ fn build_model(
     let length = match layout {
         Layout::Hollow => {
             // The bore's equivalent diameter, from its middle cross-section along a straight
-            // flow, or from the inlet layer of a bend.
+            // flow, or from the inlet layer of a bend (counting only cells reachable from the
+            // open inlet, so closed parallel or coaxial bores are excluded).
             let axis = p.inlet.axis();
             let at = if p.outlet.axis() == axis { grid.cells[axis] / 2 } else { face_layer(&grid, p.inlet) };
-            let cells = (0..n).filter(|c| fluid[*c] && in_layer(&grid, *c, axis, at)).count();
+            let cells = (0..n).filter(|c| from_inlet[*c] && in_layer(&grid, *c, axis, at)).count();
             2.0 * (cells as f64 * h * h / std::f64::consts::PI).sqrt()
         }
         Layout::External | Layout::FluidVolume => length,
@@ -2493,7 +2810,7 @@ pub fn cfd_heated_block_oracle() -> OracleResult<Vec<Check>> {
 mod tests {
     use super::*;
     use crate::{FieldCraftBackend, SimBackend, build_box_geometry_mm, no_progress, translate_geometry};
-    use fx_sim_wire::{WireBody, WireErrorCode, WireShellSection};
+    use fx_sim_wire::{WireBody, WireErrorCode, WireFace, WireShellSection};
 
     fn solve(job: &WireJob) -> Result<SolveOutput, WorkerError> {
         FieldCraftBackend.solve(job, &mut no_progress())
@@ -3279,21 +3596,535 @@ mod tests {
         assert_invalid(&job, "looks out of the box face x_min, not y_min");
     }
 
+    /// Builds a watertight, outward-facing `WireGeometry` for the union of occupied cells on a
+    /// regular grid `origin_mm + (ix * step_mm[0], iy * step_mm[1], iz * step_mm[2])`.
+    /// Boundary quads on `ix == 0` take face index `x_min_face(iy, iz)` (normally `0`, `"X_MIN"`);
+    /// quads on `ix + 1 == dims[0]` take `1` (`"X_MAX"`); all other exposed quads take `2` (`"SIDE"`).
+    fn voxel_mesh_mm(
+        origin_mm: [f64; 3],
+        step_mm: [f64; 3],
+        dims: [usize; 3],
+        occ: impl Fn(usize, usize, usize) -> bool,
+        x_min_face: impl Fn(usize, usize) -> u32,
+        extra_faces: &[&str],
+    ) -> WireGeometry {
+        let [nx, ny, nz] = dims;
+        let mut vert_map: std::collections::BTreeMap<(usize, usize, usize), u32> = std::collections::BTreeMap::new();
+        let mut positions_m: Vec<[f64; 3]> = Vec::new();
+        let mut vertex = |ix: usize, iy: usize, iz: usize| -> u32 {
+            if let Some(&id) = vert_map.get(&(ix, iy, iz)) {
+                return id;
+            }
+            let id = positions_m.len() as u32;
+            positions_m.push([
+                (origin_mm[0] + ix as f64 * step_mm[0]) * 1e-3,
+                (origin_mm[1] + iy as f64 * step_mm[1]) * 1e-3,
+                (origin_mm[2] + iz as f64 * step_mm[2]) * 1e-3,
+            ]);
+            vert_map.insert((ix, iy, iz), id);
+            id
+        };
+        let mut triangles: Vec<[u32; 3]> = Vec::new();
+        let mut tri_face: Vec<u32> = Vec::new();
+        let mut quad = |a: u32, b: u32, c: u32, d: u32, f: u32| {
+            triangles.push([a, b, c]);
+            triangles.push([a, c, d]);
+            tri_face.extend([f, f]);
+        };
+        let filled = |ix: isize, iy: isize, iz: isize| -> bool {
+            if ix < 0 || iy < 0 || iz < 0 {
+                return false;
+            }
+            let (ux, uy, uz) = (ix as usize, iy as usize, iz as usize);
+            ux < nx && uy < ny && uz < nz && occ(ux, uy, uz)
+        };
+        let mut cells = 0usize;
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    if !occ(ix, iy, iz) {
+                        continue;
+                    }
+                    cells += 1;
+                    let (six, siy, siz) = (ix as isize, iy as isize, iz as isize);
+                    if !filled(six - 1, siy, siz) {
+                        let (a, b, c, d) = (vertex(ix, iy, iz), vertex(ix, iy, iz + 1), vertex(ix, iy + 1, iz + 1), vertex(ix, iy + 1, iz));
+                        let f = if ix == 0 { x_min_face(iy, iz) } else { 2 };
+                        quad(a, b, c, d, f);
+                    }
+                    if !filled(six + 1, siy, siz) {
+                        let (a, b, c, d) =
+                            (vertex(ix + 1, iy, iz), vertex(ix + 1, iy + 1, iz), vertex(ix + 1, iy + 1, iz + 1), vertex(ix + 1, iy, iz + 1));
+                        let f = if ix + 1 == nx { 1 } else { 2 };
+                        quad(a, b, c, d, f);
+                    }
+                    if !filled(six, siy - 1, siz) {
+                        let (a, b, c, d) = (vertex(ix, iy, iz), vertex(ix + 1, iy, iz), vertex(ix + 1, iy, iz + 1), vertex(ix, iy, iz + 1));
+                        quad(a, b, c, d, 2);
+                    }
+                    if !filled(six, siy + 1, siz) {
+                        let (a, b, c, d) =
+                            (vertex(ix, iy + 1, iz), vertex(ix, iy + 1, iz + 1), vertex(ix + 1, iy + 1, iz + 1), vertex(ix + 1, iy + 1, iz));
+                        quad(a, b, c, d, 2);
+                    }
+                    if !filled(six, siy, siz - 1) {
+                        let (a, b, c, d) = (vertex(ix, iy, iz), vertex(ix, iy + 1, iz), vertex(ix + 1, iy + 1, iz), vertex(ix + 1, iy, iz));
+                        quad(a, b, c, d, 2);
+                    }
+                    if !filled(six, siy, siz + 1) {
+                        let (a, b, c, d) =
+                            (vertex(ix, iy, iz + 1), vertex(ix + 1, iy, iz + 1), vertex(ix + 1, iy + 1, iz + 1), vertex(ix, iy + 1, iz + 1));
+                        quad(a, b, c, d, 2);
+                    }
+                }
+            }
+        }
+        let faces: Vec<WireFace> = ["X_MIN", "X_MAX", "SIDE"]
+            .into_iter()
+            .chain(extra_faces.iter().copied())
+            .map(|name| WireFace { persistent_name: name.into(), inferred: false, cad_area_m2: None, analytic: None })
+            .collect();
+        let cell_vol = step_mm[0] * step_mm[1] * step_mm[2] * 1e-9;
+        WireGeometry { positions_m, triangles, tri_face, faces, cad_volume_m3: Some(cells as f64 * cell_vol), weld_distance_m: 0.0 }
+    }
+
+    fn wire_body(id: &str, geometry: WireGeometry) -> WireBody {
+        WireBody { id: id.into(), geometry, material: aluminium(), mesh: None, shell: None }
+    }
+
+    fn box_body(id: &str, size_mm: [f64; 3], at_mm: [f64; 3]) -> WireBody {
+        wire_body(id, translate_geometry(build_box_geometry_mm(size_mm[0], size_mm[1], size_mm[2]), at_mm.map(|v| v * 1e-3)))
+    }
+
+    /// Runs internal-flow voxelisation, layout detection, port masking and connectivity without
+    /// stepping LBM, so fine grids and exact cell counts are checked in milliseconds.
+    type Classified = (Grid, Layout, Vec<bool>, Vec<bool>, Vec<Vec<bool>>, Vec<String>);
+
+    fn classify_internal(job: &WireJob) -> Result<Classified, WorkerError> {
+        let mut p = CfdParams::of(job)?;
+        p.validate()?;
+        let asm = Assembly::new(job);
+        crate::validate_common(job, &asm)?;
+        let mut warnings = Vec::new();
+        let (body_list, lo, hi) = bodies(&asm)?;
+        let named = ports(job, &asm, &mut p, [lo, hi], &mut warnings)?;
+        let (plan, _) = plan_grid(&p, lo, hi, named.inlet_diameter)?;
+        let grid = plan.grid();
+        let n = grid.len();
+        let body_masks: Vec<Vec<bool>> = body_list
+            .iter()
+            .map(|b| {
+                let mut mine = vec![false; n];
+                let marked = voxelise(&b.surface, &grid, &mut mine).map_err(lbm_error)?;
+                assert!(marked > 0);
+                Ok(mine)
+            })
+            .collect::<Result<_, WorkerError>>()?;
+        let mut inside = vec![false; n];
+        for mine in &body_masks {
+            for (all, m) in inside.iter_mut().zip(mine) {
+                *all |= *m;
+            }
+        }
+        let outside: Vec<bool> = inside.iter().map(|i| !i).collect();
+        let exterior = flood(&grid, &outside, (0..n).filter(|c| on_wall(&grid, *c, &p)));
+        let bore: Vec<bool> = outside.iter().zip(&exterior).map(|(o, e)| *o && !e).collect();
+        let bore_from_inlet = flood(&grid, &bore, (0..n).filter(|c| on_face(&grid, *c, p.inlet)));
+        let hollow = (0..n).any(|c| bore_from_inlet[c] && on_face(&grid, c, p.outlet));
+        let (layout, mut blocked, mut fluid) = if hollow { (Layout::Hollow, exterior, bore) } else { (Layout::FluidVolume, outside, inside) };
+        mask_ports(&grid, layout, &body_masks, &named.masks, &mut fluid, &mut blocked, &mut warnings)?;
+        let from_inlet = flood(&grid, &fluid, (0..n).filter(|c| on_face(&grid, *c, p.inlet)));
+        if !(0..n).any(|c| from_inlet[c] && on_face(&grid, c, p.outlet)) {
+            return Err(WorkerError::invalid_hint(Some(OWNER), "no fluid path joins the inlet to the outlet", ""));
+        }
+        Ok((grid, layout, fluid, blocked, body_masks, warnings))
+    }
+
+    /// Mean speed on the middle X slice (`i == nx / 2`) over all fluid cells matching `pred`.
+    fn vtu_mid_mean_speed(bytes: &[u8], dims: [usize; 3], h: f64, pred: impl Fn([f64; 3], i64) -> bool) -> f64 {
+        let [nx, ny, nz] = dims;
+        let doc = vtu::appended::read(bytes);
+        let speed = &doc.get("Speed_m_s").values;
+        let solid = &doc.get("solid").values;
+        let body = &doc.get("body_id").values;
+        let xyz = &doc.get("Points").values;
+        let origin = [xyz[0], xyz[1], xyz[2]];
+        let mid_i = nx / 2;
+        let (mut sum, mut count) = (0.0, 0usize);
+        for k in 0..nz {
+            for j in 0..ny {
+                let c = mid_i + nx * (j + ny * k);
+                if solid[c] as i64 != 0 {
+                    continue;
+                }
+                let centre = [origin[0] + (mid_i as f64 + 0.5) * h, origin[1] + (j as f64 + 0.5) * h, origin[2] + (k as f64 + 0.5) * h];
+                if pred(centre, body[c] as i64) {
+                    sum += speed[c];
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 0, "no fluid cells matched region predicate");
+        sum / count as f64
+    }
+
     #[test]
-    fn port_outlines_are_convex_hulls_with_a_tolerance() {
-        // A square with an interior point and a point on an edge keeps its four corners.
-        let hull = convex_hull(vec![[0.0, 0.0], [1.0, 0.0], [0.5, 0.0], [1.0, 1.0], [0.5, 0.5], [0.0, 1.0], [f64::NAN, 0.0]]);
-        assert_eq!(hull, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
-        assert!(within_outline(&hull, [0.5, 0.5], 0.0));
-        assert!(within_outline(&hull, [1.05, 0.5], 0.1) && !within_outline(&hull, [1.2, 0.5], 0.1));
-        // An annulus's outline covers its hole: a tube end opens its bore.
-        let ring: Vec<[f64; 2]> = (0..32).map(|k| f64::from(k) * std::f64::consts::TAU / 32.0).map(|t| [t.cos(), t.sin()]).collect();
-        assert!(within_outline(&convex_hull(ring), [0.0, 0.0], 0.0));
-        // Collinear points give a segment, one point a point; both cover only their neighbourhood.
-        let segment = convex_hull(vec![[0.0, 0.0], [2.0, 0.0], [1.0, 0.0]]);
-        assert_eq!(segment, [[0.0, 0.0], [2.0, 0.0]]);
-        assert!(within_outline(&segment, [1.0, 0.05], 0.1) && !within_outline(&segment, [1.0, 0.5], 0.1));
-        assert!(within_outline(&[[1.0, 1.0]], [1.0, 1.05], 0.1) && !within_outline(&[], [0.0, 0.0], 1.0));
+    fn port_triangles_respect_concavities_holes_and_layer_depth() {
+        // Concave U-shape on XMin (x = 0): bottom [0..3, 0..1], left [0..1, 1..3], right [2..3, 1..3].
+        let rect = |u0: f64, v0: f64, u1: f64, v1: f64, x: f64| -> [[[f64; 3]; 3]; 2] {
+            [[[x, u0, v0], [x, u1, v0], [x, u1, v1]], [[x, u0, v0], [x, u1, v1], [x, u0, v1]]]
+        };
+        let mut u_tris = Vec::new();
+        u_tris.extend(rect(0.0, 0.0, 3.0, 1.0, 0.0));
+        u_tris.extend(rect(0.0, 1.0, 1.0, 3.0, 0.0));
+        u_tris.extend(rect(2.0, 1.0, 3.0, 3.0, 0.0));
+        // Degenerate zero-area and non-finite triangles are dropped cleanly.
+        u_tris.push([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 2.0, 0.0]]);
+        u_tris.push([[0.0, f64::NAN, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let picked = PickedFace { name: "U".into(), body: 0, area: 7.0, vector: [-7.0, 0.0, 0.0], triangles: u_tris };
+        let pf = PortFace::new(BoxFace::XMin, &picked).unwrap();
+        let h = 0.2;
+        let eps = 1e-9 * h;
+        // Interior, shared diagonal (0.5, 0.5), and U-arms are covered.
+        assert!(pf.covers_in_layer([0.5, 0.5], BoxFace::XMin, 0.0, h, eps));
+        assert!(pf.covers_in_layer([0.5, 2.5], BoxFace::XMin, 0.0, h, eps));
+        assert!(pf.covers_in_layer([2.5, 2.5], BoxFace::XMin, 0.0, h, eps));
+        // Concavity U-gap (inside convex hull!) and small near-gap outside are NOT covered.
+        assert!(!pf.covers_in_layer([1.5, 2.0], BoxFace::XMin, 0.0, h, eps));
+        assert!(!pf.covers_in_layer([3.02, 0.5], BoxFace::XMin, 0.0, h, eps));
+        // A face recessed past the port cell layer (`depth > h`) is rejected on both min and max.
+        let recessed =
+            PickedFace { name: "Recessed".into(), body: 0, area: 1.0, vector: [-1.0, 0.0, 0.0], triangles: rect(0.0, 0.0, 1.0, 1.0, 0.5).to_vec() };
+        let pf_rec = PortFace::new(BoxFace::XMin, &recessed).unwrap();
+        assert!(!pf_rec.covers_in_layer([0.5, 0.5], BoxFace::XMin, 0.0, h, eps));
+        assert!(pf_rec.covers_in_layer([0.5, 0.5], BoxFace::XMin, 0.45, h, eps));
+        let pf_max = PortFace::new(BoxFace::XMax, &recessed).unwrap();
+        assert!(!pf_max.covers_in_layer([0.5, 0.5], BoxFace::XMax, 1.0, h, eps));
+        assert!(pf_max.covers_in_layer([0.5, 0.5], BoxFace::XMax, 0.55, h, eps));
+    }
+
+    /// Audit B9 (Case 1A + Control 1B): U-shaped FluidVolume duct with a separate duct sitting
+    /// inside the U concavity (and shifted outside as control), checked at 2 mm and finer 1 mm.
+    #[test]
+    fn concave_u_duct_and_outer_control_keep_unselected_duct_closed() {
+        let u_geom = voxel_mesh_mm([0.0; 3], [40.0, 2.0, 2.0], [1, 15, 12], |_, iy, iz| !((4..11).contains(&iy) && iz >= 4), |_, _| 0, &[]);
+        let make_job = |second_z_mm: f64, cell_size_m: f64, steps: u32| {
+            let mut job = duct_job();
+            job.bodies = vec![wire_body("UDuct", u_geom.clone()), box_body("OtherDuct", [40.0, 6.0, 8.0], [0.0, 12.0, second_z_mm])];
+            set(&mut job.analysis, |p| {
+                *p.cell = cell_size_m;
+                *p.steps = steps;
+            });
+            set_ports(&mut job, vec![face(0, "X_MIN")], Vec::new());
+            job.export_volume_vtu = true;
+            job
+        };
+
+        for (cell_size_m, expected_u, expected_other) in [(0.002, 124usize, 12usize), (0.001, 496, 48)] {
+            for z_mm in [12.0, 28.0] {
+                let job = make_job(z_mm, cell_size_m, 120);
+                let (grid, layout, fluid, _, body_masks, warnings) = classify_internal(&job).unwrap();
+                assert_eq!(layout, Layout::FluidVolume);
+                let u_open = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && body_masks[0][c] && fluid[c]).count();
+                let other_open = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && body_masks[1][c] && fluid[c]).count();
+                assert_eq!((u_open, other_open), (expected_u, 0), "z={z_mm} h={cell_size_m}");
+                assert!(
+                    warnings.iter().any(|w| w.contains(&format!("{expected_other} other fluid cells on the box face x_min are closed"))),
+                    "{warnings:?}"
+                );
+            }
+        }
+
+        // End-to-end solve on Case 1A (inner duct inside U-gap): inner duct carries zero flow.
+        let out = solve(&make_job(12.0, 0.002, 160)).unwrap();
+        let c = out.summary.cfd.as_ref().unwrap();
+        assert_eq!(c.fluid_cells, 2708);
+        let bytes = out.volume_vtu.as_deref().unwrap();
+        let u_speed = vtu_mid_mean_speed(bytes, c.grid_dims, c.cell_size_m, |_, b| b == 0);
+        let inner_speed = vtu_mid_mean_speed(bytes, c.grid_dims, c.cell_size_m, |_, b| b == 1);
+        assert!(u_speed > 0.02 && inner_speed < 1e-6, "u={u_speed} inner={inner_speed}");
+    }
+
+    /// Audit B9 (Case 2A + Control 2A-C): annular ring FluidVolume (vented mid-length so both
+    /// ends are closed 360° rings) with a separate central duct inside the ring hole, naming
+    /// both inlet and outlet on the ring, at 2 mm and finer 1 mm.
+    #[test]
+    fn ring_fluid_volume_and_outer_control_exclude_central_passage() {
+        let ring_geom = voxel_mesh_mm(
+            [0.0; 3],
+            [4.0, 4.0, 4.0],
+            [10, 8, 8],
+            |ix, iy, iz| {
+                let in_hole = (2..6).contains(&iy) && (2..6).contains(&iz);
+                let in_vent = (4..6).contains(&ix) && iy >= 6 && (3..5).contains(&iz);
+                !in_hole && !in_vent
+            },
+            |_, _| 0,
+            &[],
+        );
+        let make_job = |second_y_mm: f64, cell_size_m: f64, steps: u32| {
+            let mut job = duct_job();
+            job.bodies = vec![wire_body("RingDuct", ring_geom.clone()), box_body("OtherDuct", [40.0, 8.0, 8.0], [0.0, second_y_mm, 12.0])];
+            set(&mut job.analysis, |p| {
+                *p.cell = cell_size_m;
+                *p.steps = steps;
+            });
+            set_ports(&mut job, vec![face(0, "X_MIN")], vec![face(0, "X_MAX")]);
+            job.export_volume_vtu = true;
+            job
+        };
+
+        for (cell_size_m, expected_ring, expected_other) in [(0.002, 192usize, 16usize), (0.001, 768, 64)] {
+            for y_mm in [12.0, 36.0] {
+                let job = make_job(y_mm, cell_size_m, 120);
+                let (grid, layout, fluid, _, body_masks, warnings) = classify_internal(&job).unwrap();
+                assert_eq!(layout, Layout::FluidVolume);
+                for end in [BoxFace::XMin, BoxFace::XMax] {
+                    let ring_open = (0..grid.len()).filter(|&c| on_face(&grid, c, end) && body_masks[0][c] && fluid[c]).count();
+                    let other_open = (0..grid.len()).filter(|&c| on_face(&grid, c, end) && body_masks[1][c] && fluid[c]).count();
+                    assert_eq!((ring_open, other_open), (expected_ring, 0), "y={y_mm} h={cell_size_m} end={end:?}");
+                }
+                assert!(
+                    warnings.iter().any(|w| w.contains(&format!("{expected_other} other fluid cells on the box face x_min are closed"))),
+                    "{warnings:?}"
+                );
+                assert!(
+                    warnings.iter().any(|w| w.contains(&format!("{expected_other} other fluid cells on the box face x_max are closed"))),
+                    "{warnings:?}"
+                );
+            }
+        }
+
+        // End-to-end solve on Case 2A (center duct inside ring hole): center duct has zero flow.
+        let out = solve(&make_job(12.0, 0.002, 160)).unwrap();
+        let c = out.summary.cfd.as_ref().unwrap();
+        assert_eq!(c.fluid_cells, 4064);
+        let bytes = out.volume_vtu.as_deref().unwrap();
+        let ring_speed = vtu_mid_mean_speed(bytes, c.grid_dims, c.cell_size_m, |_, b| b == 0);
+        let center_speed = vtu_mid_mean_speed(bytes, c.grid_dims, c.cell_size_m, |_, b| b == 1);
+        assert!(ring_speed > 0.02 && center_speed < 1e-6, "ring={ring_speed} center={center_speed}");
+    }
+
+    /// Audit B9 (Cases 2C-outer, 2C-inner, 2B and `tube_job` hollow controls): coaxial hollow
+    /// pipes open only the bore enclosed by and connected to the named pipe wall, with zero
+    /// tolerance bleed into adjacent bores, while preserving single-bore and cored hollow controls.
+    #[test]
+    fn coaxial_and_cored_hollow_pipes_open_only_the_selected_bore() {
+        let outer_pipe =
+            voxel_mesh_mm([0.0; 3], [40.0, 4.0, 4.0], [1, 9, 9], |_, iy, iz| !((1..8).contains(&iy) && (1..8).contains(&iz)), |_, _| 0, &[]);
+        let inner_pipe =
+            voxel_mesh_mm([0.0, 8.0, 8.0], [40.0, 4.0, 4.0], [1, 5, 5], |_, iy, iz| !((1..4).contains(&iy) && (1..4).contains(&iz)), |_, _| 0, &[]);
+        let in_inner_bore = |x: [f64; 3]| x[1] > 0.012 && x[1] < 0.024 && x[2] > 0.012 && x[2] < 0.024;
+        let in_outer_bore = |x: [f64; 3]| {
+            x[1] > 0.004 && x[1] < 0.032 && x[2] > 0.004 && x[2] < 0.032 && !(x[1] > 0.008 && x[1] < 0.028 && x[2] > 0.008 && x[2] < 0.028)
+        };
+        let make_coaxial = |inlet: Vec<WireFaceRef>, cell_size_m: f64, steps: u32| {
+            let mut job = duct_job();
+            job.bodies = vec![wire_body("OuterPipe", outer_pipe.clone()), wire_body("InnerPipe", inner_pipe.clone())];
+            set(&mut job.analysis, |p| {
+                *p.cell = cell_size_m;
+                *p.steps = steps;
+            });
+            set_ports(&mut job, inlet, Vec::new());
+            job.export_volume_vtu = true;
+            job
+        };
+
+        // 2C-outer and 2C-inner at 2 mm and finer 1 mm.
+        for (cell_size_m, outer_n, inner_n) in [(0.002, 96usize, 36usize), (0.001, 384, 144)] {
+            // Naming OuterPipe opens outer_annular_bore only, closing inner_central_bore.
+            let (grid, layout, fluid, _, _, warnings) = classify_internal(&make_coaxial(vec![face(0, "X_MIN")], cell_size_m, 120)).unwrap();
+            assert_eq!(layout, Layout::Hollow);
+            let outer_open = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && fluid[c] && in_outer_bore(grid.centre(c))).count();
+            let inner_open = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && fluid[c] && in_inner_bore(grid.centre(c))).count();
+            assert_eq!((outer_open, inner_open), (outer_n, 0), "2C-outer h={cell_size_m}");
+            assert!(warnings.iter().any(|w| w.contains(&format!("{inner_n} other fluid cells on the box face x_min are closed"))), "{warnings:?}");
+
+            // Naming InnerPipe opens inner_central_bore only, closing ALL of outer_annular_bore (zero bleed).
+            let (grid, layout, fluid, _, _, warnings) = classify_internal(&make_coaxial(vec![face(1, "X_MIN")], cell_size_m, 120)).unwrap();
+            assert_eq!(layout, Layout::Hollow);
+            let outer_open = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && fluid[c] && in_outer_bore(grid.centre(c))).count();
+            let inner_open = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && fluid[c] && in_inner_bore(grid.centre(c))).count();
+            assert_eq!((outer_open, inner_open), (0, inner_n), "2C-inner h={cell_size_m}");
+            assert!(warnings.iter().any(|w| w.contains(&format!("{outer_n} other fluid cells on the box face x_min are closed"))), "{warnings:?}");
+
+            // Naming both pipes opens both bores with zero closed cells.
+            let (grid, layout, fluid, _, _, warnings) =
+                classify_internal(&make_coaxial(vec![face(0, "X_MIN"), face(1, "X_MIN")], cell_size_m, 120)).unwrap();
+            assert_eq!(layout, Layout::Hollow);
+            let outer_open = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && fluid[c] && in_outer_bore(grid.centre(c))).count();
+            let inner_open = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && fluid[c] && in_inner_bore(grid.centre(c))).count();
+            assert_eq!((outer_open, inner_open), (outer_n, inner_n), "2C-both h={cell_size_m}");
+            assert!(!warnings.iter().any(|w| w.contains("are closed")), "{warnings:?}");
+        }
+
+        // End-to-end solves verify zero flow in the unselected bore and accurate active-bore Re.
+        let out_outer = solve(&make_coaxial(vec![face(0, "X_MIN")], 0.002, 160)).unwrap();
+        let c_outer = out_outer.summary.cfd.as_ref().unwrap();
+        let d_outer = 2.0 * (96.0 * 0.002 * 0.002 / std::f64::consts::PI).sqrt();
+        assert!((c_outer.reynolds_number / (1.204 * DUCT_VELOCITY * d_outer / 1.825e-5) - 1.0).abs() < 1e-9);
+        let bytes = out_outer.volume_vtu.as_deref().unwrap();
+        let v_outer = vtu_mid_mean_speed(bytes, c_outer.grid_dims, c_outer.cell_size_m, |x, b| b == -1 && in_outer_bore(x));
+        let v_inner = vtu_mid_mean_speed(bytes, c_outer.grid_dims, c_outer.cell_size_m, |x, b| b == -1 && in_inner_bore(x));
+        assert!(v_outer > 0.02 && v_inner < 1e-6, "2C-outer: outer={v_outer} inner={v_inner}");
+
+        let out_inner = solve(&make_coaxial(vec![face(1, "X_MIN")], 0.002, 160)).unwrap();
+        let c_inner = out_inner.summary.cfd.as_ref().unwrap();
+        let d_inner = 2.0 * (36.0 * 0.002 * 0.002 / std::f64::consts::PI).sqrt();
+        assert!((c_inner.reynolds_number / (1.204 * DUCT_VELOCITY * d_inner / 1.825e-5) - 1.0).abs() < 1e-9);
+        let bytes = out_inner.volume_vtu.as_deref().unwrap();
+        let v_outer = vtu_mid_mean_speed(bytes, c_inner.grid_dims, c_inner.cell_size_m, |x, b| b == -1 && in_outer_bore(x));
+        let v_inner = vtu_mid_mean_speed(bytes, c_inner.grid_dims, c_inner.cell_size_m, |x, b| b == -1 && in_inner_bore(x));
+        assert!(v_inner > 0.02 && v_outer < 1e-6, "2C-inner: outer={v_outer} inner={v_inner}");
+
+        // Case 2B control: unvented hollow ring with a solid central rod.
+        let unvented_ring =
+            voxel_mesh_mm([0.0; 3], [40.0, 4.0, 4.0], [1, 8, 8], |_, iy, iz| !((2..6).contains(&iy) && (2..6).contains(&iz)), |_, _| 0, &[]);
+        let mut cored = duct_job();
+        cored.bodies = vec![wire_body("RingPipe", unvented_ring), box_body("CoreRod", [40.0, 8.0, 8.0], [0.0, 12.0, 12.0])];
+        set(&mut cored.analysis, |p| *p.cell = 0.002);
+        set_ports(&mut cored, vec![face(0, "X_MIN")], Vec::new());
+        let (grid, layout, fluid, _, _, warnings) = classify_internal(&cored).unwrap();
+        assert_eq!(layout, Layout::Hollow);
+        let open_2b = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && fluid[c]).count();
+        assert_eq!(open_2b, 48);
+        assert!(!warnings.iter().any(|w| w.contains("are closed")), "{warnings:?}");
+        // Naming the solid rod (which encloses no bore) is refused.
+        set_ports(&mut cored, vec![face(1, "X_MIN")], Vec::new());
+        assert_invalid(&cored, "cover no fluid cell");
+
+        // Hollow 4-slab control (`tube_job` with all four end faces named): keeps its 16-cell bore.
+        let mut named_tube = tube_job();
+        set_ports(&mut named_tube, (0..4).map(|b| face(b, "X_MIN")).collect(), Vec::new());
+        let (grid, layout, fluid, _, _, warnings) = classify_internal(&named_tube).unwrap();
+        assert_eq!(layout, Layout::Hollow);
+        let tube_open = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && fluid[c]).count();
+        assert_eq!(tube_open, 16);
+        assert!(!warnings.iter().any(|w| w.contains("are closed")), "{warnings:?}");
+    }
+
+    /// Audit B9 (Case 3, sub-cell near-gap and single-body multi-face concave duct): flush and
+    /// sub-cell near-gap ducts never bleed into an unselected neighbour, even within one body.
+    #[test]
+    fn flush_and_near_gap_ducts_do_not_bleed_into_neighbouring_passage() {
+        // Case 3: flush touching LeftDuct [0..10] and RightDuct [10..20] at 2 mm cell size.
+        let mut flush = duct_job();
+        flush.bodies = vec![box_body("LeftDuct", [40.0, 10.0, 10.0], [0.0; 3]), box_body("RightDuct", [40.0, 10.0, 10.0], [0.0, 10.0, 0.0])];
+        set(&mut flush.analysis, |p| {
+            *p.cell = 0.002;
+            *p.steps = 160;
+        });
+        set_ports(&mut flush, vec![face(0, "X_MIN")], Vec::new());
+        flush.export_volume_vtu = true;
+        let out = solve(&flush).unwrap();
+        let c = out.summary.cfd.as_ref().unwrap();
+        assert_eq!(c.fluid_cells, 1000 - 25);
+        assert!(
+            out.summary.warnings.iter().any(|w| w.contains("25 other fluid cells on the box face x_min are closed")),
+            "{:?}",
+            out.summary.warnings
+        );
+        let bytes = out.volume_vtu.as_deref().unwrap();
+        let doc = vtu::appended::read(bytes);
+        let solid = &doc.get("solid").values;
+        let [nx, ny, nz] = c.grid_dims;
+        let (mut left_open_vtu, mut right_open_vtu) = (0usize, 0usize);
+        for k in 0..nz {
+            for j in 0..ny {
+                let cell = nx * (j + ny * k); // i = 0 (x_min)
+                if solid[cell] as i64 == 0 {
+                    if (j as f64 + 0.5) * c.cell_size_m < 0.010 {
+                        left_open_vtu += 1;
+                    } else {
+                        right_open_vtu += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!((left_open_vtu, right_open_vtu), (25, 0));
+
+        // Sub-cell near-gap (0.2 mm gap on a 2 mm grid: RightDuct's first cell centre sits only
+        // 0.4 mm = 0.2 h from LeftDuct's boundary).
+        let mut near_gap = duct_job();
+        near_gap.bodies = vec![box_body("LeftDuct", [40.0, 10.6, 10.0], [0.0; 3]), box_body("RightDuct", [40.0, 9.2, 10.0], [0.0, 10.8, 0.0])];
+        set(&mut near_gap.analysis, |p| *p.cell = 0.002);
+        set_ports(&mut near_gap, vec![face(0, "X_MIN")], Vec::new());
+        let (grid, layout, fluid, _, body_masks, _) = classify_internal(&near_gap).unwrap();
+        assert_eq!(layout, Layout::FluidVolume);
+        let left_open = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && body_masks[0][c] && fluid[c]).count();
+        let right_open = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && body_masks[1][c] && fluid[c]).count();
+        assert_eq!((left_open, right_open), (25, 0));
+
+        // Single-body concave U-duct joined at the far end to an inner prong with its own X_MIN
+        // face ("PRONG_INLET"): naming only "X_MIN" (the U-face) closes all 12 prong cells even
+        // though both faces belong to body 0.
+        let single_body_u = voxel_mesh_mm(
+            [0.0; 3],
+            [4.0, 2.0, 2.0],
+            [10, 15, 12],
+            |ix, iy, iz| {
+                let in_u_arm = !((4..11).contains(&iy) && iz >= 4);
+                let in_prong = (6..9).contains(&iy) && (6..10).contains(&iz);
+                let in_bridge = ix >= 8 && (4..11).contains(&iy) && (4..10).contains(&iz);
+                in_u_arm || in_prong || in_bridge
+            },
+            |iy, iz| if (6..9).contains(&iy) && (6..10).contains(&iz) { 3 } else { 0 },
+            &["PRONG_INLET"],
+        );
+        let mut single = duct_job();
+        single.bodies = vec![wire_body("Manifold", single_body_u)];
+        set(&mut single.analysis, |p| *p.cell = 0.002);
+        set_ports(&mut single, vec![face(0, "X_MIN")], Vec::new());
+        let (grid, layout, fluid, _, _, warnings) = classify_internal(&single).unwrap();
+        assert_eq!(layout, Layout::FluidVolume);
+        let u_open = (0..grid.len()).filter(|&c| on_face(&grid, c, BoxFace::XMin) && fluid[c]).count();
+        assert_eq!(u_open, 124);
+        assert!(warnings.iter().any(|w| w.contains("12 other fluid cells on the box face x_min are closed")), "{warnings:?}");
+    }
+
+    /// Audit B9 (Cases 4A/4B and Case 5): a blind inlet pocket does not invert a FluidVolume
+    /// duct into a broken hollow solve, and a recessed off-box named face is refused rather than
+    /// opening a disconnected body in front of it.
+    #[test]
+    fn blind_inlet_pocket_and_recessed_off_box_port_behave_honestly() {
+        // Case 4A vs 4B: solid duct with a 6 mm blind pocket on XMin must stay FluidVolume in
+        // both +X (pocket on inlet) and -X (pocket on outlet) directions.
+        let blind = voxel_mesh_mm(
+            [0.0; 3],
+            [2.0, 2.0, 2.0],
+            [20, 10, 10],
+            |ix, iy, iz| !(ix < 3 && (3..7).contains(&iy) && (3..7).contains(&iz)),
+            |_, _| 0,
+            &[],
+        );
+        for axis in [WireFlowAxis::PlusX, WireFlowAxis::MinusX] {
+            let mut job = duct_job();
+            job.bodies = vec![wire_body("BlindDuct", blind.clone())];
+            set(&mut job.analysis, |p| {
+                *p.axis = axis;
+                *p.cell = 0.002;
+                *p.steps = 80;
+            });
+            let (_, layout, fluid, _, _, _) = classify_internal(&job).unwrap();
+            assert_eq!(layout, Layout::FluidVolume, "axis={axis:?}");
+            assert_eq!(fluid.iter().filter(|f| **f).count(), 1952, "axis={axis:?}");
+        }
+
+        // Case 5: Recessed (body 0, x in [10..40]) behind Bypass (body 1, x in [0..6] bridging to
+        // x = 40); naming body 0's recessed X_MIN face must NOT open body 1 on x_min.
+        let bypass = voxel_mesh_mm(
+            [0.0; 3],
+            [2.0, 10.0, 2.0],
+            [20, 1, 11],
+            |ix, _, iz| (ix < 3 && iz < 5) || ((1..3).contains(&ix) && (5..11).contains(&iz)) || (ix >= 1 && (7..11).contains(&iz)),
+            |_, _| 0,
+            &[],
+        );
+        let mut recessed = duct_job();
+        recessed.bodies = vec![box_body("Recessed", [30.0, 10.0, 10.0], [10.0, 0.0, 0.0]), wire_body("Bypass", bypass)];
+        set(&mut recessed.analysis, |p| *p.cell = 0.002);
+        set_ports(&mut recessed, vec![face(0, "X_MIN")], Vec::new());
+        assert_invalid(&recessed, "cover no fluid cell");
     }
 
     #[test]

@@ -16,7 +16,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use fieldcraft_fem::contact::{Aabb, Grid, bounds};
+use fieldcraft_fem::mortar::{FACE_NODES, alpha, face_area_vector, integrate_faces, reversed};
 use fieldcraft_mesh::tet::{QualityMesh, QualityReport, TaggedFace, TetQuality};
+use fieldcraft_model::ElementFace;
 use fx_sim_wire::{WireContact, WireFace, WireFaceRef, WireGeometry, WireJob, WireLocalMeshSize, WireMaterial, WireMeshSettings, WireTie};
 
 use crate::errors::WorkerError;
@@ -376,6 +379,412 @@ fn merge_reports(a: &QualityReport, b: &QualityReport) -> QualityReport {
     }
 }
 
+// ---------------------------------------------------------------- mortar tie analysis (B6 / B8 / B10)
+
+/// Minimum secondary coverage ratio required to consider a tie orientation wholly contained.
+const LINEAR_MIN_COVERAGE: f64 = 0.98;
+/// Maximum in-plane coordinate reproduction error (relative to local secondary edge length)
+/// accepted as preserving linear fields on flat and curved interfaces.
+const LINEAR_MAX_TANGENTIAL_ERR_REL: f64 = 0.05;
+/// Negligible relative mortar weight threshold (matches FieldCraft's tie assembly).
+const MORTAR_NEGLIGIBLE: f64 = 1e-12;
+
+/// One element face prepared for mortar overlap integration.
+struct MortarFace {
+    /// 1-based node labels in the element face's node order (`tri3` or `tri6`).
+    nodes: Vec<u32>,
+    /// Nodal coordinates in meters.
+    xyz: Vec<[f64; 3]>,
+    /// Outward face area vector.
+    area_vec: [f64; 3],
+    /// Maximum corner-to-corner edge length (m).
+    max_edge: f64,
+    /// Position reach (m): explicit tolerance or half the adjacent element thickness.
+    reach: f64,
+}
+
+/// Summary of one candidate orientation (`main -> secondary`) of a bonded mortar tie, computed
+/// with the exact dual-mortar quadrature used by FieldCraft (`fieldcraft_fem::mortar`).
+#[derive(Debug, Clone)]
+pub(crate) struct MortarTieAnalysis {
+    pub held_nodes: usize,
+    pub free_nodes: usize,
+    pub overlap_area: f64,
+    pub coverage_ratio: f64,
+    pub mean_gap: f64,
+    pub min_pair_gap: f64,
+    pub max_tangential_err_rel: f64,
+    pub iface_diag: f64,
+    pub is_planar: bool,
+    /// For every held 1-based secondary node: its eliminated mortar weights `[(main_label, w)]`
+    /// purely in terms of main-side 1-based node labels (quadratic mid-side nodes have their
+    /// corner terms substituted).
+    pub expanded_weights: BTreeMap<u32, Vec<(u32, f64)>>,
+}
+
+impl MortarTieAnalysis {
+    /// Whether this tie orientation bonds every secondary node on a wholly covered overlap while
+    /// preserving linear fields (linear heat conduction and moment-conserving rigid rotations).
+    pub(crate) fn preserves_linear(&self) -> bool {
+        self.held_nodes > 0
+            && self.free_nodes == 0
+            && self.coverage_ratio.is_finite()
+            && self.coverage_ratio >= LINEAR_MIN_COVERAGE
+            && self.max_tangential_err_rel.is_finite()
+            && self.max_tangential_err_rel <= LINEAR_MAX_TANGENTIAL_ERR_REL
+    }
+
+    /// Whether this tie bridges a genuine physical gap that violates moment equilibrium in a
+    /// structural study (where mortar ties equate displacements without a rigid-arm moment
+    /// offset). Curved touching meshes have tiny discretization sagitta and return `false`.
+    pub(crate) fn has_structural_gap(&self) -> bool {
+        if self.held_nodes == 0 || !(self.overlap_area > 0.0 && self.mean_gap.is_finite()) {
+            return false;
+        }
+        if self.is_planar {
+            self.mean_gap > (1e-4 * self.iface_diag).max(1e-5)
+        } else {
+            let uniform_offset = self.min_pair_gap.is_finite() && self.min_pair_gap > 0.5 * self.mean_gap;
+            uniform_offset && self.mean_gap > (5e-3 * self.iface_diag).max(2e-4)
+        }
+    }
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+/// Solve small symmetric positive-definite system `M x = b` (`n <= FACE_NODES`) by Gauss-Jordan
+/// elimination with partial pivoting.
+fn solve_small_spd(m: &[[f64; FACE_NODES]; FACE_NODES], n: usize, b: [f64; FACE_NODES]) -> Option<[f64; FACE_NODES]> {
+    if n == 0 || n > FACE_NODES {
+        return None;
+    }
+    let mut a = *m;
+    let mut x = b;
+    for c in 0..n {
+        let p = (c..n).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))?;
+        if !a[p][c].is_finite() || a[p][c] == 0.0 {
+            return None;
+        }
+        a.swap(c, p);
+        x.swap(c, p);
+        for r in 0..n {
+            if r != c {
+                let factor = a[r][c] / a[c][c];
+                let pivot = a[c];
+                for (value, coeff) in a[r][c..n].iter_mut().zip(&pivot[c..n]) {
+                    *value -= factor * coeff;
+                }
+                x[r] -= factor * x[c];
+            }
+        }
+    }
+    for c in 0..n {
+        x[c] /= a[c][c];
+    }
+    x.iter().take(n).all(|v| v.is_finite()).then_some(x)
+}
+
+/// Dual mortar coefficients `A = D M⁻¹` and integrated sub-facet area of a secondary face.
+fn dual_coefficients(xs: &[[f64; 3]]) -> Option<([[f64; FACE_NODES]; FACE_NODES], f64)> {
+    let n = xs.len();
+    if !matches!(n, 3 | 4 | 6 | 8) {
+        return None;
+    }
+    let mirror = reversed(xs);
+    let mut mass = [[0.0; FACE_NODES]; FACE_NODES];
+    let mut diag = [0.0; FACE_NODES];
+    integrate_faces(xs, &mirror, |p| {
+        for a in 0..n {
+            diag[a] += p.weight * p.multiplier[a];
+            for (entry, &shape) in mass[a][..n].iter_mut().zip(&p.multiplier) {
+                *entry += p.weight * p.multiplier[a] * shape;
+            }
+        }
+    })?;
+    let mut out = [[0.0; FACE_NODES]; FACE_NODES];
+    let mut own_area = 0.0;
+    for a in 0..n {
+        if !(diag[a] > 0.0 && diag[a].is_finite()) {
+            return None;
+        }
+        own_area += diag[a];
+        let mut rhs = [0.0; FACE_NODES];
+        rhs[a] = diag[a];
+        out[a] = solve_small_spd(&mass, n, rhs)?;
+    }
+    Some((out, own_area))
+}
+
+/// Build [`MortarFace`] descriptors for a set of element faces on `qmesh`.
+fn build_mortar_faces(qmesh: &QualityMesh, faces: &[ElementFace], position_tolerance_m: Option<f64>) -> Vec<MortarFace> {
+    let kind_faces = qmesh.kind.faces();
+    let mut out = Vec::with_capacity(faces.len());
+    for ef in faces {
+        let Some(conn) = (ef.element as usize).checked_sub(1).and_then(|e| qmesh.elements.get(e)) else {
+            continue;
+        };
+        let Some(slots) = (ef.face as usize).checked_sub(1).and_then(|f| kind_faces.get(f)) else {
+            continue;
+        };
+        let mut nodes = Vec::with_capacity(slots.len());
+        let mut xyz = Vec::with_capacity(slots.len());
+        let mut valid = true;
+        for &slot in *slots {
+            let Some(&n0) = conn.get(slot) else {
+                valid = false;
+                break;
+            };
+            let Some(&p) = qmesh.points.get(n0 as usize) else {
+                valid = false;
+                break;
+            };
+            nodes.push(n0 + 1);
+            xyz.push(p);
+        }
+        if !valid || xyz.len() < 3 || conn.len() < 4 {
+            continue;
+        }
+        let Some(area_vec) = face_area_vector(&xyz) else {
+            continue;
+        };
+        let area = norm3(area_vec);
+        let max_edge = norm3(sub3(xyz[1], xyz[0])).max(norm3(sub3(xyz[2], xyz[0]))).max(norm3(sub3(xyz[2], xyz[1])));
+        let tet_vol = match (
+            qmesh.points.get(conn[0] as usize),
+            qmesh.points.get(conn[1] as usize),
+            qmesh.points.get(conn[2] as usize),
+            qmesh.points.get(conn[3] as usize),
+        ) {
+            (Some(&a), Some(&b), Some(&c), Some(&d)) => {
+                let (u, v, w) = (sub3(b, a), sub3(c, a), sub3(d, a));
+                let det = u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0]);
+                det.abs() / 6.0
+            }
+            _ => 0.0,
+        };
+        let thickness = if tet_vol > 0.0 && area > 0.0 { tet_vol / area } else { max_edge };
+        let reach = position_tolerance_m.unwrap_or(0.5 * thickness);
+        out.push(MortarFace { nodes, xyz, area_vec, max_edge, reach });
+    }
+    out
+}
+
+/// True when all faces in `faces` share one unit normal (within `1e-3` rad) and returns that
+/// unit normal.
+fn planar_normal(faces: &[MortarFace]) -> Option<[f64; 3]> {
+    let mut first: Option<[f64; 3]> = None;
+    for f in faces {
+        let n = norm3(f.area_vec);
+        if !(n > 0.0 && n.is_finite()) {
+            return None;
+        }
+        let u = [f.area_vec[0] / n, f.area_vec[1] / n, f.area_vec[2] / n];
+        match first {
+            None => first = Some(u),
+            Some(n0) if dot3(u, n0) > 0.999_99 => {}
+            Some(_) => return None,
+        }
+    }
+    first
+}
+
+/// Analyze one candidate orientation (`main_faces -> secondary_faces`) of a mortar tie.
+pub(crate) fn analyze_mortar_tie(
+    qmesh: &QualityMesh,
+    main_faces: &[ElementFace],
+    secondary_faces: &[ElementFace],
+    secondary_nodes: &BTreeSet<u32>,
+    position_tolerance_m: Option<f64>,
+) -> MortarTieAnalysis {
+    let main = build_mortar_faces(qmesh, main_faces, position_tolerance_m);
+    let secondary = build_mortar_faces(qmesh, secondary_faces, position_tolerance_m);
+
+    let is_planar = match (planar_normal(&main), planar_normal(&secondary)) {
+        (Some(nm), Some(ns)) => dot3(nm, ns).abs() > 0.999_99,
+        _ => false,
+    };
+
+    let boxes: Vec<Aabb> = main.iter().map(|f| bounds(&f.xyz, f.reach)).collect();
+    let grid = Grid::new(&boxes, 4 * boxes.len() + 64);
+    let mut candidates = Vec::new();
+
+    let mut held: BTreeMap<u32, BTreeMap<u32, f64>> = BTreeMap::new();
+    let mut mid_sides: BTreeMap<u32, (u32, u32, usize)> = BTreeMap::new();
+    let mut node_normals: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
+    let mut node_max_edge: BTreeMap<u32, f64> = BTreeMap::new();
+
+    let mut secondary_area = 0.0_f64;
+    let mut overlap_area = 0.0_f64;
+    let mut weighted_gap_sum = 0.0_f64;
+    let mut min_pair_gap = f64::INFINITY;
+
+    for sf in &secondary {
+        let Some((coefficients, own_area)) = dual_coefficients(&sf.xyz) else {
+            continue;
+        };
+        secondary_area += own_area;
+        for &n in &sf.nodes {
+            let acc = node_normals.entry(n).or_insert([0.0; 3]);
+            for (component, area) in acc.iter_mut().zip(sf.area_vec) {
+                *component += area;
+            }
+            let edge = node_max_edge.entry(n).or_insert(0.0);
+            *edge = edge.max(sf.max_edge);
+        }
+        if sf.nodes.len() > 4 {
+            let c = sf.nodes.len() / 2;
+            for k in 0..c {
+                if let (Some(&m), Some(&a), Some(&b)) = (sf.nodes.get(c + k), sf.nodes.get(k), sf.nodes.get((k + 1) % c)) {
+                    mid_sides.entry(m).or_insert((a.min(b), a.max(b), sf.nodes.len()));
+                }
+            }
+        }
+        grid.candidates_in(&bounds(&sf.xyz, 0.0), &mut candidates);
+        for &cand in &candidates {
+            let Some(mf) = main.get(cand as usize) else {
+                continue;
+            };
+            if mf.nodes.iter().any(|n| sf.nodes.contains(n)) {
+                continue;
+            }
+            let (ns, nm) = (sf.nodes.len().min(FACE_NODES), mf.nodes.len().min(FACE_NODES));
+            let mut local = [[0.0; FACE_NODES]; FACE_NODES];
+            let (mut area, mut gap) = (0.0, 0.0);
+            integrate_faces(&sf.xyz, &mf.xyz, |p| {
+                area += p.weight;
+                gap += p.weight * p.gap().abs();
+                for a in 0..ns {
+                    let psi: f64 = (0..ns).map(|b| coefficients[a][b] * p.multiplier[b]).sum();
+                    for (entry, &shape) in local[a][..nm].iter_mut().zip(&p.main) {
+                        *entry += p.weight * psi * shape;
+                    }
+                }
+            });
+            if !area.is_finite() || area <= 0.0 || !gap.is_finite() || gap / area > mf.reach {
+                continue;
+            }
+            let pair_gap = gap / area;
+            overlap_area += area;
+            weighted_gap_sum += gap;
+            min_pair_gap = min_pair_gap.min(pair_gap);
+            for (a, &s_label) in sf.nodes.iter().enumerate() {
+                let row = held.entry(s_label).or_default();
+                for (j, &m_label) in mf.nodes.iter().enumerate() {
+                    *row.entry(m_label).or_insert(0.0) += local[a][j];
+                }
+            }
+        }
+    }
+
+    // Normalize raw main-side mortar weights per held secondary node.
+    let mut raw_main_weights: BTreeMap<u32, Vec<(u32, f64)>> = BTreeMap::new();
+    for (&s_label, row) in &held {
+        let total: f64 = row.values().sum();
+        if !(total.abs() > 0.0 && total.is_finite()) {
+            continue;
+        }
+        let terms: Vec<(u32, f64)> = row.iter().map(|(&m, &w)| (m, w / total)).filter(|(_, w)| w.abs() > MORTAR_NEGLIGIBLE).collect();
+        if !terms.is_empty() {
+            raw_main_weights.insert(s_label, terms);
+        }
+    }
+
+    // Expand quadratic mid-side rows so every held secondary node is expressed directly in terms
+    // of main-side node labels (substituting corner nodes' weights).
+    let mut expanded_weights: BTreeMap<u32, Vec<(u32, f64)>> = BTreeMap::new();
+    for (&s_label, raw) in &raw_main_weights {
+        if let Some(&(c1, c2, count)) = mid_sides.get(&s_label) {
+            let a = alpha(count);
+            let scale = 1.0 - 2.0 * a;
+            let mut merged: BTreeMap<u32, f64> = BTreeMap::new();
+            for &(m, w) in raw {
+                *merged.entry(m).or_insert(0.0) += scale * w;
+            }
+            for corner in [c1, c2] {
+                if let Some(corner_terms) = raw_main_weights.get(&corner) {
+                    for &(m, w) in corner_terms {
+                        *merged.entry(m).or_insert(0.0) += a * w;
+                    }
+                } else {
+                    *merged.entry(corner).or_insert(0.0) += a;
+                }
+            }
+            let terms: Vec<(u32, f64)> = merged.into_iter().filter(|(_, w)| w.abs() > MORTAR_NEGLIGIBLE).collect();
+            expanded_weights.insert(s_label, terms);
+        } else {
+            expanded_weights.insert(s_label, raw.clone());
+        }
+    }
+
+    // Measure bounding box diagonal of held secondary nodes and linear coordinate reproduction
+    // error `x_s - Σ W_sJ x_J` projected into the interface tangent plane.
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut max_tangential_err_rel = 0.0_f64;
+    for (&s_label, terms) in &expanded_weights {
+        let Some(&p_s) = (s_label as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)) else {
+            continue;
+        };
+        for k in 0..3 {
+            lo[k] = lo[k].min(p_s[k]);
+            hi[k] = hi[k].max(p_s[k]);
+        }
+        let mut p_interp = [0.0_f64; 3];
+        for &(m_label, w) in terms {
+            if let Some(&p_m) = (m_label as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)) {
+                for (acc, &pm) in p_interp.iter_mut().zip(&p_m) {
+                    *acc += w * pm;
+                }
+            }
+        }
+        let err = sub3(p_s, p_interp);
+        let tan_err = if let Some(&n_vec) = node_normals.get(&s_label) {
+            let n_len = norm3(n_vec);
+            if n_len > 0.0 && n_len.is_finite() {
+                let n_hat = [n_vec[0] / n_len, n_vec[1] / n_len, n_vec[2] / n_len];
+                let e_perp = dot3(err, n_hat);
+                norm3([err[0] - e_perp * n_hat[0], err[1] - e_perp * n_hat[1], err[2] - e_perp * n_hat[2]])
+            } else {
+                norm3(err)
+            }
+        } else {
+            norm3(err)
+        };
+        let h_s = node_max_edge.get(&s_label).copied().unwrap_or(1.0).max(1e-9);
+        max_tangential_err_rel = max_tangential_err_rel.max(tan_err / h_s);
+    }
+
+    let secondary_nodes_total = secondary_nodes.len();
+    let held_nodes = secondary_nodes.iter().filter(|n| expanded_weights.contains_key(n)).count();
+    let free_nodes = secondary_nodes_total.saturating_sub(held_nodes);
+    let coverage_ratio = if secondary_area > 0.0 { overlap_area / secondary_area } else { 0.0 };
+    let mean_gap = if overlap_area > 0.0 { weighted_gap_sum / overlap_area } else { 0.0 };
+    let iface_diag = if lo[0].is_finite() && hi[0].is_finite() { norm3(sub3(hi, lo)).max(1e-9) } else { 1e-9 };
+
+    MortarTieAnalysis {
+        held_nodes,
+        free_nodes,
+        overlap_area,
+        coverage_ratio,
+        mean_gap,
+        min_pair_gap,
+        max_tangential_err_rel,
+        iface_diag,
+        is_planar,
+        expanded_weights,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +939,90 @@ mod tests {
             })
         });
         assert_eq!(res, Err(0));
+    }
+
+    fn face_group(qmesh: &QualityMesh, fid: u32) -> (Vec<ElementFace>, BTreeSet<u32>) {
+        let kind_faces = qmesh.kind.faces();
+        let mut faces = Vec::new();
+        let mut nodes = BTreeSet::new();
+        for b in &qmesh.boundary {
+            if b.face != fid {
+                continue;
+            }
+            let Some(ef_num) = b.element_face() else { continue };
+            faces.push(ElementFace { element: b.tet + 1, face: ef_num });
+            if let (Some(conn), Some(slots)) = (qmesh.elements.get(b.tet as usize), kind_faces.get((ef_num as usize).wrapping_sub(1))) {
+                for &s in *slots {
+                    if let Some(&n0) = conn.get(s) {
+                        nodes.insert(n0 + 1);
+                    }
+                }
+            }
+        }
+        (faces, nodes)
+    }
+
+    fn merged_pair(size0_mm: [f64; 3], off0_m: [f64; 3], h0: f64, size1_mm: [f64; 3], off1_m: [f64; 3], h1: f64) -> (QualityMesh, u32, u32) {
+        let g0 = crate::translate_geometry(crate::build_box_geometry_mm(size0_mm[0], size0_mm[1], size0_mm[2]), off0_m);
+        let g1 = crate::translate_geometry(crate::build_box_geometry_mm(size1_mm[0], size1_mm[1], size1_mm[2]), off1_m);
+        let mut j0 = crate::axial_bar_job();
+        j0.bodies.clear();
+        j0.geometry = g0;
+        j0.mesh = crate::oracles::mesh(h0);
+        let mut j1 = crate::axial_bar_job();
+        j1.bodies.clear();
+        j1.geometry = g1;
+        j1.mesh = crate::oracles::mesh(h1);
+        let m0 = crate::tests::mesh_only(&j0);
+        let m1 = crate::tests::mesh_only(&j1);
+        let mut job = crate::axial_bar_job();
+        job.bodies = vec![
+            WireBody { id: "A".into(), geometry: j0.geometry, material: crate::steel(), mesh: None, shell: None },
+            WireBody { id: "B".into(), geometry: j1.geometry, material: crate::steel(), mesh: None, shell: None },
+        ];
+        let asm = Assembly::new(&job);
+        let merged = merge_meshes(vec![m0, m1], &[asm.face_offset(0), asm.face_offset(1), asm.face_offset(2)]).expect("merge");
+        let f0 = asm.face_id(&WireFaceRef { body: 0, face: "Y_MAX".into() }).expect("A::Y_MAX");
+        let f1 = asm.face_id(&WireFaceRef { body: 1, face: "Y_MIN".into() }).expect("B::Y_MIN");
+        (merged.mesh, f0, f1)
+    }
+
+    #[test]
+    fn mortar_tie_analysis_distinguishes_clean_overhang_mutual_and_gap() {
+        // 1. Coincident non-matching faces (4 mm / 5 mm): both directions preserve linear fields.
+        let (qmesh, f0, f1) = merged_pair([50.0, 10.0, 10.0], [0.0; 3], 0.004, [50.0, 10.0, 10.0], [0.0, 0.01, 0.0], 0.005);
+        let (faces0, nodes0) = face_group(&qmesh, f0);
+        let (faces1, nodes1) = face_group(&qmesh, f1);
+        let fwd = analyze_mortar_tie(&qmesh, &faces1, &faces0, &nodes0, None);
+        let rev = analyze_mortar_tie(&qmesh, &faces0, &faces1, &nodes1, None);
+        assert!(fwd.preserves_linear() && !fwd.has_structural_gap(), "{fwd:?}");
+        assert!(rev.preserves_linear() && !rev.has_structural_gap(), "{rev:?}");
+        assert!(fwd.max_tangential_err_rel < 1e-9 && rev.max_tangential_err_rel < 1e-9);
+
+        // 2. One-sided overhang (50x10x14 vs 50x10x10): only smaller-as-secondary preserves linear.
+        let (qmesh, f0, f1) = merged_pair([50.0, 10.0, 14.0], [0.0; 3], 0.008, [50.0, 10.0, 10.0], [0.0, 0.01, 0.0], 0.008);
+        let (faces0, nodes0) = face_group(&qmesh, f0);
+        let (faces1, nodes1) = face_group(&qmesh, f1);
+        let larger_sec = analyze_mortar_tie(&qmesh, &faces1, &faces0, &nodes0, None);
+        let smaller_sec = analyze_mortar_tie(&qmesh, &faces0, &faces1, &nodes1, None);
+        assert!(!larger_sec.preserves_linear(), "overhanging secondary must not pass: {larger_sec:?}");
+        assert!(smaller_sec.preserves_linear(), "wholly-covered secondary must pass: {smaller_sec:?}");
+
+        // 3. Mutual partial overhang (Body A overhangs in z, Body B overhangs in x): neither passes.
+        let (qmesh, f0, f1) = merged_pair([40.0, 10.0, 14.0], [0.0; 3], 0.006, [40.0, 10.0, 10.0], [0.01, 0.01, 0.0], 0.006);
+        let (faces0, nodes0) = face_group(&qmesh, f0);
+        let (faces1, nodes1) = face_group(&qmesh, f1);
+        let a_sec = analyze_mortar_tie(&qmesh, &faces1, &faces0, &nodes0, None);
+        let b_sec = analyze_mortar_tie(&qmesh, &faces0, &faces1, &nodes1, None);
+        assert!(a_sec.held_nodes > 0 && !a_sec.preserves_linear(), "{a_sec:?}");
+        assert!(b_sec.held_nodes > 0 && !b_sec.preserves_linear(), "{b_sec:?}");
+
+        // 4. Planar 1 mm gap bridged by 2 mm position tolerance: flagged as structural gap.
+        let (qmesh, f0, f1) = merged_pair([50.0, 10.0, 10.0], [0.0; 3], 0.005, [50.0, 10.0, 10.0], [0.0, 0.011, 0.0], 0.005);
+        let (faces0, nodes0) = face_group(&qmesh, f0);
+        let (faces1, _) = face_group(&qmesh, f1);
+        let gap = analyze_mortar_tie(&qmesh, &faces1, &faces0, &nodes0, Some(0.002));
+        assert!(gap.is_planar && gap.has_structural_gap(), "{gap:?}");
+        assert!((gap.mean_gap - 0.001).abs() < 1e-6, "mean_gap={}", gap.mean_gap);
     }
 }

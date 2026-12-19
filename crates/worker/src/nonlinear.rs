@@ -421,9 +421,30 @@ fn load_factor_label(st: &fieldcraft_model::progress::State) -> String {
     }
 }
 
+/// Piecewise-linear evaluation of a nonlinear load path at load factor `t` (clamped at endpoints).
+fn eval_load_path(path: &[[f64; 2]], t: f64) -> f64 {
+    let Some(first) = path.first() else {
+        return t;
+    };
+    if t <= first[0] {
+        return first[1];
+    }
+    for win in path.windows(2) {
+        let (a, b) = (win[0], win[1]);
+        if t <= b[0] {
+            let dt = b[0] - a[0];
+            if dt > 0.0 && dt.is_finite() {
+                return a[1] + (b[1] - a[1]) * ((t - a[0]) / dt);
+            }
+            return b[1];
+        }
+    }
+    path.last().map_or(t, |p| p[1])
+}
+
 /// Solve a prepared nonlinear static study and recover its frames, history and contact results.
 pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, mut model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, contacts } = prepared;
+    let Prepared { qmesh, mut model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, contacts, .. } = prepared;
     let WireAnalysisType::NonlinearStatic { nonlinear_geometry, ref arc_length, ref preload_loads, .. } = job.analysis else {
         return Err(WorkerError::Internal("a nonlinear solve of a study that is not nonlinear".into()));
     };
@@ -467,6 +488,23 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
     // History: one point per converged increment (frame k + 1 is converged increment k).
     let converged: Vec<_> = history.increments.iter().filter(|i| i.converged).collect();
     let final_load_factor = converged.last().map_or(0.0, |i| i.load_factor);
+    let load_paths: BTreeMap<String, Vec<[f64; 2]>> = match model.step(NONLINEAR_STEP).map(|s| &s.procedure) {
+        Some(Procedure::NonlinearStatic(nl)) => nl.load_paths.clone(),
+        _ => BTreeMap::new(),
+    };
+    let load_scale = |name: &str| -> f64 { load_paths.get(name).map_or(final_load_factor, |path| eval_load_path(path, final_load_factor)) };
+    crate::apply_equilibrium_diagnostics_full(
+        &mut summary,
+        &model,
+        NONLINEAR_STEP,
+        &qmesh,
+        &layout,
+        &res,
+        0.0,
+        nonlinear_geometry,
+        &load_scale,
+        &contacts.stabilization,
+    );
     let mut points = Vec::with_capacity(converged.len());
     for (k, inc) in converged.iter().enumerate() {
         let iterations = inc.iterations.len();
@@ -1521,5 +1559,89 @@ mod tests {
         let (_, events) = crate::progress::capture::solve(&riks_cantilever_job());
         // Riks reports no load factor while it runs: its checkpoint, then elapsed-time heartbeats.
         crate::progress::capture::band(&events, "Solving Riks arc-length increments", 0.55, 0.84, 1);
+    }
+
+    /// Balance note: opposing equal nonlinear pressures (`04g_nonlinear_opposing_pressures`) must
+    /// normalize force equilibrium against the individual pressure loads (`2000 N`), populate
+    /// moment equilibrium, and omit FieldCraft's spurious zero-net balance warning. Also checks
+    /// pure-moment and large-deflection nonlinear force & moment equilibrium (`04f`, `08i`, `08j`).
+    #[test]
+    fn opposing_nonlinear_pressures_and_large_deflection_equilibrium_are_well_scaled() {
+        assert_eq!(eval_load_path(&PRELOAD_PATH, 0.25), 0.5);
+        assert_eq!(eval_load_path(&PRELOAD_PATH, 0.5), 1.0);
+        assert_eq!(eval_load_path(&PRELOAD_PATH, 1.0), 1.0);
+        assert_eq!(eval_load_path(&SERVICE_PATH, 0.25), 0.0);
+        assert_eq!(eval_load_path(&SERVICE_PATH, 0.75), 0.5);
+        assert_eq!(eval_load_path(&SERVICE_PATH, 1.0), 1.0);
+
+        // 04g_nonlinear_opposing_pressures: 100x10x10 mm box, 1 MPa pressure on +Z and -Z (1000 N each).
+        let mut opp = oracles::job(
+            "04g-nonlinear-opposing-pressures",
+            build_box_geometry_mm(100.0, 10.0, 10.0),
+            oracles::mesh(0.005),
+            vec![oracles::frictionless("SX", &["X_MIN"]), oracles::frictionless("SY", &["Y_MIN"]), oracles::frictionless("SZ", &["Z_MIN"])],
+            vec![
+                WireLoad::Pressure { name: "Ptop".into(), face_refs: Vec::new(), face_names: vec!["Z_MAX".into()], pressure_pa: 1e6 },
+                WireLoad::Pressure { name: "Pbot".into(), face_refs: Vec::new(), face_names: vec!["Z_MIN".into()], pressure_pa: 1e6 },
+            ],
+        );
+        opp.analysis = WireAnalysisType::NonlinearStatic {
+            nonlinear_geometry: false,
+            initial_increment: 0.5,
+            max_increments: 10,
+            line_search: false,
+            arc_length: None,
+            preload_loads: Vec::new(),
+        };
+        let out = solve(&opp).expect("04g opposing pressures solve");
+        let s = &out.summary;
+        assert!(s.equilibrium_force_scale_n.is_some_and(|v| (v - 2000.0).abs() < 1.0), "force scale {:?}", s.equilibrium_force_scale_n);
+        assert!(s.equilibrium_error_rel < 1e-9, "force eq err {} (was 0.24!)", s.equilibrium_error_rel);
+        assert!(s.moment_equilibrium_error_rel.is_some_and(|v| v < 1e-9), "moment eq {:?}", s.moment_equilibrium_error_rel);
+        assert!(
+            !s.warnings.iter().any(|w| w.starts_with("loads and reactions differ by ")),
+            "spurious balance warning should not appear: {:?}",
+            s.warnings
+        );
+
+        // Nonlinear pure moment (small strain `04f` and large deformation `08j`).
+        for (tag, nl_geom) in [("04f-nl-pure-moment", false), ("08j-nl-geom-pure-moment", true)] {
+            let mut mom = oracles::job(
+                tag,
+                build_box_geometry_mm(100.0, 10.0, 10.0),
+                oracles::mesh(0.005),
+                vec![oracles::fixed("Clamp", &["X_MIN"])],
+                vec![WireLoad::RemoteLoad {
+                    name: "Moment".into(),
+                    face_refs: Vec::new(),
+                    face_names: vec!["X_MAX".into()],
+                    point_m: None,
+                    force_n: [0.0, 0.0, 0.0],
+                    moment_n_m: [0.0, 10.0, 0.0],
+                }],
+            );
+            mom.material = steel_no_poisson();
+            mom.analysis = WireAnalysisType::NonlinearStatic {
+                nonlinear_geometry: nl_geom,
+                initial_increment: 0.5,
+                max_increments: 20,
+                line_search: false,
+                arc_length: None,
+                preload_loads: Vec::new(),
+            };
+            let out = solve(&mom).unwrap_or_else(|e| panic!("{tag} failed: {e}"));
+            assert!(out.summary.equilibrium_error_rel < 1e-6, "{tag} eq={}", out.summary.equilibrium_error_rel);
+            assert!(out.summary.moment_equilibrium_error_rel.is_some_and(|v| v < 1e-6), "{tag} meq={:?}", out.summary.moment_equilibrium_error_rel);
+        }
+
+        // Large-deflection cantilever (`08i`): deformed lever-arm moment equilibrium holds.
+        let out = solve(&large_deflection_job(true)).expect("large deflection cantilever solves");
+        assert!(out.summary.equilibrium_error_rel < 1e-6, "08i eq={}", out.summary.equilibrium_error_rel);
+        assert!(
+            out.summary.moment_equilibrium_error_rel.is_some_and(|v| v < 1e-5),
+            "08i meq={:?} mres={:?}",
+            out.summary.moment_equilibrium_error_rel,
+            out.summary.moment_equilibrium_residual_n_m
+        );
     }
 }

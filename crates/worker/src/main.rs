@@ -704,6 +704,9 @@ struct Prepared {
     layout: BodyLayout,
     /// Per tie: the FieldCraft tie name and the user's name.
     tie_names: Vec<(String, String)>,
+    /// For every held 1-based secondary tie node: its eliminated mortar weights `[(main_label, w)]`
+    /// purely in terms of main-side 1-based node labels (for transient theta heat accounting).
+    tie_mortar_weights: BTreeMap<u32, Vec<(u32, f64)>>,
     /// The contact pairs and stabilization springs of a nonlinear static study (empty otherwise).
     contacts: nonlinear::ContactModel,
 }
@@ -1272,13 +1275,23 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         collected_ties.push((idx, tie, main, secondary));
     }
 
-    // Resolve compatible prescribed temperatures crossing bonded thermal interfaces (and reject
-    // genuine temperature conflicts with a thermal-specific diagnostic).
-    if matches!(job.analysis, WireAnalysisType::Thermal | WireAnalysisType::ThermalStress { .. } | WireAnalysisType::TransientThermal { .. })
-        && !collected_ties.is_empty()
-    {
-        resolve_thermal_tie_bcs(&qmesh, &mut collected_constraints, &collected_ties)?;
-    }
+    let is_thermal =
+        matches!(job.analysis, WireAnalysisType::Thermal | WireAnalysisType::ThermalStress { .. } | WireAnalysisType::TransientThermal { .. });
+    let is_structural = job.analysis.uses_structural();
+
+    // B3: Validate all prescribed-temperature conflicts on shared nodes before any tie orientation
+    // choice or redundant-node deduplication, regardless of tie direction or constraint order.
+    let prescribed_temps = if is_thermal { collect_prescribed_temperatures(&collected_constraints)? } else { BTreeMap::new() };
+
+    // B6 / B8 / B10: Analyze bonded ties, prefer the orientation that preserves linear conduction
+    // and moment equilibrium (and avoids over-constrained secondary thermal faces), refuse
+    // unsupported partial overhangs or structural gaps, and resolve compatible prescribed
+    // temperatures across ties using curved sub-facets and exact mortar weights.
+    let tie_mortar_weights = if !collected_ties.is_empty() {
+        resolve_ties_and_thermal_bcs(&qmesh, is_thermal, is_structural, &prescribed_temps, &mut collected_constraints, &mut collected_ties)?
+    } else {
+        BTreeMap::new()
+    };
 
     // Apply constraints.
     for (idx, c, group) in collected_constraints {
@@ -1381,176 +1394,467 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         cad_volume_error_rel,
         layout,
         tie_names,
+        tie_mortar_weights,
         contacts: nonlinear::ContactModel { names: contact_names, stabilization },
     })
 }
 
-/// One main-side triangular face of a tie for thermal BC compatibility checks.
-struct ThermalTieMainFace {
-    /// 1-based node labels of the face (`tri3` or `tri6`: `[c0, c1, c2, m01, m12, m20]`).
-    nodes: Vec<u32>,
+/// Temperature compatibility tolerance (K) for shared nodes and bonded thermal interfaces.
+const TEMP_COMPAT_TOL_K: f64 = 1e-6;
+
+/// One linear sub-facet of a main-side tie face (`tri3` or one of the 4 curved sub-triangles of a
+/// `tri6` face) for curved/planar thermal BC compatibility checks.
+struct ThermalTieSubFacet {
+    /// 1-based node labels of the 3 sub-facet vertices.
+    nodes: [u32; 3],
     corners: [[f64; 3]; 3],
     reach: f64,
     max_edge: f64,
 }
 
-/// For thermal studies with bonded ties, check every prescribed-temperature node on a tie's
-/// secondary surface against the projected main surface:
-/// - Compatible (`|T_sec − T_main| <= 1e-6 K` on all active supporting main nodes): drop the
-///   redundant Dirichlet constraint on the secondary node so mortar elimination does not fail on a
-///   duplicate Kelvin temperature constraint at crosspoints.
+/// B3: Collect every prescribed temperature by 1-based node label and reject any node assigned
+/// conflicting temperatures by two boundary conditions before any tie deduplication happens.
+fn collect_prescribed_temperatures(constraints: &[(usize, &WireConstraint, BoundGroup)]) -> Result<BTreeMap<u32, (f64, String)>, WorkerError> {
+    let mut prescribed: BTreeMap<u32, (f64, String)> = BTreeMap::new();
+    for (_, c, group) in constraints {
+        if let WireConstraint::Temperature { name, temperature_c, .. } = c {
+            let t_k = thermal::kelvin(*temperature_c);
+            for &node_label in &group.nodes {
+                if let Some((prev_k, prev_name)) = prescribed.get(&node_label) {
+                    if (prev_k - t_k).abs() > TEMP_COMPAT_TOL_K {
+                        return Err(WorkerError::invalid_hint(
+                            Some(name),
+                            format!(
+                                "node {node_label} has conflicting prescribed temperatures ({:.2} °C from '{}' and {:.2} °C from '{}')",
+                                thermal::celsius(*prev_k),
+                                prev_name,
+                                *temperature_c,
+                                name,
+                            ),
+                            "Use matching temperatures where fixed-temperature boundaries meet, or remove one of the conflicting temperature boundaries.",
+                        ));
+                    }
+                } else {
+                    prescribed.insert(node_label, (t_k, name.clone()));
+                }
+            }
+        }
+    }
+    Ok(prescribed)
+}
+
+/// Build the curved linear sub-facets of `main_faces` (`tri3` as 1 triangle; `tri6` split via
+/// `fieldcraft_fem::mortar::facets(6)` into 4 triangles through the actual curved mid-side nodes).
+fn build_main_subfacets(qmesh: &QualityMesh, main_faces: &[ElementFace], position_tolerance_m: Option<f64>) -> Vec<ThermalTieSubFacet> {
+    let kind_faces = qmesh.kind.faces();
+    let mut out = Vec::with_capacity(main_faces.len());
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    for ef in main_faces {
+        let Some(conn) = (ef.element as usize).checked_sub(1).and_then(|e| qmesh.elements.get(e)) else {
+            continue;
+        };
+        let Some(slots) = (ef.face as usize).checked_sub(1).and_then(|f| kind_faces.get(f)) else {
+            continue;
+        };
+        let mut nodes = Vec::with_capacity(slots.len());
+        let mut pts = Vec::with_capacity(slots.len());
+        let mut valid = true;
+        for &slot in *slots {
+            let Some(&n0) = conn.get(slot) else {
+                valid = false;
+                break;
+            };
+            let Some(&p) = qmesh.points.get(n0 as usize) else {
+                valid = false;
+                break;
+            };
+            nodes.push(n0 + 1);
+            pts.push(p);
+        }
+        if !valid || pts.len() < 3 || conn.len() < 4 {
+            continue;
+        }
+        let area_vec = fieldcraft_fem::mortar::face_area_vector(&pts).unwrap_or([0.0; 3]);
+        let face_area = vec3_norm(area_vec);
+        let max_face_edge = vec3_norm(sub(pts[1], pts[0])).max(vec3_norm(sub(pts[2], pts[0]))).max(vec3_norm(sub(pts[2], pts[1])));
+        let tet_vol = match (
+            qmesh.points.get(conn[0] as usize),
+            qmesh.points.get(conn[1] as usize),
+            qmesh.points.get(conn[2] as usize),
+            qmesh.points.get(conn[3] as usize),
+        ) {
+            (Some(&a), Some(&b), Some(&c), Some(&d)) => {
+                let (u, v, w) = (sub(b, a), sub(c, a), sub(d, a));
+                let det = u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0]);
+                det.abs() / 6.0
+            }
+            _ => 0.0,
+        };
+        let thickness = if tet_vol > 0.0 && face_area > 0.0 { tet_vol / face_area } else { max_face_edge };
+        let reach = position_tolerance_m.unwrap_or(0.5 * thickness);
+        let Some(sub_facets) = fieldcraft_fem::mortar::facets(pts.len()) else {
+            continue;
+        };
+        for facet in sub_facets {
+            if facet.len() < 3 {
+                continue;
+            }
+            let (Some(&n0), Some(&n1), Some(&n2)) = (nodes.get(facet[0]), nodes.get(facet[1]), nodes.get(facet[2])) else {
+                continue;
+            };
+            let (Some(&p0), Some(&p1), Some(&p2)) = (pts.get(facet[0]), pts.get(facet[1]), pts.get(facet[2])) else {
+                continue;
+            };
+            let max_edge = vec3_norm(sub(p1, p0)).max(vec3_norm(sub(p2, p0))).max(vec3_norm(sub(p2, p1)));
+            out.push(ThermalTieSubFacet { nodes: [n0, n1, n2], corners: [p0, p1, p2], reach, max_edge });
+        }
+    }
+    out
+}
+
+/// Result of projecting one prescribed secondary node onto the main surface's curved sub-facets.
+enum SubFacetMatch {
+    /// Prescribed main vertices cover `>= 95%` of the projection weights, interpolating to `t_k`.
+    Prescribed(f64),
+    /// A single prescribed main vertex carries `> 50%` of the weight and disagrees with `t_sec_k`.
+    ConflictingVertex(f64),
+    /// Main surface at this location is unconstrained (or no sub-facet was within reach).
+    Unconstrained,
+}
+
+/// Project secondary node `s_label` (at `p_s`) onto the main sub-facets indexed by `grid`.
+fn project_prescribed_onto_subfacets(
+    s_label: u32,
+    p_s: [f64; 3],
+    t_sec_k: f64,
+    subfacets: &[ThermalTieSubFacet],
+    grid: &fieldcraft_fem::contact::Grid,
+    candidates: &mut Vec<u32>,
+    prescribed: &BTreeMap<u32, (f64, String)>,
+) -> SubFacetMatch {
+    const ACTIVE_EPS: f64 = 1e-6;
+    const PRESCRIBED_COVER_MIN: f64 = 0.95;
+
+    grid.candidates_in(&fieldcraft_fem::contact::bounds(&[p_s], 0.0), candidates);
+    let mut best: Option<(&ThermalTieSubFacet, fieldcraft_fem::contact::Projection)> = None;
+    for &c in candidates.iter() {
+        let Some(sf) = subfacets.get(c as usize) else {
+            continue;
+        };
+        if sf.nodes.contains(&s_label) {
+            continue;
+        }
+        let Some(proj) = fieldcraft_fem::contact::closest_point(&sf.corners, p_s) else {
+            continue;
+        };
+        let lateral_tol = 1e-2 * sf.max_edge.max(1e-6) + 1e-7;
+        if proj.gap.abs() > sf.reach || proj.lateral > lateral_tol {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(_, prev)| proj.distance < prev.distance) {
+            best = Some((sf, proj));
+        }
+    }
+    let Some((sf, proj)) = best else {
+        return SubFacetMatch::Unconstrained;
+    };
+    let mut w_pres = 0.0;
+    let mut wt_pres = 0.0;
+    let mut conflict_t = None;
+    for (&node_label, &w) in sf.nodes.iter().zip(&proj.weights) {
+        if w <= ACTIVE_EPS {
+            continue;
+        }
+        if let Some(&(tk, _)) = prescribed.get(&node_label) {
+            w_pres += w;
+            wt_pres += w * tk;
+            if w > 0.5 && (tk - t_sec_k).abs() > TEMP_COMPAT_TOL_K {
+                conflict_t = Some(tk);
+            }
+        }
+    }
+    if w_pres >= PRESCRIBED_COVER_MIN {
+        return SubFacetMatch::Prescribed(wt_pres / w_pres);
+    }
+    if let Some(tk) = conflict_t {
+        return SubFacetMatch::ConflictingVertex(tk);
+    }
+    SubFacetMatch::Unconstrained
+}
+
+/// Count prescribed secondary nodes whose opposite main surface location is unconstrained (used to
+/// prefer putting a prescribed-temperature tied face on the main side when both tie orientations
+/// preserve linear conduction).
+fn count_unmatched_prescribed_secondary(
+    qmesh: &QualityMesh,
+    main_faces: &[ElementFace],
+    secondary_nodes: &BTreeSet<u32>,
+    position_tolerance_m: Option<f64>,
+    prescribed: &BTreeMap<u32, (f64, String)>,
+) -> usize {
+    if !secondary_nodes.iter().any(|n| prescribed.contains_key(n)) {
+        return 0;
+    }
+    let subfacets = build_main_subfacets(qmesh, main_faces, position_tolerance_m);
+    if subfacets.is_empty() {
+        return 0;
+    }
+    let boxes: Vec<fieldcraft_fem::contact::Aabb> = subfacets.iter().map(|sf| fieldcraft_fem::contact::bounds(&sf.corners, sf.reach)).collect();
+    let grid = fieldcraft_fem::contact::Grid::new(&boxes, 4 * boxes.len() + 64);
+    let mut candidates = Vec::new();
+    let mut unmatched = 0usize;
+    for &s_label in secondary_nodes {
+        let Some(&(t_sec_k, _)) = prescribed.get(&s_label) else {
+            continue;
+        };
+        let Some(&p_s) = (s_label as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)) else {
+            continue;
+        };
+        if matches!(
+            project_prescribed_onto_subfacets(s_label, p_s, t_sec_k, &subfacets, &grid, &mut candidates, prescribed),
+            SubFacetMatch::Unconstrained
+        ) {
+            unmatched += 1;
+        }
+    }
+    unmatched
+}
+
+/// B6 / B8 / B10: Analyze every bonded tie in both orientations, choose the orientation that
+/// preserves linear fields and avoids over-constrained prescribed secondary faces, refuse
+/// unsupported partial overhangs or structural gaps that cannot conserve, and resolve compatible
+/// prescribed temperatures across ties. Returns the combined eliminated mortar weights per
+/// secondary node for downstream diagnostics (transient theta heat accounting).
+fn resolve_ties_and_thermal_bcs(
+    qmesh: &QualityMesh,
+    is_thermal: bool,
+    is_structural: bool,
+    prescribed: &BTreeMap<u32, (f64, String)>,
+    constraints: &mut [(usize, &WireConstraint, BoundGroup)],
+    ties: &mut [(usize, &fx_sim_wire::WireTie, BoundGroup, BoundGroup)],
+) -> Result<BTreeMap<u32, Vec<(u32, f64)>>, WorkerError> {
+    // Nodes carrying a nonzero mechanical prescribed displacement (avoid moving these onto a
+    // tie's secondary side when choosing between two otherwise clean orientations).
+    let mut nonzero_disp_nodes: BTreeSet<u32> = BTreeSet::new();
+    if is_structural {
+        for (_, c, group) in constraints.iter() {
+            match c {
+                WireConstraint::Displacement { values_m, .. } if values_m.iter().any(|v| v.is_some_and(|x| x.abs() > 1e-12)) => {
+                    nonzero_disp_nodes.extend(group.nodes.iter().copied());
+                }
+                WireConstraint::Cylindrical { radial_m, axial_m, tangential_m, .. }
+                    if [radial_m, axial_m, tangential_m].iter().any(|v| v.is_some_and(|x| x.abs() > 1e-12)) =>
+                {
+                    nonzero_disp_nodes.extend(group.nodes.iter().copied());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut chosen_mortars: Vec<assembly::MortarTieAnalysis> = Vec::with_capacity(ties.len());
+    for i in 0..ties.len() {
+        // Check whether swapping tie `i` would collide with another tie's main or secondary nodes.
+        let can_swap = {
+            let new_sec = &ties[i].2.nodes;
+            ties.iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .all(|(_, (_, _, other_main, other_sec))| new_sec.is_disjoint(&other_main.nodes) && new_sec.is_disjoint(&other_sec.nodes))
+        };
+
+        let tie_ref = ties[i].1;
+        let pos_tol = tie_ref.position_tolerance_m;
+        let tie_name = tie_ref.name.as_str();
+        let fwd = assembly::analyze_mortar_tie(qmesh, &ties[i].2.faces, &ties[i].3.faces, &ties[i].3.nodes, pos_tol);
+        let rev = assembly::analyze_mortar_tie(qmesh, &ties[i].3.faces, &ties[i].2.faces, &ties[i].2.nodes, pos_tol);
+
+        // Disjoint tie (no nodes within tolerance in either direction): let FieldCraft emit its
+        // free-nodes warning without rejecting.
+        if fwd.held_nodes == 0 && rev.held_nodes == 0 {
+            chosen_mortars.push(fwd);
+            continue;
+        }
+
+        let fwd_clean = fwd.preserves_linear();
+        let rev_clean = rev.preserves_linear();
+        let (swap, chosen) = match (fwd_clean, rev_clean) {
+            (false, false) => {
+                return Err(WorkerError::invalid_hint(
+                    Some(tie_name),
+                    format!(
+                        "tie '{tie_name}' connects faces with a partial or mismatched overlap (forward covers {:.1}% of secondary area with {} uncovered node(s); reversed covers {:.1}% with {} uncovered node(s)) that cannot conserve linear conduction or moment equilibrium",
+                        fwd.coverage_ratio * 100.0,
+                        fwd.free_nodes,
+                        rev.coverage_ratio * 100.0,
+                        rev.free_nodes,
+                    ),
+                    "Split the overhanging faces along their shared contact boundary so one side lies wholly within the other, or make the bonded faces match.",
+                ));
+            }
+            (false, true) => {
+                if !can_swap {
+                    return Err(WorkerError::invalid_hint(
+                        Some(tie_name),
+                        format!(
+                            "tie '{tie_name}' has an overhanging secondary face ({:.1}% covered, {} uncovered node(s)) and cannot be reoriented because of another tie sharing its faces",
+                            fwd.coverage_ratio * 100.0,
+                            fwd.free_nodes,
+                        ),
+                        "Swap the tie's main and secondary faces, or split the overhanging face along the shared contact boundary.",
+                    ));
+                }
+                (true, rev)
+            }
+            (true, false) => (false, fwd),
+            (true, true) => {
+                // Both orientations preserve linear fields. For thermal studies, prefer putting a
+                // face with unmatched prescribed temperatures on the main side so secondary nodes
+                // are not over-constrained against a coarser unconstrained main mesh (B10).
+                let prefer_swap = if is_thermal && !prescribed.is_empty() && can_swap {
+                    let rev_hits_nonzero_disp = ties[i].2.nodes.iter().any(|n| nonzero_disp_nodes.contains(n));
+                    if rev_hits_nonzero_disp {
+                        false
+                    } else {
+                        let fwd_unmatched = count_unmatched_prescribed_secondary(qmesh, &ties[i].2.faces, &ties[i].3.nodes, pos_tol, prescribed);
+                        let rev_unmatched = count_unmatched_prescribed_secondary(qmesh, &ties[i].3.faces, &ties[i].2.nodes, pos_tol, prescribed);
+                        fwd_unmatched > rev_unmatched
+                    }
+                } else {
+                    false
+                };
+                if prefer_swap { (true, rev) } else { (false, fwd) }
+            }
+        };
+
+        if swap {
+            let slot = &mut ties[i];
+            std::mem::swap(&mut slot.2, &mut slot.3);
+        }
+
+        // B8: Structural mortar ties equate displacements without a rigid-arm moment offset across
+        // a physical separation gap; refuse bridged gaps that cannot conserve moment equilibrium.
+        if is_structural && chosen.has_structural_gap() {
+            return Err(WorkerError::invalid_hint(
+                Some(tie_name),
+                format!(
+                    "tie '{tie_name}' bridges a {:.3} mm gap between faces, which cannot transmit offset moments and would violate moment equilibrium",
+                    chosen.mean_gap * 1e3,
+                ),
+                "Position the bonded faces so they touch directly, or model the bridged connection with solid geometry or a connector.",
+            ));
+        }
+
+        chosen_mortars.push(chosen);
+    }
+
+    if is_thermal && !prescribed.is_empty() {
+        resolve_thermal_tie_bcs(qmesh, prescribed, constraints, ties, &chosen_mortars)?;
+    }
+
+    let mut combined_weights: BTreeMap<u32, Vec<(u32, f64)>> = BTreeMap::new();
+    for mortar in chosen_mortars {
+        for (s_label, terms) in mortar.expanded_weights {
+            combined_weights.entry(s_label).or_insert(terms);
+        }
+    }
+    Ok(combined_weights)
+}
+
+/// For thermal studies with bonded ties, check every prescribed-temperature node on each tie's
+/// secondary surface against both the curved sub-facets of the main surface and the exact mortar
+/// weights:
+/// - Compatible (`|T_sec − T_main| <= 1e-6 K`): drop the redundant Dirichlet constraint on the
+///   secondary node so mortar elimination does not fail on a duplicate Kelvin constraint.
 /// - Conflicting (`|T_sec − T_main| > 1e-6 K`): reject immediately with a thermal-specific error
 ///   and [`errors::THERMAL_TIE_PRESCRIBED_HINT`].
 /// - Unconstrained on the main side: keep the secondary node's prescribed temperature.
 fn resolve_thermal_tie_bcs(
     qmesh: &QualityMesh,
+    prescribed: &BTreeMap<u32, (f64, String)>,
     constraints: &mut [(usize, &WireConstraint, BoundGroup)],
     ties: &[(usize, &fx_sim_wire::WireTie, BoundGroup, BoundGroup)],
+    mortars: &[assembly::MortarTieAnalysis],
 ) -> Result<(), WorkerError> {
-    const ACTIVE_EPS: f64 = 1e-6;
-    const TEMP_COMPAT_TOL_K: f64 = 1e-6;
-
-    // 1-based node label -> (prescribed temperature in kelvin, user BC name).
-    let mut prescribed: BTreeMap<u32, (f64, String)> = BTreeMap::new();
-    for (_, c, group) in constraints.iter() {
-        if let WireConstraint::Temperature { name, temperature_c, .. } = c {
-            let t_k = thermal::kelvin(*temperature_c);
-            for &node_label in &group.nodes {
-                prescribed.entry(node_label).or_insert_with(|| (t_k, name.clone()));
-            }
-        }
-    }
-    if prescribed.is_empty() {
-        return Ok(());
-    }
-
-    let kind_faces = qmesh.kind.faces();
     let mut redundant: BTreeSet<u32> = BTreeSet::new();
 
-    for (_, tie, main_group, secondary_group) in ties {
-        let mut main_faces = Vec::with_capacity(main_group.faces.len());
-        for ef in &main_group.faces {
-            let Some(conn) = (ef.element as usize).checked_sub(1).and_then(|e| qmesh.elements.get(e)) else { continue };
-            let Some(slots) = (ef.face as usize).checked_sub(1).and_then(|f| kind_faces.get(f)) else { continue };
-            let mut nodes = Vec::with_capacity(slots.len());
-            let mut pts = Vec::with_capacity(slots.len());
-            let mut valid = true;
-            for &slot in *slots {
-                let Some(&n0) = conn.get(slot) else {
-                    valid = false;
-                    break;
-                };
-                let Some(&p) = qmesh.points.get(n0 as usize) else {
-                    valid = false;
-                    break;
-                };
-                nodes.push(n0 + 1);
-                pts.push(p);
-            }
-            if !valid || pts.len() < 3 || conn.len() < 4 {
-                continue;
-            }
-            let corners = [pts[0], pts[1], pts[2]];
-            let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-            let e01 = sub(corners[1], corners[0]);
-            let e02 = sub(corners[2], corners[0]);
-            let e12 = sub(corners[2], corners[1]);
-            let max_edge = vec3_norm(e01).max(vec3_norm(e02)).max(vec3_norm(e12));
-            let face_area = 0.5 * vec3_norm(vec3_cross(e01, e02));
-            let tet_vol = match (
-                qmesh.points.get(conn[0] as usize),
-                qmesh.points.get(conn[1] as usize),
-                qmesh.points.get(conn[2] as usize),
-                qmesh.points.get(conn[3] as usize),
-            ) {
-                (Some(&a), Some(&b), Some(&c), Some(&d)) => {
-                    let (u, v, w) = (sub(b, a), sub(c, a), sub(d, a));
-                    let det = u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0]);
-                    det.abs() / 6.0
-                }
-                _ => 0.0,
-            };
-            let thickness = if tet_vol > 0.0 && face_area > 0.0 { tet_vol / face_area } else { max_edge };
-            let reach = tie.position_tolerance_m.unwrap_or(0.5 * thickness);
-            main_faces.push(ThermalTieMainFace { nodes, corners, reach, max_edge });
-        }
-        if main_faces.is_empty() {
+    for ((_, tie, main_group, secondary_group), mortar) in ties.iter().zip(mortars) {
+        if mortar.held_nodes == 0 {
             continue;
         }
-        let boxes: Vec<fieldcraft_fem::contact::Aabb> = main_faces.iter().map(|f| fieldcraft_fem::contact::bounds(&f.corners, f.reach)).collect();
+        let subfacets = build_main_subfacets(qmesh, &main_group.faces, tie.position_tolerance_m);
+        let boxes: Vec<fieldcraft_fem::contact::Aabb> = subfacets.iter().map(|sf| fieldcraft_fem::contact::bounds(&sf.corners, sf.reach)).collect();
         let grid = fieldcraft_fem::contact::Grid::new(&boxes, 4 * boxes.len() + 64);
         let mut candidates = Vec::new();
 
+        let conflict_err = |t_sec_k: f64, sec_bc_name: &str, t_main_k: f64| {
+            WorkerError::invalid_hint(
+                Some(&tie.name),
+                format!(
+                    "tie '{}' connects conflicting prescribed temperatures ({:.2} °C from '{}' and {:.2} °C on the opposite side)",
+                    tie.name,
+                    thermal::celsius(t_sec_k),
+                    sec_bc_name,
+                    thermal::celsius(t_main_k),
+                ),
+                errors::THERMAL_TIE_PRESCRIBED_HINT,
+            )
+        };
+
         for &s_label in &secondary_group.nodes {
-            let Some((t_sec_k, sec_bc_name)) = prescribed.get(&s_label) else { continue };
-            let Some(&p_s) = (s_label as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)) else { continue };
-            grid.candidates_in(&fieldcraft_fem::contact::bounds(&[p_s], 0.0), &mut candidates);
-
-            let mut best: Option<(&ThermalTieMainFace, fieldcraft_fem::contact::Projection)> = None;
-            for &c in &candidates {
-                let Some(mf) = main_faces.get(c as usize) else { continue };
-                if mf.nodes.contains(&s_label) {
-                    continue;
-                }
-                let Some(proj) = fieldcraft_fem::contact::closest_point(&mf.corners, p_s) else { continue };
-                let lateral_tol = 1e-4 * mf.max_edge.max(1e-6) + 1e-9;
-                if proj.gap.abs() > mf.reach || proj.lateral > lateral_tol {
-                    continue;
-                }
-                let better = best.as_ref().is_none_or(|(_, prev)| proj.distance < prev.distance);
-                if better {
-                    best = Some((mf, proj));
-                }
-            }
-
-            let Some((mf, proj)) = best else { continue };
-            let [l0, l1, l2] = [proj.weights[0], proj.weights[1], proj.weights[2]];
-            let (weights, active): (Vec<f64>, Vec<bool>) = if mf.nodes.len() == 6 {
-                (
-                    vec![l0 * (2.0 * l0 - 1.0), l1 * (2.0 * l1 - 1.0), l2 * (2.0 * l2 - 1.0), 4.0 * l0 * l1, 4.0 * l1 * l2, 4.0 * l2 * l0],
-                    vec![
-                        l0 > ACTIVE_EPS,
-                        l1 > ACTIVE_EPS,
-                        l2 > ACTIVE_EPS,
-                        l0 > ACTIVE_EPS && l1 > ACTIVE_EPS,
-                        l1 > ACTIVE_EPS && l2 > ACTIVE_EPS,
-                        l2 > ACTIVE_EPS && l0 > ACTIVE_EPS,
-                    ],
-                )
-            } else {
-                (vec![l0, l1, l2], vec![l0 > ACTIVE_EPS, l1 > ACTIVE_EPS, l2 > ACTIVE_EPS])
+            let Some((t_sec_k, sec_bc_name)) = prescribed.get(&s_label) else {
+                continue;
+            };
+            let Some(terms) = mortar.expanded_weights.get(&s_label) else {
+                continue;
+            };
+            let Some(&p_s) = (s_label as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)) else {
+                continue;
             };
 
-            let mut all_prescribed = true;
-            let mut active_count = 0usize;
-            let mut t_main_k = 0.0;
-            for ((&node_label, &w), &is_active) in mf.nodes.iter().zip(&weights).zip(&active) {
-                if !is_active {
-                    continue;
+            // 1. Curved sub-facet projection check (handles planar and curved tri3/tri6 rims).
+            match project_prescribed_onto_subfacets(s_label, p_s, *t_sec_k, &subfacets, &grid, &mut candidates, prescribed) {
+                SubFacetMatch::Prescribed(t_main_k) => {
+                    if (t_main_k - *t_sec_k).abs() <= TEMP_COMPAT_TOL_K {
+                        redundant.insert(s_label);
+                        continue;
+                    }
+                    return Err(conflict_err(*t_sec_k, sec_bc_name, t_main_k));
                 }
-                active_count += 1;
-                if let Some(&(tk, _)) = prescribed.get(&node_label) {
-                    t_main_k += w * tk;
+                SubFacetMatch::ConflictingVertex(t_main_k) => {
+                    return Err(conflict_err(*t_sec_k, sec_bc_name, t_main_k));
+                }
+                SubFacetMatch::Unconstrained => {}
+            }
+
+            // 2. Exact mortar-row fallback: catches any secondary node whose mortar support is
+            //    dominated by prescribed main nodes (including near-repeated rows in FieldCraft).
+            let mut w_pres_sum = 0.0;
+            let mut wt_pres_sum = 0.0;
+            let mut w_free_max = 0.0_f64;
+            let mut w_gross = 0.0;
+            for &(m_label, w) in terms {
+                w_gross += w.abs();
+                if let Some(&(tk, _)) = prescribed.get(&m_label) {
+                    w_pres_sum += w;
+                    wt_pres_sum += w * tk;
                 } else {
-                    all_prescribed = false;
-                    break;
+                    w_free_max = w_free_max.max(w.abs());
                 }
             }
-            if all_prescribed && active_count > 0 {
-                if (t_main_k - *t_sec_k).abs() <= TEMP_COMPAT_TOL_K {
+            if w_pres_sum.abs() > 0.5 && w_free_max <= 1e-3 * w_gross {
+                let t_mortar_k = wt_pres_sum / w_pres_sum;
+                if (t_mortar_k - *t_sec_k).abs() <= TEMP_COMPAT_TOL_K {
                     redundant.insert(s_label);
                 } else {
-                    return Err(WorkerError::invalid_hint(
-                        Some(&tie.name),
-                        format!(
-                            "tie '{}' connects conflicting prescribed temperatures ({:.2} °C from '{}' and {:.2} °C on the opposite side)",
-                            tie.name,
-                            thermal::celsius(*t_sec_k),
-                            sec_bc_name,
-                            thermal::celsius(t_main_k),
-                        ),
-                        errors::THERMAL_TIE_PRESCRIBED_HINT,
-                    ));
+                    return Err(conflict_err(*t_sec_k, sec_bc_name, t_mortar_k));
+                }
+            } else if w_pres_sum > 0.5 {
+                let mut sig_pres = terms.iter().filter(|&&(m, w)| w.abs() > 1e-3 * w_gross && prescribed.contains_key(&m)).peekable();
+                let all_pres_conflict = sig_pres.peek().is_some()
+                    && sig_pres.all(|&(m, _)| prescribed.get(&m).is_some_and(|&(tk, _)| (tk - *t_sec_k).abs() > TEMP_COMPAT_TOL_K));
+                if all_pres_conflict {
+                    return Err(conflict_err(*t_sec_k, sec_bc_name, wt_pres_sum / w_pres_sum));
                 }
             }
         }
@@ -1585,6 +1889,43 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
     Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
 }
 
+/// Relative force or moment equilibrium residual above which a trust warning is surfaced.
+const EQUILIBRIUM_WARN_REL: f64 = 1e-3;
+
+/// Append explicit equilibrium trust warnings when force or moment residuals exceed
+/// [`EQUILIBRIUM_WARN_REL`], and remove FieldCraft's spurious relative-imbalance warning when
+/// gross-scale force equilibrium is satisfied (e.g. opposing equal pressures whose net sum
+/// cancels to zero).
+fn apply_equilibrium_warnings(
+    warnings: &mut Vec<String>,
+    force_residual_n: f64,
+    force_scale_n: f64,
+    force_err_rel: f64,
+    moment_residual_n_m: f64,
+    moment_scale_n_m: f64,
+    moment_err_rel: f64,
+) {
+    if force_err_rel <= 1e-6 {
+        warnings.retain(|w| !w.starts_with("loads and reactions differ by "));
+    }
+    if moment_err_rel.is_finite() && moment_err_rel > EQUILIBRIUM_WARN_REL && moment_residual_n_m > 1e-12 {
+        warnings.push(format!(
+            "Moment equilibrium residual is {moment_residual_n_m:.3e} N·m ({:.2}% of scale {moment_scale_n_m:.3e} N·m) — check bonded ties, gaps, or supports before trusting the results",
+            moment_err_rel * 100.0,
+        ));
+    }
+    if force_err_rel.is_finite()
+        && force_err_rel > EQUILIBRIUM_WARN_REL
+        && force_residual_n > 1e-12
+        && !warnings.iter().any(|w| w.starts_with("loads and reactions differ by "))
+    {
+        warnings.push(format!(
+            "Force equilibrium residual is {force_residual_n:.3e} N ({:.2}% of scale {force_scale_n:.3e} N) — check supports, ties, or convergence before trusting the results",
+            force_err_rel * 100.0,
+        ));
+    }
+}
+
 /// Compute exact gross-scale force equilibrium and centroidal moment equilibrium for a solved
 /// static or thermal-stress step, populating Protocol v4's equilibrium fields on `summary`.
 pub(crate) fn apply_equilibrium_diagnostics(
@@ -1596,14 +1937,47 @@ pub(crate) fn apply_equilibrium_diagnostics(
     res: &fieldcraft_solver::StaticResult,
     min_force_scale_n: f64,
 ) {
+    apply_equilibrium_diagnostics_full(summary, model, step_name, qmesh, layout, res, min_force_scale_n, false, &|_| 1.0, &[]);
+}
+
+/// Full equilibrium diagnostic supporting linear, thermal-stress and nonlinear static steps
+/// (including deformed lever arms and follower pressures when `deformed == true`, per-load
+/// factors/paths via `load_scale`, and grounded stabilization springs).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_equilibrium_diagnostics_full(
+    summary: &mut WireResultSummary,
+    model: &Model,
+    step_name: &str,
+    qmesh: &QualityMesh,
+    layout: &BodyLayout,
+    res: &fieldcraft_solver::StaticResult,
+    min_force_scale_n: f64,
+    deformed: bool,
+    load_scale: &dyn Fn(&str) -> f64,
+    stabilization: &[nonlinear::Stabilized],
+) {
     let (centroid, l_char) = mesh_centroid_and_diag(qmesh);
     let n = qmesh.points.len();
+    let solver_idx = label_index(&res.nodes);
+    let node_pos = |i0: usize| -> [f64; 3] {
+        let p = qmesh.points.get(i0).copied().unwrap_or(centroid);
+        if !deformed {
+            return p;
+        }
+        let u = u32::try_from(i0 + 1).ok().and_then(|lbl| solver_idx.get(&lbl)).and_then(|&ri| res.displacement.get(ri)).copied().unwrap_or_default();
+        [p[0] + u[0], p[1] + u[1], p[2] + u[2]]
+    };
+
     let mut f_applied = vec![[0.0_f64; 3]; n];
-    let add_node = |vec: &mut [[f64; 3]], label_1based: u32, force: [f64; 3]| {
+    let add_node = |vec: &mut [[f64; 3]], label_1based: u32, force: [f64; 3], scale: f64| {
+        if !(scale.is_finite() && scale != 0.0) {
+            return;
+        }
         if let Some(slot) = (label_1based as usize).checked_sub(1).and_then(|i| vec.get_mut(i)) {
-            for k in 0..3 {
-                if force[k].is_finite() {
-                    slot[k] += force[k];
+            for (acc, &f) in slot.iter_mut().zip(&force) {
+                let fk = f * scale;
+                if fk.is_finite() {
+                    *acc += fk;
                 }
             }
         }
@@ -1612,6 +1986,10 @@ pub(crate) fn apply_equilibrium_diagnostics(
     if let (Ok(resolved), Some(step)) = (model.resolve(), model.step(step_name)) {
         for load_name in &step.loads {
             let Some(load) = model.load(load_name) else { continue };
+            let scale = load_scale(load_name);
+            if !(scale.is_finite() && scale != 0.0) {
+                continue;
+            }
             match load {
                 Load::Force { .. }
                 | Load::Traction { .. }
@@ -1619,7 +1997,7 @@ pub(crate) fn apply_equilibrium_diagnostics(
                 | Load::BearingLoad { .. }
                 | Load::RemoteLoad { .. } => {
                     for &(label, force) in resolved.nodal_loads.get(load_name).map(Vec::as_slice).unwrap_or_default() {
-                        add_node(&mut f_applied, label, force);
+                        add_node(&mut f_applied, label, force, scale);
                     }
                 }
                 Load::Pressure { set, magnitude } => {
@@ -1629,8 +2007,8 @@ pub(crate) fn apply_equilibrium_diagnostics(
                         let mut xyz = Vec::with_capacity(labels.len());
                         let mut ok = true;
                         for &lbl in &labels {
-                            if let Some(&p) = (lbl as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)) {
-                                xyz.push(p);
+                            if let Some(i0) = (lbl as usize).checked_sub(1).filter(|&i| i < n) {
+                                xyz.push(node_pos(i0));
                             } else {
                                 ok = false;
                                 break;
@@ -1639,9 +2017,9 @@ pub(crate) fn apply_equilibrium_diagnostics(
                         if !ok {
                             continue;
                         }
-                        if let Ok(forces) = fieldcraft_fem::face::pressure(&xyz, *magnitude) {
+                        if let Ok(forces) = fieldcraft_fem::face::pressure(&xyz, *magnitude * scale) {
                             for (&lbl, force) in labels.iter().zip(forces) {
-                                add_node(&mut f_applied, lbl, force);
+                                add_node(&mut f_applied, lbl, force, 1.0);
                             }
                         }
                     }
@@ -1673,7 +2051,7 @@ pub(crate) fn apply_equilibrium_diagnostics(
                             && let Ok(forces) = solid.body_force(acceleration.map(|a| rho * a))
                         {
                             for (&ni, force) in conn.iter().zip(forces) {
-                                add_node(&mut f_applied, ni + 1, force);
+                                add_node(&mut f_applied, ni + 1, force, scale);
                             }
                         }
                     }
@@ -1707,7 +2085,7 @@ pub(crate) fn apply_equilibrium_diagnostics(
                             })
                         {
                             for (&ni, force) in conn.iter().zip(forces) {
-                                add_node(&mut f_applied, ni + 1, force);
+                                add_node(&mut f_applied, ni + 1, force, scale);
                             }
                         }
                     }
@@ -1720,10 +2098,11 @@ pub(crate) fn apply_equilibrium_diagnostics(
     let mut nodal_applied_gross = 0.0_f64;
     let mut applied_moment = [0.0_f64; 3];
     let mut nodal_applied_moment_gross = 0.0_f64;
-    for (p, f) in qmesh.points.iter().zip(&f_applied) {
+    for (i0, f) in f_applied.iter().enumerate() {
         let fn_norm = vec3_norm(*f);
         if fn_norm > 0.0 {
             nodal_applied_gross += fn_norm;
+            let p = node_pos(i0);
             let r = [p[0] - centroid[0], p[1] - centroid[1], p[2] - centroid[2]];
             let m = vec3_cross(r, *f);
             for k in 0..3 {
@@ -1743,7 +2122,7 @@ pub(crate) fn apply_equilibrium_diagnostics(
         let rm_norm = vec3_norm(rm);
         if rf_norm > 0.0 || rm_norm > 0.0 {
             nodal_reaction_gross += rf_norm;
-            let p = (label as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)).copied().unwrap_or(centroid);
+            let p = (label as usize).checked_sub(1).map_or(centroid, node_pos);
             let arm = [p[0] - centroid[0], p[1] - centroid[1], p[2] - centroid[2]];
             let cross_r = vec3_cross(arm, rf);
             let m = [cross_r[0] + rm[0], cross_r[1] + rm[1], cross_r[2] + rm[2]];
@@ -1757,7 +2136,8 @@ pub(crate) fn apply_equilibrium_diagnostics(
         let rf = [rp.reaction[0], rp.reaction[1], rp.reaction[2]];
         let rm = [rp.reaction[3], rp.reaction[4], rp.reaction[5]];
         nodal_reaction_gross += vec3_norm(rf);
-        let p = model.node(rp.label).map_or(centroid, |node| node.xyz);
+        let p0 = model.node(rp.label).map_or(centroid, |node| node.xyz);
+        let p = if deformed { [p0[0] + rp.displacement[0], p0[1] + rp.displacement[1], p0[2] + rp.displacement[2]] } else { p0 };
         let arm = [p[0] - centroid[0], p[1] - centroid[1], p[2] - centroid[2]];
         let cross_r = vec3_cross(arm, rf);
         let m = [cross_r[0] + rm[0], cross_r[1] + rm[1], cross_r[2] + rm[2]];
@@ -1767,10 +2147,35 @@ pub(crate) fn apply_equilibrium_diagnostics(
         nodal_reaction_moment_gross += vec3_norm(m);
     }
 
+    // Account for grounded stabilizing springs (contact-held nonlinear bodies).
+    let mut ground_total = [0.0_f64; 3];
+    for stab in stabilization {
+        for &label in &stab.nodes {
+            let Some(u) = solver_idx.get(&label).and_then(|&ri| res.displacement.get(ri)).copied() else {
+                continue;
+            };
+            let fg = [-stab.stiffness_per_node * u[0], -stab.stiffness_per_node * u[1], -stab.stiffness_per_node * u[2]];
+            let fg_norm = vec3_norm(fg);
+            if fg_norm > 0.0 && fg_norm.is_finite() {
+                for (acc, &v) in ground_total.iter_mut().zip(&fg) {
+                    *acc += v;
+                }
+                nodal_reaction_gross += fg_norm;
+                let p = (label as usize).checked_sub(1).map_or(centroid, node_pos);
+                let arm = [p[0] - centroid[0], p[1] - centroid[1], p[2] - centroid[2]];
+                let m = vec3_cross(arm, fg);
+                for (acc, &v) in reaction_moment.iter_mut().zip(&m) {
+                    *acc += v;
+                }
+                nodal_reaction_moment_gross += vec3_norm(m);
+            }
+        }
+    }
+
     let force_residual_n = vec3_norm([
-        res.applied_total[0] + res.reaction_total[0],
-        res.applied_total[1] + res.reaction_total[1],
-        res.applied_total[2] + res.reaction_total[2],
+        res.applied_total[0] + res.reaction_total[0] + ground_total[0],
+        res.applied_total[1] + res.reaction_total[1] + ground_total[1],
+        res.applied_total[2] + res.reaction_total[2] + ground_total[2],
     ]);
     let moment_equiv_force = vec3_norm(applied_moment).max(vec3_norm(reaction_moment)) / l_char;
     let force_scale_n = nodal_applied_gross
@@ -1792,6 +2197,15 @@ pub(crate) fn apply_equilibrium_diagnostics(
     summary.equilibrium_force_scale_n = Some(force_scale_n);
     summary.moment_equilibrium_residual_n_m = Some(moment_residual_n_m);
     summary.moment_equilibrium_error_rel = Some(moment_err_rel);
+    apply_equilibrium_warnings(
+        &mut summary.warnings,
+        force_residual_n,
+        force_scale_n,
+        force_err_rel,
+        moment_residual_n_m,
+        moment_scale_n_m,
+        moment_err_rel,
+    );
 }
 
 /// How long meshing and solving took, and how far the mesh volume is from the CAD volume.
@@ -4169,5 +4583,121 @@ mod tests {
         let sf = vtu::extract_point_scalar(&doc, vtu::VTU_FATIGUE_SF).expect("fatigue_sf");
         let min_vtu_sf = sf.iter().copied().fold(f64::INFINITY, f64::min);
         assert!((min_vtu_sf - fat.min_fatigue_sf).abs() < 1e-3, "volume min SF {min_vtu_sf} vs summary {}", fat.min_fatigue_sf);
+    }
+
+    /// B8: touching bonded shear control (`07i`) balances moments to machine precision without a
+    /// moment warning, whereas a 1 mm separated gap (`07h`) is refused because mortar ties cannot
+    /// transmit the offset couple, and a one-sided overhang (`07j`) automatically orients the tie
+    /// to conserve moment equilibrium.
+    #[test]
+    fn b8_tied_gap_refused_and_touching_and_overhang_conserve_moments() {
+        // 1. Touching shear control (`07i_static_tied_nogap_shear_moment_eq`): 1000 N shear.
+        let touching = tied::assembly_job(
+            "b8-touching-shear",
+            vec![
+                tied::box_body("Body1", [50.0, 10.0, 10.0], [0.0, 0.0, 0.0], steel(), Some(0.004)),
+                tied::box_body("Body2", [50.0, 10.0, 10.0], [0.0, 10.0, 0.0], steel(), Some(0.005)),
+            ],
+            vec![tied::tie("Bond", tied::face(1, "Y_MIN"), tied::face(0, "Y_MAX"))],
+            0.005,
+            vec![tied::fixed_refs("Clamp", vec![tied::face(1, "Y_MAX")])],
+            vec![tied::force_refs("Shear", vec![tied::face(0, "Y_MIN")], [1000.0, 0.0, 0.0])],
+        );
+        let (s_touch, _) = run(&touching).0.expect("touching shear solves");
+        assert!(s_touch.equilibrium_error_rel < 1e-9, "force eq {}", s_touch.equilibrium_error_rel);
+        assert!(s_touch.moment_equilibrium_error_rel.is_some_and(|e| e < 1e-9), "moment eq {:?}", s_touch.moment_equilibrium_error_rel);
+        assert!(s_touch.moment_equilibrium_residual_n_m.is_some_and(|r| r < 1e-9), "moment res {:?}", s_touch.moment_equilibrium_residual_n_m);
+        assert!(
+            !s_touch.warnings.iter().any(|w| w.to_ascii_lowercase().contains("moment equilibrium")),
+            "clean control must not emit moment warning: {:?}",
+            s_touch.warnings
+        );
+
+        // 2. 1 mm separated gap (`07h_static_tied_gap_shear_moment_eq`): refused before solving.
+        let mut gap_tie = tied::tie("Bond", tied::face(1, "Y_MIN"), tied::face(0, "Y_MAX"));
+        gap_tie.position_tolerance_m = Some(0.002);
+        let gapped = tied::assembly_job(
+            "b8-gap-shear",
+            vec![
+                tied::box_body("Body1", [50.0, 10.0, 10.0], [0.0, 0.0, 0.0], steel(), Some(0.005)),
+                tied::box_body("Body2", [50.0, 10.0, 10.0], [0.0, 11.0, 0.0], steel(), Some(0.005)),
+            ],
+            vec![gap_tie],
+            0.005,
+            vec![tied::fixed_refs("Clamp", vec![tied::face(1, "Y_MAX")])],
+            vec![tied::force_refs("Shear", vec![tied::face(0, "Y_MIN")], [1000.0, 0.0, 0.0])],
+        );
+        let err = run(&gapped).0.expect_err("1 mm bridged structural gap must be refused").to_wire();
+        assert_eq!(err.code, WireErrorCode::InvalidInput, "{err:?}");
+        assert!(err.message.contains("gap") && err.message.contains("moment"), "{err:?}");
+
+        // 3. One-sided overhang (`07j_static_overhang_tied_force`): automatically orients smaller
+        //    face as secondary and preserves moment equilibrium.
+        let overhang = tied::assembly_job(
+            "b8-overhang-static",
+            vec![
+                tied::box_body("Body1", [50.0, 10.0, 14.0], [0.0, 0.0, 0.0], steel(), Some(0.005)),
+                tied::box_body("Body2", [50.0, 10.0, 10.0], [0.0, 10.0, 0.0], steel(), Some(0.005)),
+            ],
+            vec![tied::tie("Bond", tied::face(1, "Y_MIN"), tied::face(0, "Y_MAX"))],
+            0.005,
+            vec![tied::fixed_refs("Clamp", vec![tied::face(1, "Y_MAX")])],
+            vec![tied::force_refs("Pull", vec![tied::face(0, "X_MAX")], [1000.0, 0.0, 0.0])],
+        );
+        let (s_over, _) = run(&overhang).0.expect("one-sided overhang reorients and solves");
+        assert!(s_over.moment_equilibrium_error_rel.is_some_and(|e| e < 1e-9), "overhang moment eq {:?}", s_over.moment_equilibrium_error_rel);
+
+        // 4. Mutual partial overhang (neither side contained in the other): refused.
+        let mutual = tied::assembly_job(
+            "b6-mutual-overhang-static",
+            vec![
+                tied::box_body("Body1", [40.0, 10.0, 14.0], [0.0, 0.0, 0.0], steel(), Some(0.006)),
+                tied::box_body("Body2", [40.0, 10.0, 10.0], [10.0, 10.0, 0.0], steel(), Some(0.006)),
+            ],
+            vec![tied::tie("Bond", tied::face(1, "Y_MIN"), tied::face(0, "Y_MAX"))],
+            0.006,
+            vec![tied::fixed_refs("Clamp", vec![tied::face(1, "Y_MAX")])],
+            vec![tied::force_refs("Pull", vec![tied::face(0, "X_MAX")], [1000.0, 0.0, 0.0])],
+        );
+        let err = run(&mutual).0.expect_err("mutual partial overhang must be refused").to_wire();
+        assert_eq!(err.code, WireErrorCode::InvalidInput, "{err:?}");
+        assert!(err.message.contains("overlap"), "{err:?}");
+    }
+
+    /// B8 / balance note: moment residual trust warning triggers above threshold, stays silent on
+    /// clean controls, and opposing static pressures (`04d`) normalize against individual loads
+    /// without FieldCraft's spurious zero-net balance warning.
+    #[test]
+    fn b8_equilibrium_trust_warnings_and_static_opposing_pressure_scale() {
+        let mut warnings = vec!["loads and reactions differ by 1.372e-12 (relative 1.0e0)".to_string()];
+        apply_equilibrium_warnings(&mut warnings, 1e-12, 2000.0, 5e-16, 1e-14, 50.0, 2e-16);
+        assert!(warnings.is_empty(), "spurious balance warning should be stripped: {warnings:?}");
+
+        let mut bad_moment = Vec::new();
+        apply_equilibrium_warnings(&mut bad_moment, 1e-11, 1664.0, 6e-15, 1.0, 21.0, 0.0476);
+        assert!(
+            bad_moment.iter().any(|w| w.contains("Moment equilibrium residual") && w.contains("4.76%")),
+            "expected explicit moment residual trust warning: {bad_moment:?}"
+        );
+
+        let opp_p = oracles::job(
+            "04d-static-opposing-pressure",
+            build_box_geometry_mm(100.0, 10.0, 10.0),
+            oracles::mesh(0.005),
+            vec![oracles::frictionless("SX", &["X_MIN"]), oracles::frictionless("SY", &["Y_MIN"]), oracles::frictionless("SZ", &["Z_MIN"])],
+            vec![
+                WireLoad::Pressure { name: "Ptop".into(), face_refs: Vec::new(), face_names: vec!["Z_MAX".into()], pressure_pa: 1e6 },
+                WireLoad::Pressure { name: "Pbot".into(), face_refs: Vec::new(), face_names: vec!["Z_MIN".into()], pressure_pa: 1e6 },
+            ],
+        );
+        let (s, _) = run(&opp_p).0.expect("static opposing pressures solve");
+        assert!(s.equilibrium_force_scale_n.is_some_and(|v| (v - 2000.0).abs() < 1.0), "{:?}", s.equilibrium_force_scale_n);
+        assert!(s.equilibrium_error_rel < 1e-9, "eq={}", s.equilibrium_error_rel);
+        assert!(s.moment_equilibrium_error_rel.is_some_and(|v| v < 1e-9), "{:?}", s.moment_equilibrium_error_rel);
+        assert!(
+            !s.warnings.iter().any(|w| w.starts_with("loads and reactions differ by ")),
+            "spurious balance warning should not appear: {:?}",
+            s.warnings
+        );
     }
 }

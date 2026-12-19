@@ -64,6 +64,9 @@ pub const MAX_DAMAGE: f64 = 1e6;
 pub const MAX_FATIGUE_SF: f64 = 15.0;
 /// Smallest mean-stress correction denominator.
 const MIN_DENOMINATOR: f64 = 1e-6;
+/// Relative tolerance for static-yield and S–N strength consistency comparisons so nominal
+/// equality (e.g. a uniform bar loaded right at `S_y`) does not false-trigger on round-off.
+const STRENGTH_TOL: f64 = 1e-4;
 
 const OWNER: &str = "fatigue";
 
@@ -460,6 +463,7 @@ fn unit(name: &str) -> &'static str {
 struct BodySpec {
     name: String,
     material_name: String,
+    young_pa: f64,
     yield_pa: Option<f64>,
     max_vm: f64,
     elem_count: usize,
@@ -483,6 +487,7 @@ fn body_specs(job: &WireJob, out: &SolveOutput) -> Result<Vec<BodySpec>, WorkerE
             .map(|(body, bs)| BodySpec {
                 name: body.id.clone(),
                 material_name: body.material.name.clone(),
+                young_pa: body.material.young_pa,
                 yield_pa: positive_finite(body.material.yield_pa),
                 max_vm: bs.max_von_mises_pa,
                 elem_count: bs.element_count,
@@ -493,6 +498,7 @@ fn body_specs(job: &WireJob, out: &SolveOutput) -> Result<Vec<BodySpec>, WorkerE
         Ok(vec![BodySpec {
             name: only.id.clone(),
             material_name: only.material.name.clone(),
+            young_pa: only.material.young_pa,
             yield_pa: positive_finite(only.material.yield_pa),
             max_vm: out.summary.max_von_mises_pa,
             elem_count: out.summary.element_count,
@@ -502,12 +508,108 @@ fn body_specs(job: &WireJob, out: &SolveOutput) -> Result<Vec<BodySpec>, WorkerE
         Ok(vec![BodySpec {
             name: crate::assembly::SINGLE_BODY_ID.to_string(),
             material_name: job.material.name.clone(),
+            young_pa: job.material.young_pa,
             yield_pa: positive_finite(job.material.yield_pa),
             max_vm: out.summary.max_von_mises_pa,
             elem_count: out.summary.element_count,
             face_count: job.geometry.faces.len(),
         }])
     }
+}
+
+/// Explicit model-limit and material-compatibility warnings for a stress–life (S–N) evaluation:
+///
+/// - low-cycle design life (`design_cycles < 10³`), where allowable stress caps at `0.9 S_ut`;
+/// - stresses reaching or exceeding the `0.9 S_ut` low-cycle cutoff (1-cycle model limit);
+/// - stressed bodies whose peak von Mises stress exceeds static yield (elastic S–N invalid);
+/// - study-level S–N curve strengths inconsistent with a stressed body's yield strength
+///   (`S_e > S_y` or `S_ut < S_y`);
+/// - a single shared study-level S–N curve applied across multiple stressed bodies with different
+///   materials.
+fn qualification_warnings(cfg: &WireFatigueConfig, specs: &[BodySpec], evaluated: &[Point], is_multi: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let s_low = LOW_CYCLE_FRACTION * cfg.ultimate_pa;
+    if cfg.design_cycles < LOW_CYCLE_N {
+        warnings.push(format!(
+            "Fatigue: design life ({:.3e} cycles) is below the 1e3-cycle low-cycle limit of the high-cycle Basquin S–N model; allowable alternating \
+stress is capped at 0.9 S_ut ({:.1} MPa), and low-cycle life (< 1e3 cycles) requires a strain-life analysis",
+            cfg.design_cycles,
+            s_low * 1e-6,
+        ));
+    }
+    for (spec, pt) in specs.iter().zip(evaluated) {
+        let max_vm = if spec.max_vm.is_finite() { spec.max_vm.max(0.0) } else { 0.0 };
+        if max_vm <= 0.0 {
+            continue;
+        }
+        let target =
+            if is_multi { format!("body '{}' (material '{}')", spec.name, spec.material_name) } else { format!("material '{}'", spec.material_name) };
+        if !pt.infinite && pt.sigma_eq >= s_low {
+            warnings.push(format!(
+                "Fatigue: equivalent alternating stress in {target} ({:.1} MPa) reached or exceeded the 0.9 S_ut low-cycle cutoff ({:.1} MPa) of \
+the high-cycle Basquin S–N model; predicted life is clamped at the 1-cycle model limit rather than resolving low-cycle life (< 1e3 cycles)",
+                pt.sigma_eq * 1e-6,
+                s_low * 1e-6,
+            ));
+        }
+        if let Some(yield_pa) = spec.yield_pa {
+            if max_vm > yield_pa * (1.0 + STRENGTH_TOL) {
+                warnings.push(format!(
+                    "Fatigue: peak von Mises stress in {target} ({:.1} MPa) exceeds its static yield strength ({:.1} MPa); high-cycle elastic \
+stress–life (S–N) fatigue is not qualified after static yielding — check static yielding and low-cycle plasticity before relying on the \
+fatigue life, damage or safety factor",
+                    max_vm * 1e-6,
+                    yield_pa * 1e-6,
+                ));
+            }
+            if cfg.endurance_pa > yield_pa * (1.0 + STRENGTH_TOL) {
+                warnings.push(format!(
+                    "Fatigue: the study's endurance limit ({:.1} MPa) exceeds {target}'s yield strength ({:.1} MPa); this shared S–N curve is \
+incompatible with {target}'s material strength and can overstate its fatigue life and safety factor",
+                    cfg.endurance_pa * 1e-6,
+                    yield_pa * 1e-6,
+                ));
+            } else if cfg.ultimate_pa < yield_pa * (1.0 - STRENGTH_TOL) {
+                warnings.push(format!(
+                    "Fatigue: the study's ultimate strength ({:.1} MPa) is below {target}'s yield strength ({:.1} MPa); check that the S–N curve \
+matches {target}'s material",
+                    cfg.ultimate_pa * 1e-6,
+                    yield_pa * 1e-6,
+                ));
+            }
+        }
+    }
+    if is_multi {
+        let stressed: Vec<&BodySpec> = specs.iter().filter(|b| b.max_vm.is_finite() && b.max_vm > 0.0).collect();
+        if stressed.len() > 1 {
+            let differs = stressed.first().is_some_and(|first| {
+                stressed.iter().skip(1).any(|other| {
+                    other.material_name != first.material_name
+                        || other.yield_pa != first.yield_pa
+                        || (other.young_pa - first.young_pa).abs() > STRENGTH_TOL * first.young_pa.abs().max(1.0)
+                })
+            });
+            if differs {
+                let mut mats: Vec<&str> = Vec::new();
+                for b in &stressed {
+                    if !mats.contains(&b.material_name.as_str()) {
+                        mats.push(b.material_name.as_str());
+                    }
+                }
+                warnings.push(format!(
+                    "Fatigue: one shared S–N curve (S_ut = {:.1} MPa, S_e = {:.1} MPa at {:.3e} cycles) is applied to all {} stressed bodies \
+across different materials ({}); only Soderberg mean-stress correction uses each body's own yield strength — verify fatigue separately for \
+each material",
+                    cfg.ultimate_pa * 1e-6,
+                    cfg.endurance_pa * 1e-6,
+                    cfg.endurance_cycles,
+                    stressed.len(),
+                    mats.join(", "),
+                ));
+            }
+        }
+    }
+    warnings
 }
 
 /// Prefix sums of `counts` (`[0, c0, c0 + c1, ...]`).
@@ -680,6 +782,7 @@ strength or use Goodman, Gerber or None"
             cfg.design_cycles, min_life_cycles, max_damage
         ));
     }
+    out.summary.warnings.extend(qualification_warnings(cfg, &specs, &evaluated, is_multi));
     Ok(())
 }
 
@@ -1175,5 +1278,85 @@ mod tests {
         // Withholds (returns Ok(None)) if a stressed body lacks yield under Soderberg.
         let no_yield = steel_and_spacer_job(true, None, None);
         assert_eq!(volume_fatigue_arrays(&no_yield, &cfg, &[150e6, 150e6, 20e6, 0.0], &[2, 2]).expect("ok"), None);
+    }
+
+    #[test]
+    fn low_cycle_design_life_and_cutoff_emit_explicit_model_limit_warnings() {
+        let cfg = WireFatigueConfig { design_cycles: 500.0, ..oracle_config(-1.0, WireMeanStressCorrection::Goodman) };
+        let mut below = oracle_bar_job("fat-lowcycle-449", 449e6, cfg.clone());
+        below.material.yield_pa = Some(500e6);
+        let out_449 = crate::SimBackend::solve(&crate::FieldCraftBackend, &below, &mut crate::no_progress()).expect("449 MPa solves");
+        let f_449 = out_449.summary.fatigue.as_ref().expect("449 MPa fatigue");
+        assert!(f_449.min_life_cycles > 1_000.0 && f_449.min_life_cycles < 1_050.0, "{f_449:?}");
+        assert!(f_449.max_damage < 1.0 && f_449.min_fatigue_sf > 1.0, "{f_449:?}");
+        assert!(
+            out_449.summary.warnings.iter().any(|w| w.contains("low-cycle limit") && w.contains("strain-life")),
+            "expected low-cycle design-life warning: {:?}",
+            out_449.summary.warnings
+        );
+        assert!(
+            !out_449.summary.warnings.iter().any(|w| w.contains("low-cycle cutoff")),
+            "449 MPa < 450 MPa must not warn about 0.9 Sut cutoff: {:?}",
+            out_449.summary.warnings
+        );
+
+        let mut at_cutoff = oracle_bar_job("fat-lowcycle-450", 450e6, cfg);
+        at_cutoff.material.yield_pa = Some(500e6);
+        let out_450 = crate::SimBackend::solve(&crate::FieldCraftBackend, &at_cutoff, &mut crate::no_progress()).expect("450 MPa solves");
+        let f_450 = out_450.summary.fatigue.as_ref().expect("450 MPa fatigue");
+        assert_eq!(f_450.min_life_cycles, 1.0, "1-cycle model cutoff preserved: {f_450:?}");
+        assert!(
+            out_450.summary.warnings.iter().any(|w| w.contains("low-cycle limit") && w.contains("strain-life")),
+            "expected low-cycle design-life warning: {:?}",
+            out_450.summary.warnings
+        );
+        assert!(
+            out_450.summary.warnings.iter().any(|w| w.contains("0.9 S_ut low-cycle cutoff") && w.contains("1-cycle model limit")),
+            "expected low-cycle cutoff warning: {:?}",
+            out_450.summary.warnings
+        );
+        assert!(
+            !out_450.summary.warnings.iter().any(|w| w.contains("static yield strength")),
+            "450 MPa < 500 MPa yield must not warn about static yielding: {:?}",
+            out_450.summary.warnings
+        );
+    }
+
+    #[test]
+    fn yielded_body_and_incompatible_shared_curve_emit_explicit_warnings() {
+        // Reproduces mb_fat_yielded_polymer: SteelBar (Sy=250 MPa) at 150 MPa + SoftSpacer (Sy=30 MPa)
+        // at 40 MPa (yielded!) evaluated with a shared steel S-N curve (Sut=500 MPa, Se=200 MPa).
+        let job = steel_and_spacer_job(true, Some(30e6), Some(4_000.0));
+        let out = crate::SimBackend::solve(&crate::FieldCraftBackend, &job, &mut crate::no_progress()).expect("mb yielded polymer solves");
+        let f = out.summary.fatigue.as_ref().expect("fatigue summary preserved");
+        assert_eq!(f.body_results.len(), 2);
+        let w = &out.summary.warnings;
+        assert!(
+            w.iter().any(|m| m.contains("SoftSpacer") && m.contains("exceeds its static yield strength")),
+            "expected static yielding qualification warning for SoftSpacer: {w:?}"
+        );
+        assert!(
+            w.iter().any(|m| m.contains("endurance limit") && m.contains("SoftSpacer") && m.contains("incompatible")),
+            "expected incompatible endurance-limit warning for SoftSpacer: {w:?}"
+        );
+        assert!(
+            w.iter().any(|m| m.contains("one shared S–N curve") && m.contains("Steel") && m.contains("SoftPolymer")),
+            "expected multi-body shared S–N curve warning: {w:?}"
+        );
+
+        // Single-body yielded steel with a compatible steel S-N curve: warns about static yielding
+        // only, without false incompatible-curve or multi-body shared-curve warnings.
+        let cfg = WireFatigueConfig { design_cycles: 1e4, ..oracle_config(-1.0, WireMeanStressCorrection::Goodman) };
+        let yielded_single = oracle_bar_job("fat-yielded-single", 280e6, cfg);
+        let out_s = crate::SimBackend::solve(&crate::FieldCraftBackend, &yielded_single, &mut crate::no_progress()).expect("yielded single solves");
+        let fs = out_s.summary.fatigue.as_ref().expect("fatigue summary");
+        let expected_life = basquin_life_exact(280e6, ORACLE_SUT_PA, ORACLE_SE_PA, 1e6);
+        assert!((fs.min_life_cycles - expected_life).abs() / expected_life < 1e-3, "legitimate Basquin life preserved: {fs:?}");
+        let ws = &out_s.summary.warnings;
+        assert!(
+            ws.iter().any(|m| m.contains("exceeds its static yield strength")),
+            "expected static yield warning on 280 MPa > 250 MPa steel: {ws:?}"
+        );
+        assert!(!ws.iter().any(|m| m.contains("incompatible") || m.contains("one shared S–N curve")), "unexpected shared-curve warning: {ws:?}");
     }
 }

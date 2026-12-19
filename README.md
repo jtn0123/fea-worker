@@ -72,3 +72,9 @@ more. Every gate must pass in CI.
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT licence](LICENSE-MIT) at your option. Contributions are accepted under the same terms.
+
+Third-party notices — including the copyright, permission, and adaptation notices for code in
+`crates/worker/src/drop_test.rs` and `crates/worker/src/assembly.rs` adapted from
+[FieldCraft](https://github.com/tangency-labs/fieldcraft) (`fieldcraft-explicit` and `fieldcraft-solver` at commit
+`cd61ee7077ff6554d1c80d130f92c19815473381`, `MIT OR Apache-2.0`) — are recorded in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

@@ -1,10 +1,12 @@
 //! Phase 5B explicit dynamics drop test: a free body dropped onto a rigid floor plane.
 //!
-//! The study is solved by FieldCraft's explicit central-difference solver
-//! ([`fieldcraft_explicit::solve_explicit`]; Belytschko, Liu, Moran, Elkhodary, *Nonlinear Finite
-//! Elements for Continua and Structures*, 2nd ed., 2014, Box 6.1) on linear Bonet–Burton
-//! average-nodal-pressure tetrahedra, so the mesh is always linear (Tet4): a quadratic setting is
-//! ignored with a warning.
+//! The study is solved by FieldCraft's explicit central-difference operators
+//! ([`fieldcraft_explicit`]; Belytschko, Liu, Moran, Elkhodary, *Nonlinear Finite Elements for
+//! Continua and Structures*, 2nd ed., 2014, Box 6.1) on linear Bonet–Burton average-nodal-pressure
+//! tetrahedra, so the mesh is always linear (Tet4): a quadratic setting is ignored with a warning.
+//! Integration runs in a single streaming pass over the full simulated duration, accumulating
+//! floor-contact events, windowed peak floor force, global peak-stress frame and per-body peak
+//! stresses and displacements at every explicit time step with O(N + E) bounded memory.
 //!
 //! - Every node starts with the drop velocity: by default (`AddToDropHeight`), `√(2 g₀ h)` toward
 //!   the floor (`h` the drop height, `g₀ = 9.80665 m/s²`) plus `initial_velocity_m_s`; in
@@ -26,17 +28,23 @@
 //!   (with plasticity, the struck body's plastic strain there depends on the mesh);
 //! - a time-step collapse: the smallest stable increment below [`DT_COLLAPSE_RATIO`] of the first,
 //!   an element squashed to a fraction of its size. The final increment of a run, cut short to
-//!   land on the step's end, is left out of the smallest increment ([`smallest_increment`]).
+//!   land on the step's end, is left out of the smallest increment ([`record_stable_increment`]).
 //!
-//! Results: `surface_field.bin` (`FXSF` v2) has up to `frames` frames labelled by time with
-//! `von_mises_avg`, `disp_mag`, `disp_x/y/z` and, when plastic, `plastic_strain`;
-//! `volume_field.bin` (`FXVF` v1) holds the frame of the peak stress; [`WireDropSummary`] has the
-//! peaks, the wall force history, the deceleration `F / (m g₀)` and the energy balance.
+//! Results: `surface_field.bin` (`FXSF` v2) has up to `frames` frames (plus the peak-stress frame
+//! if it fell between scheduled frames) labelled by time with `von_mises_avg`, `disp_mag`,
+//! `disp_x/y/z` and, when plastic, `plastic_strain`; `volume_field.bin` (`FXVF` v1) holds the
+//! frame of the peak stress; [`WireDropSummary`] has the peaks, the wall force history, the
+//! deceleration `F / (m g₀)` and the energy balance.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 use std::time::Instant;
 
-use fieldcraft_explicit::{ExplicitResult, Frame, Limits as ExplicitLimits, solve_explicit};
+use fieldcraft_explicit::contact::{Evaluation, Interface};
+use fieldcraft_explicit::elements::{ElementState, Motion, State, Workspace, internal_forces};
+use fieldcraft_explicit::integrate::{BALANCE_TOLERANCE, CONTROLLING, HOURGLASS_TOLERANCE};
+use fieldcraft_explicit::system::{NODE_DOFS, System, Wall};
+use fieldcraft_explicit::{ControllingElement, Energies, Limits as ExplicitLimits};
 use fieldcraft_model::{ExplicitDynamic, Friction, InitialVelocity, Load, Procedure, RigidWall, Set};
 use fx_sim_wire::{
     FIELD_PLASTIC_STRAIN, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireConstraint, WireDropHistoryPoint,
@@ -46,10 +54,10 @@ use fx_sim_wire::{
 use crate::assembly::Assembly;
 use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult};
-use crate::psd::{G0, nodal_frame, slice_peak_or_nan};
+use crate::psd::{G0, nodal_frame};
 use crate::{
-    Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_loads, build_box_geometry_mm, diagnostics, label_index, nonlinear, scalar_field,
-    solver_limits, validate_common, vec3_norm, volume_field, vtu, worker_info,
+    Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_loads, build_box_geometry_mm, diagnostics, nonlinear, scalar_field, solver_limits,
+    validate_common, vec3_norm, volume_field, vtu, worker_info,
 };
 
 /// Name of the FieldCraft explicit dynamic step of a drop test.
@@ -68,11 +76,14 @@ pub const MAX_DURATION_S: f64 = 1.0;
 pub const MAX_FLOOR_FRICTION: f64 = 2.0;
 /// Largest drop height (m) and clearance (m).
 pub const MAX_DROP_HEIGHT_M: f64 = 1_000.0;
-/// History samples over the step (energies and the floor force).
-const HISTORY_SAMPLES: f64 = 2_000.0;
-/// Numbers the impact pass may keep in its frames together (8 bytes each): its frame spacing
-/// grows past one time step only when every step's frame would not fit.
-pub const IMPACT_OUTPUT_VALUES: usize = 12_000_000;
+/// Increments between progress reports (matching `fieldcraft_explicit::integrate`).
+const PROGRESS_EVERY: u64 = 64;
+/// Relative tolerance for comparing integration times against scheduled boundaries.
+const SAME_TIME: f64 = 1e-12;
+/// Hourglass energy below this fraction of the run's largest energy is round-off.
+const HOURGLASS_ROUND_OFF: f64 = 1e-9;
+/// Squared length of a rigid wall normal's free projection below which every component is held.
+const FREE_NORMAL_FLOOR: f64 = 1e-20;
 /// The stable time increment of a run falling below this share of its first one means an element
 /// was squashed to a fraction of its size. A linear tetrahedron's critical increment is its
 /// smallest height over the dilatational wave speed (Belytschko et al. 2014, §6.3), and the wave
@@ -176,7 +187,6 @@ impl DropSettings {
         step.dt_scale = self.dt_scale;
         step.max_increments = MAX_DROP_INCREMENTS;
         step.output_interval = Some(self.duration_s / f64::from(self.frames.saturating_sub(1).max(1)));
-        step.history_interval = Some(self.duration_s / HISTORY_SAMPLES);
         step.nonlinear_geometry = self.nonlinear_geometry;
         Procedure::ExplicitDynamic(step)
     }
@@ -296,28 +306,6 @@ fn explicit_error(e: fieldcraft_explicit::Error) -> WorkerError {
     })
 }
 
-/// Per mesh node: the mean of `per_element` (in `labels` order, element label `e + 1` for mesh
-/// element `e`) over the elements around it.
-fn element_to_nodes(elements: &[Vec<u32>], n: usize, labels: &BTreeMap<u32, usize>, per_element: &[f64]) -> Vec<f64> {
-    let mut sum = vec![0.0; n];
-    let mut count = vec![0u32; n];
-    for (e, conn) in elements.iter().enumerate() {
-        let Some(v) = u32::try_from(e + 1).ok().and_then(|l| labels.get(&l)).and_then(|&k| per_element.get(k)).copied() else {
-            continue;
-        };
-        if !v.is_finite() {
-            continue;
-        }
-        for &node in conn {
-            if let (Some(s), Some(c)) = (sum.get_mut(node as usize), count.get_mut(node as usize)) {
-                *s += v;
-                *c += 1;
-            }
-        }
-    }
-    sum.iter().zip(&count).map(|(s, &c)| if c > 0 { s / f64::from(c) } else { 0.0 }).collect()
-}
-
 /// One explicit frame per mesh node.
 struct NodalFrame {
     time: f64,
@@ -327,16 +315,6 @@ struct NodalFrame {
 }
 
 impl NodalFrame {
-    fn new(frame: &Frame, qmesh_elements: &[Vec<u32>], n: usize, nodes: &BTreeMap<u32, usize>, elements: &BTreeMap<u32, usize>) -> Self {
-        let displacement = (0..n)
-            .map(|i| u32::try_from(i + 1).ok().and_then(|l| nodes.get(&l)).and_then(|&k| frame.displacement.get(k)).copied().unwrap_or_default())
-            .collect();
-        let vm_elem: Vec<f64> = frame.stress.iter().map(fieldcraft_fem::von_mises).collect();
-        let von_mises = element_to_nodes(qmesh_elements, n, elements, &vm_elem);
-        let plastic_strain = (!frame.plastic_strain.is_empty()).then(|| element_to_nodes(qmesh_elements, n, elements, &frame.plastic_strain));
-        NodalFrame { time: frame.time, displacement, von_mises, plastic_strain }
-    }
-
     fn max_displacement(&self) -> f64 {
         self.displacement.iter().map(|u| vec3_norm(*u)).filter(|v| v.is_finite()).fold(0.0, f64::max)
     }
@@ -349,16 +327,6 @@ impl NodalFrame {
 /// `t = 0.25 ms`: the label of a frame at `time` seconds.
 pub fn time_label(time: f64) -> String {
     if time.abs() < 1e-3 { format!("t={:.2} µs", time * 1e6) } else { format!("t={:.3} ms", time * 1e3) }
-}
-
-/// The index of the history sample nearest `time`.
-fn nearest_sample(times: &[f64], time: f64) -> Option<usize> {
-    let at = times.partition_point(|t| *t < time);
-    [at.checked_sub(1), Some(at)].into_iter().flatten().filter(|&k| k < times.len()).min_by(|&a, &b| {
-        let da = times.get(a).map_or(f64::INFINITY, |t| (t - time).abs());
-        let db = times.get(b).map_or(f64::INFINITY, |t| (t - time).abs());
-        da.total_cmp(&db)
-    })
 }
 
 /// Warning when mechanical supports are attached to a drop test: the body falls freely onto
@@ -389,7 +357,9 @@ fn ignored_supports_warning(constraints: &[WireConstraint]) -> Option<String> {
 }
 
 /// Solve a prepared drop test (with its linear mesh): place the floor under the lowest node,
-/// start every node at the drop velocity, integrate in time and write the frames and summary.
+/// start every node at the drop velocity, integrate in time in a single streaming pass (tracking
+/// floor contacts, per-body peak stresses and displacements, and the peak-stress frame at every
+/// explicit time step with bounded memory), and write the frames and summary.
 pub fn solve_drop_test_job(
     job: &WireJob,
     prepared: Prepared,
@@ -406,36 +376,19 @@ pub fn solve_drop_test_job(
         warnings.push("The bodies of a drop test fall together but do not touch each other: only the floor is in contact".into());
     }
 
-    let gravity = drop_model(job, &s, &qmesh, &mut model)?;
+    drop_model(job, &s, &qmesh, &mut model)?;
 
     progress(WireStage::Solving, "Integrating the impact in time", 0.5);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
     let explicit_limits = ExplicitLimits { max_increments: MAX_DROP_INCREMENTS, max_dofs: limits.max_dofs, ..ExplicitLimits::default() };
-    let res = crate::progress::Relay::new(WireStage::Solving, "Integrating the impact in time", 0.5, 0.75)
+    let run = crate::progress::Relay::new(WireStage::Solving, "Integrating the impact in time", 0.5, 0.85)
         .label(&|st| time_progress_label("Impact time", st))
-        .run(progress, || crate::progress::with_threads(threads, || solve_explicit(&model, Some(DROP_STEP), &explicit_limits)))?
-        .map_err(explicit_error)?;
+        .run(progress, || crate::progress::with_threads(threads, || integrate_drop_streaming(&s, &model, &qmesh, &layout, &explicit_limits)))??;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
-    warnings.extend(res.warnings.iter().cloned());
-    if !res.completed {
-        warnings.push(format!(
-            "The drop test stopped at its cap of {MAX_DROP_INCREMENTS} time increments, at t = {:.4e} s of {:.4e} s; shorten the duration or coarsen the mesh",
-            res.time, s.duration_s
-        ));
-    }
-
-    progress(WireStage::RecoveringStress, "Tracking the impact peak at every time step", 0.75);
-    let peak_start = Instant::now();
-    let impact = crate::progress::Relay::new(WireStage::RecoveringStress, "Tracking the impact peak at every time step", 0.75, 0.85)
-        .label(&|st| time_progress_label("Impact peak pass", st))
-        .run(progress, || {
-            crate::progress::with_threads(threads, || impact_pass(job, &s, &model, &qmesh, &layout, &res, v0, gravity, &explicit_limits))
-        })??;
-    let solve_elapsed_ms = solve_elapsed_ms + peak_start.elapsed().as_millis() as u64;
 
     progress(WireStage::RecoveringStress, "Recovering the impact frames", 0.85);
-    finish(job, &s, &qmesh, &layout, &res, impact, v0, warnings, (mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel))
+    finish(job, &s, &qmesh, &layout, run, v0, warnings, (mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel))
 }
 
 /// How an explicit run's progress snapshot reads: `Impact time 1.20 ms of 5.00 ms`, or in µs
@@ -450,13 +403,12 @@ fn time_progress_label(what: &str, st: &fieldcraft_model::progress::State) -> St
 
 /// Completes a prepared drop test's model: the floor `floor_offset_m` below the lowest node,
 /// every node at the drop velocity, and gravity toward the floor unless the study has its own.
-/// Returns the gravity that acts.
 fn drop_model(
     job: &WireJob,
     s: &DropSettings,
     qmesh: &fieldcraft_mesh::tet::QualityMesh,
     model: &mut fieldcraft_model::Model,
-) -> Result<[f64; 3], WorkerError> {
+) -> Result<(), WorkerError> {
     let n_unit = s.unit_normal().ok_or_else(|| WorkerError::invalid(Some("analysis"), "the floor normal must not be zero"))?;
     let v0 = s.initial_velocity();
     let wall_point = floor_point(s, qmesh, n_unit).ok_or_else(|| WorkerError::Internal("the drop test mesh has no nodes".into()))?;
@@ -464,19 +416,12 @@ fn drop_model(
     model.add_set(ALL_NODES_SET, Set { nodes: labels, ..Set::default() })?;
 
     // Gravity toward the floor unless the study brings its own.
-    let own_gravity: Option<[f64; 3]> = active_loads(job).into_iter().find_map(|l| match l {
-        WireLoad::Gravity { acceleration_m_s2, .. } => Some(*acceleration_m_s2),
-        _ => None,
-    });
-    let gravity = match own_gravity {
-        Some(g) => g,
-        None => {
-            let g = n_unit.map(|c| -G0 * c);
-            model.add_load(GRAVITY_LOAD, Load::Gravity { acceleration: g, set: None })?;
-            model.set_load_active(DROP_STEP, GRAVITY_LOAD, true)?;
-            g
-        }
-    };
+    let has_own_gravity = active_loads(job).into_iter().any(|l| matches!(l, WireLoad::Gravity { .. }));
+    if !has_own_gravity {
+        let g = n_unit.map(|c| -G0 * c);
+        model.add_load(GRAVITY_LOAD, Load::Gravity { acceleration: g, set: None })?;
+        model.set_load_active(DROP_STEP, GRAVITY_LOAD, true)?;
+    }
 
     let mut step = model.step(DROP_STEP).cloned().ok_or_else(|| WorkerError::Internal("the drop test has no explicit step".into()))?;
     let Procedure::ExplicitDynamic(explicit) = &mut step.procedure else {
@@ -490,7 +435,7 @@ fn drop_model(
         friction: if s.floor_friction == 0.0 { Friction::NONE } else { Friction::coulomb(s.floor_friction) },
     }];
     model.replace_step(step)?;
-    Ok(gravity)
+    Ok(())
 }
 
 /// A point on the floor: `floor_offset_m` below the lowest node along the unit normal `n`.
@@ -499,12 +444,12 @@ fn floor_point(s: &DropSettings, qmesh: &fieldcraft_mesh::tet::QualityMesh, n: [
     min_proj.is_finite().then(|| n.map(|c| (min_proj - s.floor_offset_m) * c))
 }
 
-/// The smallest time increment of a run's history (`initial` its first increment), leaving out
-/// the last sample: the solver cuts the final increment short to land exactly on the step's end,
-/// so it can be any sliver of a stable step and says nothing about the elements.
-fn smallest_increment(increments: &[f64], initial: f64) -> f64 {
-    let stable = increments.split_last().map_or(increments, |(_, rest)| rest);
-    stable.iter().copied().filter(|d| d.is_finite() && *d > 0.0).fold(initial, f64::min)
+/// Updates the running smallest stable time increment, leaving out the final increment cut short
+/// to land exactly on the step's end (`is_final_sliver`).
+fn record_stable_increment(min_dt: &mut f64, dt: f64, is_final_sliver: bool) {
+    if !is_final_sliver && dt.is_finite() && dt > 0.0 {
+        *min_dt = min_dt.min(dt);
+    }
 }
 
 /// The warning when the stable time increment fell below [`DT_COLLAPSE_RATIO`] of the first one.
@@ -633,48 +578,6 @@ stress near the yield strength and absorbs energy; give the material a hardening
     })
 }
 
-/// What the impact pass found: the peak at (nearly) every explicit time step through the impact,
-/// which the output frames (`duration / (frames − 1)` apart) can step over.
-struct ImpactPeak {
-    /// The frame of the highest nodal von Mises stress, on the main run's time axis and
-    /// displacement (`None` when no stress built up).
-    frame: Option<NodalFrame>,
-    /// Floor force (N) and energies at that frame.
-    contact_force_n: f64,
-    energies: fieldcraft_explicit::Energies,
-    /// Largest floor force along the normal over every step (N), averaged over
-    /// [`FORCE_WINDOW_TRANSITS`] critical increments.
-    peak_contact_force_n: f64,
-    /// First and last time with a floor force (s), at step resolution.
-    contact: Option<(f64, f64)>,
-    /// Observed center-of-mass speed immediately before first floor contact (m/s), when contact occurred.
-    observed_impact_speed_m_s: Option<f64>,
-    /// Time between the pass's frames (s) and the smallest time step it took (s).
-    spacing_s: f64,
-    min_dt_s: f64,
-    /// Per-body peak nodal von Mises stress (Pa) and displacement (m) across every step of the
-    /// impact pass (empty for a single-body study).
-    body_peak_vm: Vec<f64>,
-    body_peak_disp: Vec<f64>,
-}
-
-/// Observed center-of-mass speed magnitude `|momentum| / total_mass` immediately before the first
-/// history sample with a positive normal floor force (or at sample 0 when the body starts touching
-/// the floor). Returns `None` when no floor contact occurred in `history`.
-fn observed_contact_speed(history: &fieldcraft_explicit::History, total_mass: f64, n_unit: [f64; 3]) -> Option<f64> {
-    if !(total_mass.is_finite() && total_mass > 0.0) {
-        return None;
-    }
-    let first = history.constraint_force.iter().position(|f| {
-        let fn_n = f[0] * n_unit[0] + f[1] * n_unit[1] + f[2] * n_unit[2];
-        fn_n.is_finite() && fn_n > 0.0
-    })?;
-    let pre = first.saturating_sub(1);
-    let p = history.momentum.get(pre)?;
-    let speed = vec3_norm(*p) / total_mass;
-    speed.is_finite().then_some(speed)
-}
-
 fn max_preserving_nan(a: f64, b: f64) -> f64 {
     if !a.is_finite() || !b.is_finite() { f64::NAN } else { a.max(b) }
 }
@@ -688,209 +591,868 @@ fn max_preserving_nan(a: f64, b: f64) -> f64 {
 /// than ten elements, such as the plateau of the impact.
 pub const FORCE_WINDOW_TRANSITS: f64 = 10.0;
 
-/// The largest mean of `values` over a trailing window `window` long (time-weighted: each sample
-/// holds over the step before it), over samples at `times`.
-fn windowed_peak(times: &[f64], values: &[f64], window: f64) -> f64 {
-    let n = times.len().min(values.len());
-    let mut cum = Vec::with_capacity(n);
-    let mut sum = 0.0;
-    for k in 0..n {
-        let dt = if k == 0 { 0.0 } else { times.get(k).copied().unwrap_or(0.0) - times.get(k - 1).copied().unwrap_or(0.0) };
-        let v = values.get(k).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
-        sum += v * dt.max(0.0);
-        cum.push(sum);
-    }
-    let raw = values.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
-    if window.is_nan() || window <= 0.0 || n < 2 {
-        return raw;
-    }
-    let mut best: f64 = 0.0;
-    let mut j = 0;
-    for i in 1..n {
-        let ti = times.get(i).copied().unwrap_or(0.0);
-        while j + 1 < i && times.get(j + 1).copied().unwrap_or(0.0) <= ti - window {
-            j += 1;
-        }
-        let span = ti - times.get(j).copied().unwrap_or(0.0);
-        if span >= 0.5 * window {
-            best = best.max((cum.get(i).copied().unwrap_or(0.0) - cum.get(j).copied().unwrap_or(0.0)) / span);
-        }
-    }
-    // Samples sparser than the window: the window holds one sample, so its value stands.
-    if best > 0.0 { best } else { raw }
+/// Streaming time-weighted trailing-window peak tracker: exact streaming equivalent of a batch
+/// trailing-window mean over `(time, value)` samples, keeping only samples inside the active
+/// window (typically ~15 entries) instead of the entire time history.
+struct WindowedPeakTracker {
+    window: f64,
+    samples: VecDeque<(f64, f64)>,
+    last_time: Option<f64>,
+    cum: f64,
+    raw: f64,
+    best: f64,
 }
 
-/// The first time `t > 0` the lowest node of a body in free flight, `offset` above the floor and
-/// moving at `v0`, reaches the floor under `gravity` (`None` when it never does).
-fn free_flight_contact_time(offset: f64, v0: [f64; 3], gravity: [f64; 3], n: [f64; 3]) -> Option<f64> {
-    if offset <= 0.0 {
-        return Some(0.0);
+impl WindowedPeakTracker {
+    fn new(window: f64) -> Self {
+        Self { window, samples: VecDeque::new(), last_time: None, cum: 0.0, raw: 0.0, best: 0.0 }
     }
-    // offset + (v0·n) t + ½ (g·n) t² = 0.
-    let b = v0[0] * n[0] + v0[1] * n[1] + v0[2] * n[2];
-    let a = 0.5 * (gravity[0] * n[0] + gravity[1] * n[1] + gravity[2] * n[2]);
-    if a.abs() <= f64::EPSILON * b.abs().max(1.0) {
-        return (b < 0.0).then(|| -offset / b);
-    }
-    let disc = b * b - 4.0 * a * offset;
-    if disc < 0.0 {
-        return None;
-    }
-    let r = disc.sqrt();
-    [(-b - r) / (2.0 * a), (-b + r) / (2.0 * a)].into_iter().filter(|t| t.is_finite() && *t > 0.0).reduce(f64::min)
-}
 
-/// Bar-wave contact time `2 L / c` of the stiffest body (`L` the mesh's extent along the floor
-/// normal, `c = √(E / ρ)`): how long a stiff compact part touches a rigid floor (s).
-fn bar_wave_contact_time(qmesh: &fieldcraft_mesh::tet::QualityMesh, layout: &crate::assembly::BodyLayout, n: [f64; 3]) -> Option<f64> {
-    let along = qmesh.points.iter().map(|p| p[0] * n[0] + p[1] * n[1] + p[2] * n[2]);
-    let (lo, hi) = along.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
-    let c = layout
-        .materials
-        .iter()
-        .filter_map(|m| m.density_kg_m3.filter(|d| *d > 0.0).map(|d| (m.young_pa / d).sqrt()))
-        .filter(|c| c.is_finite() && *c > 0.0)
-        .reduce(f64::max)?;
-    let t = 2.0 * (hi - lo) / c;
-    (t.is_finite() && t > 0.0).then_some(t)
-}
-
-/// Re-runs the impact with a frame at every time step (or as close as [`IMPACT_OUTPUT_VALUES`]
-/// allows) and finds its peak nodal von Mises stress and floor force.
-///
-/// When gravity is the only load, the part falls without deforming until it touches, so the
-/// pass starts at the free-flight contact time `t_c` with the velocity `v0 + g t_c`, the floor
-/// against the lowest node and no stress, and covers the impact alone. Otherwise it replays the
-/// main run from `t = 0` (bit for bit: the time steps do not depend on the output) to the end of
-/// the contact.
-#[allow(clippy::too_many_arguments)]
-fn impact_pass(
-    job: &WireJob,
-    s: &DropSettings,
-    model: &fieldcraft_model::Model,
-    qmesh: &fieldcraft_mesh::tet::QualityMesh,
-    layout: &crate::assembly::BodyLayout,
-    res: &ExplicitResult,
-    v0: [f64; 3],
-    gravity: [f64; 3],
-    limits: &ExplicitLimits,
-) -> Result<Option<ImpactPeak>, WorkerError> {
-    let n_unit = s.unit_normal().unwrap_or([0.0, 0.0, 1.0]);
-    let h = &res.history;
-    let along = |f: &[f64; 3]| (f[0] * n_unit[0] + f[1] * n_unit[1] + f[2] * n_unit[2]).max(0.0);
-    let touched: Vec<f64> = h.time.iter().zip(&h.constraint_force).filter(|(_, f)| along(f) > 0.0).map(|(t, _)| *t).collect();
-    let sample_gap = s.duration_s / HISTORY_SAMPLES;
-    let bar = bar_wave_contact_time(qmesh, layout, n_unit).unwrap_or(sample_gap);
-    let gravity_only = active_loads(job).iter().all(|l| matches!(l, WireLoad::Gravity { .. }));
-    let shift = if gravity_only { free_flight_contact_time(s.floor_offset_m, v0, gravity, n_unit) } else { None };
-    let first = match (shift, touched.first()) {
-        (Some(t), _) => t,
-        (None, Some(&t)) => (t - sample_gap).max(0.0),
-        (None, None) => return Ok(None),
-    };
-    if first >= res.time {
-        return Ok(None);
-    }
-    // The impact: to a sample past the last floor force, and at least two bar-wave times.
-    let last_touch = touched.last().copied().unwrap_or(first);
-    let end = (last_touch + 2.0 * sample_gap).max(first + 2.0 * bar).min(res.time);
-    let start = shift.unwrap_or(0.0);
-    let span = end - start;
-    if span.is_nan() || span <= 0.0 {
-        return Ok(None);
-    }
-    let dt = res.initial_increment.max(f64::MIN_POSITIVE);
-    let per_frame = 6 * res.nodes.len() + 9 * res.elements.len() + 1;
-    let frames_fit = ((IMPACT_OUTPUT_VALUES / per_frame).max(2) as f64).min(0.99 * fieldcraft_model::steps::MAX_FRAMES);
-    // Below the smallest step: a frame at every step (the run keeps one per step at most).
-    let spacing = span / frames_fit;
-
-    let mut pass = model.clone();
-    let mut step = pass.step(DROP_STEP).cloned().ok_or_else(|| WorkerError::Internal("the drop test has no explicit step".into()))?;
-    let Procedure::ExplicitDynamic(explicit) = &mut step.procedure else {
-        return Err(WorkerError::Internal("the drop test step is not explicit".into()));
-    };
-    explicit.end_time = span;
-    explicit.output_interval = Some(spacing);
-    explicit.history_interval = Some((0.5 * dt).min(span / (0.99 * fieldcraft_model::steps::MAX_HISTORY_SAMPLES)));
-    let rigid = if let Some(tc) = shift {
-        let vc: [f64; 3] = std::array::from_fn(|k| v0[k] + gravity[k] * tc);
-        explicit.initial_velocities = vec![InitialVelocity { set: ALL_NODES_SET.into(), velocity: vc }];
-        for wall in &mut explicit.rigid_walls {
-            // The lowest node is on the floor at t_c.
-            let p = wall.point;
-            wall.point = std::array::from_fn(|k| p[k] + s.floor_offset_m * n_unit[k]);
+    fn push(&mut self, time: f64, value: f64) {
+        let v = if value.is_finite() { value } else { 0.0 };
+        self.raw = self.raw.max(v);
+        if let Some(prev_t) = self.last_time {
+            let dt = (time - prev_t).max(0.0);
+            self.cum += v * dt;
         }
-        std::array::from_fn(|k| v0[k] * tc + 0.5 * gravity[k] * tc * tc)
-    } else {
-        [0.0; 3]
-    };
-    pass.replace_step(step)?;
-    let out = solve_explicit(&pass, Some(DROP_STEP), limits).map_err(explicit_error)?;
-
-    let node_index = label_index(&out.nodes);
-    let element_index = label_index(&out.elements);
-    let n = qmesh.points.len();
-    let mut best: Option<(&Frame, f64)> = None;
-    let mut body_peak_vm = if layout.is_multi() { vec![0.0_f64; layout.ids.len()] } else { Vec::new() };
-    let mut body_peak_disp = if layout.is_multi() { vec![0.0_f64; layout.ids.len()] } else { Vec::new() };
-    for f in &out.frames {
-        let vm_elem: Vec<f64> = f.stress.iter().map(fieldcraft_fem::von_mises).collect();
-        let vm_nodes = element_to_nodes(&qmesh.elements, n, &element_index, &vm_elem);
-        let peak = vm_nodes.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
-        if peak > 0.0 && best.is_none_or(|(_, b)| peak > b) {
-            best = Some((f, peak));
-        }
-        if layout.is_multi() {
-            for (b, range) in layout.node_ranges.iter().enumerate() {
-                let b_vm = vm_nodes.get(range.clone()).map_or(f64::NAN, slice_peak_or_nan);
-                if let Some(slot) = body_peak_vm.get_mut(b) {
-                    *slot = max_preserving_nan(*slot, b_vm);
+        self.last_time = Some(time);
+        if self.window.is_finite() && self.window > 0.0 {
+            self.samples.push_back((time, self.cum));
+            while self.samples.len() > 2 && self.samples.get(1).is_some_and(|&(t_next, _)| t_next <= time - self.window) {
+                self.samples.pop_front();
+            }
+            if self.samples.len() >= 2
+                && let Some(&(t_front, cum_front)) = self.samples.front()
+            {
+                let span = time - t_front;
+                if span >= 0.5 * self.window {
+                    self.best = self.best.max((self.cum - cum_front) / span);
                 }
-                for node in range.clone() {
-                    if let Some(&ri) = u32::try_from(node + 1).ok().and_then(|l| node_index.get(&l))
-                        && let Some(u) = f.displacement.get(ri)
-                    {
-                        let u_abs = std::array::from_fn(|k| u[k] + rigid[k]);
-                        if let Some(slot) = body_peak_disp.get_mut(b) {
-                            *slot = slot.max(vec3_norm(u_abs));
+            }
+        }
+    }
+
+    fn peak(&self) -> f64 {
+        if self.best > 0.0 { self.best } else { self.raw }
+    }
+}
+
+/// Tracks floor-contact episodes and pre-impact center-of-mass speed at every explicit step in O(1)
+/// memory.
+#[derive(Debug, Default, Clone)]
+struct ContactTracker {
+    detected: bool,
+    in_contact: bool,
+    episode_start: f64,
+    episode_end: f64,
+    episode_count: usize,
+    shortest_episode_s: Option<f64>,
+    observed_impact_speed_m_s: Option<f64>,
+    prev_momentum: [f64; 3],
+}
+
+impl ContactTracker {
+    fn needs_momentum(&self) -> bool {
+        self.observed_impact_speed_m_s.is_none()
+    }
+
+    fn record(&mut self, time: f64, contact_force_n: f64, momentum: Option<[f64; 3]>, total_mass: f64, is_start: bool) {
+        if is_start {
+            self.prev_momentum = momentum.unwrap_or([0.0; 3]);
+        }
+        if contact_force_n.is_finite() && contact_force_n > 0.0 {
+            if self.observed_impact_speed_m_s.is_none() && total_mass.is_finite() && total_mass > 0.0 {
+                let speed = vec3_norm(self.prev_momentum) / total_mass;
+                if speed.is_finite() {
+                    self.observed_impact_speed_m_s = Some(speed);
+                }
+            }
+            self.detected = true;
+            if !self.in_contact {
+                self.in_contact = true;
+                self.episode_start = time;
+            }
+            self.episode_end = time;
+        } else if self.in_contact {
+            self.close_episode();
+        }
+        if !is_start
+            && self.observed_impact_speed_m_s.is_none()
+            && let Some(m) = momentum
+        {
+            self.prev_momentum = m;
+        }
+    }
+
+    fn close_episode(&mut self) {
+        if self.in_contact {
+            self.in_contact = false;
+            self.episode_count += 1;
+            let dur = (self.episode_end - self.episode_start).max(0.0);
+            self.shortest_episode_s = Some(self.shortest_episode_s.map_or(dur, |old| old.min(dur)));
+        }
+    }
+}
+
+/// One captured explicit frame together with its exact time-step energies and normal floor force.
+struct DropFrame {
+    nodal: NodalFrame,
+    energies: Energies,
+    contact_force_n: f64,
+}
+
+/// Precomputed solver-to-mesh index tables for zero-allocation per-step stress and displacement
+/// peak tracking across single- and multi-body assemblies.
+struct MeshMapping {
+    n_mesh_nodes: usize,
+    num_bodies: usize,
+    node_ranges: Vec<Range<usize>>,
+    sys_node_to_mesh: Vec<Option<usize>>,
+    sys_node_to_body: Vec<Option<usize>>,
+    elem_nodes_flat: Vec<usize>,
+    elem_node_spans: Vec<Range<usize>>,
+    body_sys_elems: Vec<Vec<usize>>,
+    inv_node_elem_count: Vec<f64>,
+}
+
+impl MeshMapping {
+    fn new(qmesh: &fieldcraft_mesh::tet::QualityMesh, layout: &crate::assembly::BodyLayout, sys: &System) -> Self {
+        let n_mesh_nodes = qmesh.points.len();
+        let node_ranges = if layout.is_multi() { layout.node_ranges.clone() } else { std::iter::once(0..n_mesh_nodes).collect() };
+        let num_bodies = node_ranges.len();
+        let mut mesh_node_to_body = vec![None; n_mesh_nodes];
+        for (b, range) in node_ranges.iter().enumerate() {
+            for ni in range.clone() {
+                if let Some(slot) = mesh_node_to_body.get_mut(ni) {
+                    *slot = Some(b);
+                }
+            }
+        }
+        let sys_node_to_mesh: Vec<Option<usize>> =
+            sys.labels.iter().map(|&l| l.checked_sub(1).and_then(|i| usize::try_from(i).ok()).filter(|&i| i < n_mesh_nodes)).collect();
+        let sys_node_to_body: Vec<Option<usize>> =
+            sys_node_to_mesh.iter().map(|m| m.and_then(|ni| mesh_node_to_body.get(ni).copied().flatten())).collect();
+        let mut elem_nodes_flat = Vec::with_capacity(sys.elements.len().saturating_mul(4));
+        let mut elem_node_spans = Vec::with_capacity(sys.elements.len());
+        let mut body_sys_elems = vec![Vec::new(); num_bodies];
+        let mut node_elem_count = vec![0u32; n_mesh_nodes];
+        for (k, &label) in sys.elements.iter().enumerate() {
+            let start = elem_nodes_flat.len();
+            if let Some(e) = label.checked_sub(1).and_then(|i| usize::try_from(i).ok())
+                && let Some(conn) = qmesh.elements.get(e)
+            {
+                for &node in conn {
+                    let ni = node as usize;
+                    if ni < n_mesh_nodes {
+                        elem_nodes_flat.push(ni);
+                        if let Some(c) = node_elem_count.get_mut(ni) {
+                            *c = c.saturating_add(1);
                         }
+                    }
+                }
+                let b = if layout.is_multi() { layout.body_of_element(e) } else { 0 };
+                if let Some(list) = body_sys_elems.get_mut(b) {
+                    list.push(k);
+                }
+            }
+            elem_node_spans.push(start..elem_nodes_flat.len());
+        }
+        let inv_node_elem_count: Vec<f64> = node_elem_count.into_iter().map(|c| if c > 0 { 1.0 / f64::from(c) } else { 0.0 }).collect();
+        Self {
+            n_mesh_nodes,
+            num_bodies,
+            node_ranges,
+            sys_node_to_mesh,
+            sys_node_to_body,
+            elem_nodes_flat,
+            elem_node_spans,
+            body_sys_elems,
+            inv_node_elem_count,
+        }
+    }
+
+    fn compute_body_nodal_vm(
+        &self,
+        body: usize,
+        elements: &[ElementState],
+        all_finite: bool,
+        vm_scratch: &mut [f64],
+        count_scratch: &mut [u32],
+    ) -> f64 {
+        let Some(node_range) = self.node_ranges.get(body).cloned() else {
+            return 0.0;
+        };
+        let Some(sys_elems) = self.body_sys_elems.get(body) else {
+            return 0.0;
+        };
+        if let Some(slice) = vm_scratch.get_mut(node_range.clone()) {
+            slice.fill(0.0);
+        }
+        if all_finite {
+            for &k in sys_elems {
+                let Some(es) = elements.get(k) else { continue };
+                let Some(span) = self.elem_node_spans.get(k).cloned() else { continue };
+                let v = fieldcraft_fem::von_mises(&es.point.stress);
+                if let Some(nodes) = self.elem_nodes_flat.get(span) {
+                    for &ni in nodes {
+                        if let Some(slot) = vm_scratch.get_mut(ni) {
+                            *slot += v;
+                        }
+                    }
+                }
+            }
+            let mut peak = 0.0_f64;
+            for ni in node_range {
+                if let (Some(slot), Some(&inv)) = (vm_scratch.get_mut(ni), self.inv_node_elem_count.get(ni)) {
+                    *slot *= inv;
+                    peak = max_preserving_nan(peak, *slot);
+                }
+            }
+            peak
+        } else {
+            if let Some(slice) = count_scratch.get_mut(node_range.clone()) {
+                slice.fill(0);
+            }
+            for &k in sys_elems {
+                let Some(es) = elements.get(k) else { continue };
+                let Some(span) = self.elem_node_spans.get(k).cloned() else { continue };
+                let v = fieldcraft_fem::von_mises(&es.point.stress);
+                if !v.is_finite() {
+                    continue;
+                }
+                if let Some(nodes) = self.elem_nodes_flat.get(span) {
+                    for &ni in nodes {
+                        if let (Some(slot), Some(c)) = (vm_scratch.get_mut(ni), count_scratch.get_mut(ni)) {
+                            *slot += v;
+                            *c = c.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            let mut peak = 0.0_f64;
+            for ni in node_range {
+                if let (Some(slot), Some(&c)) = (vm_scratch.get_mut(ni), count_scratch.get(ni)) {
+                    *slot = if c > 0 { *slot / f64::from(c) } else { 0.0 };
+                    peak = max_preserving_nan(peak, *slot);
+                }
+            }
+            peak
+        }
+    }
+
+    fn element_scalar_to_nodes(&self, elements: &[ElementState], value_of: impl Fn(&ElementState) -> f64) -> Vec<f64> {
+        let mut sum = vec![0.0; self.n_mesh_nodes];
+        let mut count = vec![0u32; self.n_mesh_nodes];
+        for (k, es) in elements.iter().enumerate() {
+            let v = value_of(es);
+            if !v.is_finite() {
+                continue;
+            }
+            if let Some(span) = self.elem_node_spans.get(k).cloned()
+                && let Some(nodes) = self.elem_nodes_flat.get(span)
+            {
+                for &ni in nodes {
+                    if let (Some(s), Some(c)) = (sum.get_mut(ni), count.get_mut(ni)) {
+                        *s += v;
+                        *c = c.saturating_add(1);
+                    }
+                }
+            }
+        }
+        sum.iter().zip(&count).map(|(s, &c)| if c > 0 { s / f64::from(c) } else { 0.0 }).collect()
+    }
+
+    fn build_nodal_frame(&self, time: f64, u: &[f64], elements: &[ElementState], plastic: bool) -> NodalFrame {
+        let mut displacement = vec![[0.0; 3]; self.n_mesh_nodes];
+        for (i, chunk) in u.as_chunks::<NODE_DOFS>().0.iter().enumerate() {
+            if let Some(ni) = self.sys_node_to_mesh.get(i).copied().flatten()
+                && let Some(slot) = displacement.get_mut(ni)
+            {
+                *slot = *chunk;
+            }
+        }
+        let von_mises = self.element_scalar_to_nodes(elements, |es| fieldcraft_fem::von_mises(&es.point.stress));
+        let plastic_strain = plastic.then(|| self.element_scalar_to_nodes(elements, |es| es.point.plastic_strain));
+        NodalFrame { time, displacement, von_mises, plastic_strain }
+    }
+}
+
+/// Streaming per-step tracker for global and per-body peak stresses and displacements.
+///
+/// Uses the exact inequality that a body's nodal-averaged von Mises stress cannot exceed the
+/// maximum element von Mises stress in that body (bodies have disjoint node and element sets),
+/// skipping nodal averaging on quiet or post-rebound steps without ever missing a peak.
+struct PeakTracker {
+    global_peak_vm: f64,
+    global_peak_disp_sq: f64,
+    body_peak_vm: Vec<f64>,
+    body_peak_disp_sq: Vec<f64>,
+    peak_frame: Option<DropFrame>,
+    vm_scratch: Vec<f64>,
+    count_scratch: Vec<u32>,
+}
+
+impl PeakTracker {
+    fn new(mapping: &MeshMapping) -> Self {
+        Self {
+            global_peak_vm: 0.0,
+            global_peak_disp_sq: 0.0,
+            body_peak_vm: vec![0.0; mapping.num_bodies],
+            body_peak_disp_sq: vec![0.0; mapping.num_bodies],
+            peak_frame: None,
+            vm_scratch: vec![0.0; mapping.n_mesh_nodes],
+            count_scratch: vec![0; mapping.n_mesh_nodes],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_step(
+        &mut self,
+        time: f64,
+        u: &[f64],
+        elements: &[ElementState],
+        inelastic: bool,
+        energies: Energies,
+        contact_force_n: f64,
+        mapping: &MeshMapping,
+    ) {
+        for (i, chunk) in u.as_chunks::<NODE_DOFS>().0.iter().enumerate() {
+            let d2 = chunk[0] * chunk[0] + chunk[1] * chunk[1] + chunk[2] * chunk[2];
+            if d2.is_finite() {
+                self.global_peak_disp_sq = self.global_peak_disp_sq.max(d2);
+                if let Some(b) = mapping.sys_node_to_body.get(i).copied().flatten()
+                    && let Some(slot) = self.body_peak_disp_sq.get_mut(b)
+                {
+                    *slot = slot.max(d2);
+                }
+            }
+        }
+        let mut new_global_peak = false;
+        for b in 0..mapping.num_bodies {
+            let Some(sys_elems) = mapping.body_sys_elems.get(b) else { continue };
+            let mut elem_max = 0.0_f64;
+            let mut all_finite = true;
+            for &k in sys_elems {
+                let Some(es) = elements.get(k) else { continue };
+                let v = fieldcraft_fem::von_mises(&es.point.stress);
+                if v.is_finite() {
+                    elem_max = elem_max.max(v);
+                } else {
+                    all_finite = false;
+                }
+            }
+            let cur_body = self.body_peak_vm.get(b).copied().unwrap_or(0.0);
+            let needs_body = !all_finite || (cur_body.is_finite() && elem_max > cur_body);
+            let needs_global = elem_max > self.global_peak_vm;
+            if needs_body || needs_global {
+                let b_peak = mapping.compute_body_nodal_vm(b, elements, all_finite, &mut self.vm_scratch, &mut self.count_scratch);
+                if let Some(slot) = self.body_peak_vm.get_mut(b) {
+                    *slot = max_preserving_nan(*slot, b_peak);
+                }
+                if b_peak.is_finite() && b_peak > self.global_peak_vm {
+                    self.global_peak_vm = b_peak;
+                    new_global_peak = true;
+                }
+            }
+        }
+        if new_global_peak {
+            let nodal = mapping.build_nodal_frame(time, u, elements, inelastic);
+            self.peak_frame = Some(DropFrame { nodal, energies, contact_force_n });
+        }
+    }
+}
+
+/// Times at a fixed interval: whether `t` has reached the next one.
+struct Schedule {
+    interval: f64,
+    next: f64,
+}
+
+impl Schedule {
+    fn due(&mut self, t: f64) -> bool {
+        if t < self.next * (1.0 - SAME_TIME) {
+            return false;
+        }
+        self.next = ((t / self.interval).floor() + 1.0) * self.interval;
+        true
+    }
+}
+
+/// Velocity constraints over an increment of length `dt` (matching
+/// `fieldcraft_explicit::integrate::constrain`), additionally marking each body whose nodes
+/// received a rigid-wall impulse.
+#[allow(clippy::too_many_arguments)]
+fn constrain(
+    sys: &System,
+    u: &[f64],
+    v: &mut [f64],
+    dt: f64,
+    mass: &[f64],
+    rates: &[f64],
+    sys_node_to_body: &[Option<usize>],
+    body_contacted: &mut [bool],
+) -> f64 {
+    for (c, p) in v.iter_mut().zip(&sys.prescribed) {
+        if let Some(p) = p {
+            *c = *p;
+        }
+    }
+    for &(dof, k, value) in &sys.scaled_prescribed {
+        if let (Some(c), Some(rate)) = (v.get_mut(dof), rates.get(k)) {
+            *c = value * rate;
+        }
+    }
+    let mut dissipated = 0.0;
+    if dt > 0.0 && !sys.walls.is_empty() {
+        let is_held = |dof: usize| {
+            sys.prescribed.get(dof).is_some_and(Option::is_some)
+                || (!sys.scaled_prescribed.is_empty() && sys.scaled_prescribed.iter().any(|&(d, _, _)| d == dof))
+        };
+        for w in &sys.walls {
+            for &node in &w.nodes {
+                let x = sys.xyz.get(node).copied().unwrap_or_default();
+                let at = |k: usize| NODE_DOFS * node + k;
+                let gap: f64 = (0..3).map(|k| (x[k] + u.get(at(k)).copied().unwrap_or(0.0) - w.point[k]) * w.normal[k]).sum();
+                let normal: f64 = (0..3).map(|k| v.get(at(k)).copied().unwrap_or(0.0) * w.normal[k]).sum();
+                if gap + dt * normal < 0.0 {
+                    let held = [0, 1, 2].map(|k| is_held(at(k)));
+                    let n_free = [0, 1, 2].map(|k| if held[k] { 0.0 } else { w.normal[k] });
+                    let denom: f64 = n_free.iter().map(|c| c * c).sum();
+                    if denom <= FREE_NORMAL_FLOOR {
+                        continue;
+                    }
+                    let impulse = (-gap / dt - normal) / denom;
+                    for (k, (&is_h, &nf)) in held.iter().zip(&n_free).enumerate() {
+                        if !is_h && let Some(c) = v.get_mut(at(k)) {
+                            *c += impulse * nf;
+                        }
+                    }
+                    if let Some(b) = sys_node_to_body.get(node).copied().flatten()
+                        && let Some(flag) = body_contacted.get_mut(b)
+                    {
+                        *flag = true;
+                    }
+                    if !w.friction.is_frictionless() {
+                        dissipated += wall_friction(v, node, w, &held, &n_free, denom, impulse, mass.get(at(0)).copied().unwrap_or(0.0));
                     }
                 }
             }
         }
     }
-    let best = best.map(|(f, _)| f);
-    let oh = &out.history;
-    let contact: Vec<f64> = oh.constraint_force.iter().map(along).collect();
-    let crit = out.initial_increment / s.dt_scale.max(f64::MIN_POSITIVE);
-    let peak_contact_force_n = windowed_peak(&oh.time, &contact, FORCE_WINDOW_TRANSITS * crit);
-    let times: Vec<f64> = oh.time.iter().map(|t| t + start).collect();
-    let touching = || times.iter().zip(&contact).filter(|(_, f)| **f > 0.0).map(|(t, _)| *t);
-    let contact_span = touching().next().zip(touching().next_back());
-    let frame = best.map(|f| {
-        let mut nf = NodalFrame::new(f, &qmesh.elements, n, &node_index, &element_index);
-        nf.time += start;
-        for u in &mut nf.displacement {
-            *u = std::array::from_fn(|k| u[k] + rigid[k]);
+    for row in &sys.planes {
+        row.project(v);
+    }
+    dissipated
+}
+
+/// Coulomb friction of a node stopped by a rigid wall (matching
+/// `fieldcraft_explicit::integrate::wall_friction`).
+#[allow(clippy::too_many_arguments)]
+fn wall_friction(v: &mut [f64], node: usize, w: &Wall, held: &[bool; 3], n_free: &[f64; 3], denom: f64, impulse: f64, mass: f64) -> f64 {
+    let at = |k: usize| NODE_DOFS * node + k;
+    let vel = [0, 1, 2].map(|k| if held[k] { 0.0 } else { v.get(at(k)).copied().unwrap_or(0.0) });
+    let vn = (0..3).map(|k| vel[k] * n_free[k]).sum::<f64>() / denom;
+    let tangential = [0, 1, 2].map(|k| vel[k] - vn * n_free[k]);
+    let slide = tangential.iter().map(|c| c * c).sum::<f64>().sqrt();
+    if slide == 0.0 {
+        return 0.0;
+    }
+    let cap = w.friction.coefficient(slide) * impulse;
+    let keep = if slide <= cap { 0.0 } else { 1.0 - cap / slide };
+    for (k, ((&is_h, &nf), &t_k)) in held.iter().zip(n_free).zip(&tangential).enumerate() {
+        if !is_h && let Some(c) = v.get_mut(at(k)) {
+            *c = vn * nf + keep * t_k;
         }
-        nf
+    }
+    0.5 * mass * slide * slide * (1.0 - keep * keep)
+}
+
+/// `v_out = v_in + dt M⁻¹ (f_ext + f_contact − f_int)`.
+fn accelerate(external: &[f64], ws: &Workspace, mass: &[f64], v_in: &[f64], dt: f64, v_out: &mut [f64]) {
+    let internal = ws.stress_force.iter().zip(&ws.hourglass_force).zip(&ws.viscous_force);
+    for ((((out, v), m), e), ((s, h), q)) in v_out.iter_mut().zip(v_in).zip(mass).zip(external).zip(internal) {
+        *out = v + dt * ((e - (s + h + q)) / m);
+    }
+    if !ws.contact_force.is_empty() {
+        for ((out, m), c) in v_out.iter_mut().zip(mass).zip(&ws.contact_force) {
+            *out += dt * (c / m);
+        }
+    }
+}
+
+/// Evaluates explicit contact interfaces into `ws.contact_force`.
+#[allow(clippy::too_many_arguments)]
+fn contact_forces(
+    contacts: &mut [Interface],
+    sys: &System,
+    u: &[f64],
+    du: &[f64],
+    dt_prev: f64,
+    dt: f64,
+    mass: &[f64],
+    state: &State,
+    ws: &mut Workspace,
+) -> Vec<Evaluation> {
+    ws.contact_force.fill(0.0);
+    contacts.iter_mut().map(|c| c.forces(&sys.xyz, u, du, dt_prev, dt, mass, state, &mut ws.contact_force)).collect()
+}
+
+/// Constraint reactions `M (v_constrained − v_free) / Δt`, into `r`.
+fn impulses(mass: &[f64], free: &[f64], constrained: &[f64], dt: f64, r: &mut [f64]) {
+    for (r, (m, (f, c))) in r.iter_mut().zip(mass.iter().zip(free.iter().zip(constrained))) {
+        *r = if c == f { 0.0 } else { m * (c - f) / dt };
+    }
+}
+
+/// Sum of the constraint reactions projected onto the outward floor normal `n_unit`, clamped >= 0.
+fn normal_reaction(reaction: &[f64], n_unit: [f64; 3]) -> f64 {
+    let mut sum = [0.0; 3];
+    for c in reaction.as_chunks::<NODE_DOFS>().0 {
+        sum[0] += c[0];
+        sum[1] += c[1];
+        sum[2] += c[2];
+    }
+    let fn_n = sum[0] * n_unit[0] + sum[1] * n_unit[1] + sum[2] * n_unit[2];
+    if fn_n.is_finite() { fn_n.max(0.0) } else { 0.0 }
+}
+
+/// Total linear momentum `Σ m_i v_i`.
+fn total_momentum(v: &[f64], mass: &[f64]) -> [f64; 3] {
+    let mut s = [0.0; 3];
+    for (node, c) in v.as_chunks::<NODE_DOFS>().0.iter().enumerate() {
+        for (k, (&ck, sk)) in c.iter().zip(&mut s).enumerate() {
+            let m = mass.get(fieldcraft_explicit::discrete::dof(node, k)).copied().unwrap_or(0.0);
+            *sk += m * ck;
+        }
+    }
+    s
+}
+
+/// Result of the single-pass streaming explicit drop integration.
+struct DropRun {
+    dof_count: usize,
+    frames: Vec<DropFrame>,
+    peak_frame: Option<DropFrame>,
+    initial_increment: f64,
+    min_dt_s: f64,
+    increments: u64,
+    time: f64,
+    completed: bool,
+    total_mass: f64,
+    energy: Energies,
+    initial_kinetic: f64,
+    peak_contact_force_n: f64,
+    peak_displacement_m: f64,
+    contact: ContactTracker,
+    body_contacted: Vec<bool>,
+    body_peak_vm: Vec<f64>,
+    body_peak_disp: Vec<f64>,
+    warnings: Vec<String>,
+}
+
+/// Runs the explicit central-difference drop integration in a single streaming pass over
+/// `[0, duration_s]`, tracking every floor contact, per-body peak stress and displacement,
+/// windowed peak floor force, and the global peak-stress frame at every time step with bounded
+/// memory.
+fn integrate_drop_streaming(
+    s: &DropSettings,
+    model: &fieldcraft_model::Model,
+    qmesh: &fieldcraft_mesh::tet::QualityMesh,
+    layout: &crate::assembly::BodyLayout,
+    limits: &ExplicitLimits,
+) -> Result<DropRun, WorkerError> {
+    let resolved = model.resolve().map_err(|e| explicit_error(fieldcraft_explicit::Error::Model(e)))?;
+    let step = model.step(DROP_STEP).ok_or_else(|| WorkerError::Internal("the drop test has no explicit step".into()))?;
+    let Procedure::ExplicitDynamic(settings) = &step.procedure else {
+        return Err(WorkerError::Internal("the drop test step is not explicit".into()));
+    };
+    let mut sys = System::new(model, &resolved, step, settings, limits).map_err(explicit_error)?;
+    let n_unit = s.unit_normal().unwrap_or([0.0, 0.0, 1.0]);
+    let end = settings.end_time;
+    let scale = settings.dt_scale;
+    let bulk = settings.bulk_viscosity;
+    let max_increments = settings.max_increments.min(limits.max_increments);
+    let mut warnings = sys.warnings.clone();
+
+    let mut critical: Vec<ControllingElement> = sys
+        .hexes
+        .iter()
+        .map(|h| (h.label, h.length, h.material, h.mass_factor, None))
+        .chain(sys.tets.iter().map(|t| (t.label, t.length, t.material, t.mass_factor, None)))
+        .chain(sys.quads.iter().map(|q| (q.label, q.length, q.material, q.mass_factor, Some(q.theory))))
+        .chain(sys.tris.iter().map(|t| (t.label, t.length, t.material, t.mass_factor, Some(t.theory))))
+        .chain(sys.rods.iter().map(|r| (r.label, r.length, r.material, 1.0, None)))
+        .map(|(label, length, m, f, theory)| {
+            let c = sys.materials.get(m).map_or(f64::INFINITY, |mat| match theory {
+                Some(t) => mat.plane_wave_speed(t),
+                None => mat.wave_speed,
+            });
+            ControllingElement { label, increment: length * f.sqrt() / c }
+        })
+        .collect();
+    critical.sort_by(|a, b| a.increment.total_cmp(&b.increment).then(a.label.cmp(&b.label)));
+    critical.truncate(CONTROLLING);
+
+    let n = sys.dofs();
+    let mass = sys.dof_mass();
+    if let Some(d) = mass.iter().position(|m| !(*m > 0.0 && m.is_finite())) {
+        let (node_idx, dir) = fieldcraft_explicit::discrete::node_direction(d);
+        let label = sys.labels.get(node_idx).copied().unwrap_or(0);
+        return Err(explicit_error(fieldcraft_explicit::Error::Invalid(format!(
+            "node {label} has no mass in direction {}; explicit dynamics needs a mass at every node (give the nodes only springs or dashpots use a point mass)",
+            dir + 1
+        ))));
+    }
+    let elements_smallest = critical.first().map(|c| c.increment);
+    if let Some((l, name)) = &sys.discrete_increment
+        && elements_smallest.is_none_or(|e| *l < e)
+    {
+        warnings.push(format!("spring or dashpot `{name}` limits the time increment to {l:.3e} (before the scale factor)"));
+    }
+    let smallest = elements_smallest
+        .into_iter()
+        .chain(sys.discrete_increment.as_ref().map(|l| l.0))
+        .reduce(f64::min)
+        .filter(|d| *d > 0.0 && d.is_finite())
+        .ok_or_else(|| {
+            explicit_error(fieldcraft_explicit::Error::Invalid(
+                "no element has a finite, positive critical time increment (check the material constants)".into(),
+            ))
+        })?;
+    let estimate = end / (scale * smallest);
+    if estimate > max_increments as f64 {
+        let first = critical.first().map_or(0, |c| c.label);
+        return Err(explicit_error(fieldcraft_explicit::Error::Limit(format!(
+            "the step needs about {estimate:.3e} increments of {:.3e} (element {first} controls it), more than the cap of {max_increments}",
+            scale * smallest
+        ))));
+    }
+
+    let frames_est = (end / settings.output_interval()).ceil() + 3.0;
+    let per_frame = 6 * sys.labels.len() + 6 * sys.elements.len();
+    let values = frames_est * per_frame as f64;
+    if values > limits.max_output_values as f64 {
+        return Err(explicit_error(fieldcraft_explicit::Error::Limit(format!(
+            "the output would hold {values:.3e} numbers; the limit is {} (lengthen the output interval, or request fewer frames)",
+            limits.max_output_values
+        ))));
+    }
+
+    let mapping = MeshMapping::new(qmesh, layout, &sys);
+    let total_mass: f64 = sys.mass.iter().sum::<f64>() + sys.discrete.mass.iter().sum::<f64>() / 3.0;
+    let mut ws = Workspace::new(&sys);
+    let mut previous = Workspace::new(&sys);
+    let mut contacts = std::mem::take(&mut sys.contacts);
+    let mut state = State::new(&sys);
+    let mut eroded_count = 0usize;
+    let mut u = vec![0.0; n];
+    let mut du = vec![0.0; n];
+    let v0 = sys.initial_velocity.clone();
+    let initial_kinetic = 0.5 * v0.iter().zip(&mass).map(|(v, m)| m * v * v).sum::<f64>();
+    let inelastic = sys.materials.iter().any(|m| m.j2.as_ref().is_some_and(|j| j.flow.is_some()));
+
+    let start_motion = Motion { u: &u, du: &du, v: &v0, dt: 0.0, time: 0.0, bulk: &bulk };
+    let crit = internal_forces(&sys, &start_motion, &mut state, &mut ws).map_err(explicit_error)?;
+    let mut dt_half = (scale * crit).min(end);
+    let initial_increment = dt_half;
+    let mut min_dt_s = initial_increment;
+    if !contacts.is_empty() {
+        let _ = contact_forces(&mut contacts, &sys, &u, &du, 0.0, scale * crit, &mass, &state, &mut ws);
+    }
+
+    let timed = !sys.scaled_external.is_empty();
+    let mut force = sys.external.clone();
+    sys.applied_force(0.0, &mut force);
+    let mut force_before = force.clone();
+    let mut rates = Vec::with_capacity(sys.amplitudes.len());
+    sys.amplitude_rates(0.0, dt_half, 0.0, &mut rates);
+
+    let mut v_half = vec![0.0; n];
+    accelerate(&force, &ws, &mass, &v0, 0.5 * dt_half, &mut v_half);
+    let mut free = v_half.clone();
+    let mut body_contacted = vec![false; mapping.num_bodies];
+    let wall_friction = constrain(&sys, &u, &mut v_half, dt_half, &mass, &rates, &mapping.sys_node_to_body, &mut body_contacted);
+    let mut reaction = vec![0.0; n];
+    impulses(&mass, &free, &v_half, 0.5 * dt_half, &mut reaction);
+
+    let impulse_work = |r: &[f64], before: &[f64], after: &[f64], dt: f64| -> f64 {
+        dt * r.iter().zip(before.iter().zip(after)).map(|(r, (a, b))| r * 0.5 * (a + b)).sum::<f64>()
+    };
+    let mut energy = Energies {
+        kinetic: initial_kinetic,
+        constraint: impulse_work(&reaction, &v0, &v_half, 0.5 * dt_half),
+        friction: wall_friction,
+        ..Energies::default()
+    };
+
+    let crit_window = FORCE_WINDOW_TRANSITS * (initial_increment / scale.max(f64::MIN_POSITIVE));
+    let mut windowed_force = WindowedPeakTracker::new(crit_window);
+    let mut contact_tracker = ContactTracker::default();
+    let mut peak_tracker = PeakTracker::new(&mapping);
+
+    let contact_force_0 = normal_reaction(&reaction, n_unit);
+    windowed_force.push(0.0, contact_force_0);
+    contact_tracker.record(0.0, contact_force_0, Some(total_momentum(&v0, &mass)), total_mass, true);
+
+    let mut frames_due = Schedule { interval: settings.output_interval(), next: settings.output_interval() };
+    let mut out_frames = Vec::with_capacity(s.frames as usize + 2);
+    out_frames.push(DropFrame {
+        nodal: mapping.build_nodal_frame(0.0, &u, &state.elements, inelastic),
+        energies: energy,
+        contact_force_n: contact_force_0,
     });
-    let at = frame.as_ref().and_then(|f| nearest_sample(&times, f.time));
-    let min_dt_s = smallest_increment(&oh.increment, out.initial_increment);
-    let observed_impact_speed_m_s = observed_contact_speed(oh, out.total_mass, n_unit);
-    Ok(Some(ImpactPeak {
-        frame,
-        contact_force_n: at.and_then(|k| contact.get(k)).copied().unwrap_or(0.0),
-        energies: at.and_then(|k| oh.energies.get(k)).copied().unwrap_or_default(),
-        peak_contact_force_n,
-        contact: contact_span,
-        observed_impact_speed_m_s,
-        spacing_s: spacing,
+
+    let mut t = 0.0;
+    let mut increments = 0u64;
+    let mut peak_internal: f64 = 0.0;
+    let mut v_now = v0;
+    let mut completed = true;
+    let mut v_new = vec![0.0; n];
+    fieldcraft_model::progress::stage("Time", Some(end), "");
+    loop {
+        if increments.is_multiple_of(PROGRESS_EVERY) {
+            fieldcraft_model::progress::count(t);
+            fieldcraft_model::progress::check().map_err(|e| explicit_error(fieldcraft_explicit::Error::Model(e)))?;
+        }
+        if increments >= max_increments {
+            completed = false;
+            warnings.push(format!("stopped at time {t:.6e} after {increments} increments (the cap); the step ends at {end:.6e}"));
+            break;
+        }
+        for ((x, dx), v) in u.iter_mut().zip(du.iter_mut()).zip(&v_half) {
+            *dx = dt_half * v;
+            *x += *dx;
+        }
+        t += dt_half;
+        increments += 1;
+        std::mem::swap(&mut ws, &mut previous);
+        let motion = Motion { u: &u, du: &du, v: &v_half, dt: dt_half, time: t, bulk: &bulk };
+        let crit = internal_forces(&sys, &motion, &mut state, &mut ws).map_err(explicit_error)?;
+        for &(index, _) in &state.eroded {
+            let internal = state.elements.get(index).map_or(0.0, |e| e.energy);
+            energy.eroded += internal;
+            eroded_count += 1;
+        }
+        let remaining = end - t;
+        let last = remaining <= SAME_TIME * end;
+        record_stable_increment(&mut min_dt_s, dt_half, last);
+        let dt_next = if last { 0.0 } else { (scale * crit).min(remaining) };
+        let dt_n = 0.5 * (dt_half + dt_next);
+        if !contacts.is_empty() {
+            let found = contact_forces(&mut contacts, &sys, &u, &du, dt_half, scale * crit, &mass, &state, &mut ws);
+            for e in &found {
+                energy.friction += e.dissipation;
+            }
+        }
+        if timed {
+            std::mem::swap(&mut force, &mut force_before);
+            sys.applied_force(t, &mut force);
+        }
+        sys.amplitude_rates(t, dt_next, dt_half, &mut rates);
+        accelerate(&force, &ws, &mass, &v_half, dt_n, &mut v_new);
+        free.clone_from(&v_new);
+        energy.friction += constrain(&sys, &u, &mut v_new, dt_next, &mass, &rates, &mapping.sys_node_to_body, &mut body_contacted);
+        impulses(&mass, &free, &v_new, dt_n, &mut reaction);
+
+        let weight = 0.5 * dt_half / dt_n;
+        let [mut internal, mut hourglass, mut viscous, mut external, mut constraint, mut kinetic] = [0.0; 6];
+        let forces = ws.stress_force.iter().zip(&ws.hourglass_force).zip(&ws.viscous_force);
+        let before = previous.stress_force.iter().zip(&previous.hourglass_force).zip(&previous.viscous_force);
+        let per_dof = v_now.iter_mut().zip(&v_half).zip(&v_new).zip(&mass).zip(&du).zip(force.iter().zip(&force_before)).zip(&reaction);
+        for ((((((((now, vh), vn), m), dx), (e, e0)), r), ((s, h), q)), ((s0, h0), q0)) in per_dof.zip(forces).zip(before) {
+            *now = vh + weight * (vn - vh);
+            internal += dx * (s0 + s);
+            hourglass += dx * (h0 + h);
+            viscous += dx * (q0 + q);
+            external += dx * (0.5 * (e0 + e));
+            constraint += r * 0.5 * (vh + vn);
+            kinetic += m * *now * *now;
+        }
+        energy.internal += 0.5 * internal;
+        energy.hourglass += 0.5 * hourglass;
+        energy.viscous += 0.5 * viscous;
+        energy.external += external;
+        energy.constraint += dt_n * constraint;
+        energy.kinetic = 0.5 * kinetic;
+        if !sys.added_mass.is_empty() {
+            let per_node = v_now.as_chunks::<NODE_DOFS>().0.iter().zip(&sys.added_mass);
+            energy.added_kinetic = 0.5 * per_node.map(|(v, m)| m * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2])).sum::<f64>();
+        }
+        if !ws.contact_force.is_empty() {
+            let work: f64 = du.iter().zip(ws.contact_force.iter().zip(&previous.contact_force)).map(|(d, (c, c0))| d * (c0 + c)).sum();
+            energy.contact -= 0.5 * work;
+        }
+        peak_internal = peak_internal.max(energy.internal.abs());
+        energy.balance = energy.kinetic + energy.internal + energy.hourglass + energy.viscous + energy.contact
+            - energy.external
+            - energy.constraint
+            - initial_kinetic;
+        if !(energy.balance.is_finite() && !crit.is_nan()) {
+            return Err(explicit_error(fieldcraft_explicit::Error::Unstable(format!(
+                "the solution is not finite at time {t:.6e} (increment {increments})"
+            ))));
+        }
+
+        let contact_force_n = normal_reaction(&reaction, n_unit);
+        windowed_force.push(t, contact_force_n);
+        let mom = contact_tracker.needs_momentum().then(|| total_momentum(&v_now, &mass));
+        contact_tracker.record(t, contact_force_n, mom, total_mass, false);
+        peak_tracker.observe_step(t, &u, &state.elements, inelastic, energy, contact_force_n, &mapping);
+
+        if frames_due.due(t) || last {
+            energy.plastic = state.elements.iter().map(|e| e.plastic_work).sum::<f64>();
+            out_frames.push(DropFrame { nodal: mapping.build_nodal_frame(t, &u, &state.elements, inelastic), energies: energy, contact_force_n });
+        }
+        std::mem::swap(&mut v_half, &mut v_new);
+        dt_half = dt_next;
+        if last {
+            break;
+        }
+    }
+    if !completed && out_frames.last().map(|f| f.nodal.time) != Some(t) {
+        energy.plastic = state.elements.iter().map(|e| e.plastic_work).sum::<f64>();
+        let contact_force_n = normal_reaction(&reaction, n_unit);
+        out_frames.push(DropFrame { nodal: mapping.build_nodal_frame(t, &u, &state.elements, inelastic), energies: energy, contact_force_n });
+    }
+    contact_tracker.close_episode();
+    energy.plastic = state.elements.iter().map(|e| e.plastic_work).sum::<f64>();
+    if eroded_count > 0 {
+        warnings.push(format!("{eroded_count} elements eroded (their material failed); their internal energy at erosion was {:.4e}", energy.eroded));
+    }
+    let error = energy.relative_error(initial_kinetic);
+    if error > BALANCE_TOLERANCE {
+        warnings.push(format!("the energy balance is off by {:.2}% of the largest energy (kinetic, internal or work)", 100.0 * error));
+    }
+    let floor = HOURGLASS_ROUND_OFF
+        * [initial_kinetic, energy.kinetic, peak_internal, energy.external.abs(), energy.constraint.abs()].into_iter().fold(0.0, f64::max);
+    if energy.hourglass.abs() > HOURGLASS_TOLERANCE * peak_internal && energy.hourglass.abs() > floor {
+        warnings.push(format!(
+            "hourglass energy is {:.1}% of the largest internal energy; refine the mesh or change the hourglass control",
+            100.0 * energy.hourglass.abs() / peak_internal.max(f64::MIN_POSITIVE)
+        ));
+    }
+
+    let body_peak_disp: Vec<f64> = peak_tracker.body_peak_disp_sq.into_iter().map(f64::sqrt).collect();
+    Ok(DropRun {
+        dof_count: n,
+        frames: out_frames,
+        peak_frame: peak_tracker.peak_frame,
+        initial_increment,
         min_dt_s,
-        body_peak_vm,
+        increments,
+        time: t,
+        completed,
+        total_mass,
+        energy,
+        initial_kinetic,
+        peak_contact_force_n: windowed_force.peak(),
+        peak_displacement_m: peak_tracker.global_peak_disp_sq.sqrt(),
+        contact: contact_tracker,
+        body_contacted,
+        body_peak_vm: peak_tracker.body_peak_vm,
         body_peak_disp,
-    }))
+        warnings,
+    })
 }
 
 /// The frames, summary and fields of a solved drop test.
@@ -900,8 +1462,7 @@ fn finish(
     s: &DropSettings,
     qmesh: &fieldcraft_mesh::tet::QualityMesh,
     layout: &crate::assembly::BodyLayout,
-    res: &ExplicitResult,
-    impact: Option<ImpactPeak>,
+    mut run: DropRun,
     v0: [f64; 3],
     mut warnings: Vec<String>,
     timing: (u64, u64, Option<f64>),
@@ -909,18 +1470,17 @@ fn finish(
     let (mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel) = timing;
     let n_unit = s.unit_normal().unwrap_or([0.0, 0.0, 1.0]);
     let n = qmesh.points.len();
-    let node_index = label_index(&res.nodes);
-    let element_index = label_index(&res.elements);
-    let mut nodal: Vec<NodalFrame> = res.frames.iter().map(|f| NodalFrame::new(f, &qmesh.elements, n, &node_index, &element_index)).collect();
-    let plastic = layout.materials.iter().any(|m| nonlinear::fieldcraft_plastic(&job.analysis, m).is_some());
+    warnings.append(&mut run.warnings);
+    if !run.completed {
+        warnings.push(format!(
+            "The drop test stopped at its cap of {MAX_DROP_INCREMENTS} time increments, at t = {:.4e} s of {:.4e} s; shorten the duration or coarsen the mesh",
+            run.time, s.duration_s
+        ));
+    }
 
-    // The floor force along its normal at every history sample.
-    let h = &res.history;
-    let contact: Vec<f64> = h.constraint_force.iter().map(|f| (f[0] * n_unit[0] + f[1] * n_unit[1] + f[2] * n_unit[2]).max(0.0)).collect();
-    let sampled_contact_force_n = contact.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
-    // The impact pass covers every floor contact of the run (to past the last one), at every step.
-    let peak_contact_force_n = impact.as_ref().map_or(sampled_contact_force_n, |p| p.peak_contact_force_n);
-    let floor_contact_detected = peak_contact_force_n > 0.0;
+    let plastic = layout.materials.iter().any(|m| nonlinear::fieldcraft_plastic(&job.analysis, m).is_some());
+    let peak_contact_force_n = run.peak_contact_force_n;
+    let floor_contact_detected = run.contact.detected || peak_contact_force_n > 0.0;
     if !floor_contact_detected {
         warnings.push(
             "No floor contact occurred during the simulated interval: the part did not reach the floor; lengthen the duration, lower the floor \
@@ -928,110 +1488,87 @@ clearance, or direct the initial velocity toward the floor"
                 .into(),
         );
     }
-    let mass = res.total_mass;
+    let mass = run.total_mass;
     let launch_speed_m_s = Some(vec3_norm(v0));
-    let observed_impact_speed_m_s = if floor_contact_detected {
-        impact.as_ref().and_then(|p| p.observed_impact_speed_m_s).or_else(|| observed_contact_speed(h, mass, n_unit)).or(launch_speed_m_s)
-    } else {
-        None
-    };
+    let observed_impact_speed_m_s = if floor_contact_detected { run.contact.observed_impact_speed_m_s.or(launch_speed_m_s) } else { None };
     let impact_velocity_m_s = observed_impact_speed_m_s.unwrap_or(0.0);
     let peak_deceleration_g = if mass > 0.0 { peak_contact_force_n / (mass * G0) } else { 0.0 };
-    let min_dt_s = smallest_increment(&h.increment, res.initial_increment);
-    let min_dt_s = impact.as_ref().map_or(min_dt_s, |p| p.min_dt_s.min(min_dt_s));
-    warnings.extend(time_step_collapse_warning(min_dt_s, res.initial_increment));
-    let mut history: Vec<WireDropHistoryPoint> = nodal
-        .iter()
-        .map(|f| {
-            let k = nearest_sample(&h.time, f.time);
-            let energies = k.and_then(|k| h.energies.get(k)).copied().unwrap_or_default();
-            WireDropHistoryPoint {
-                time_s: f.time,
-                max_displacement_m: f.max_displacement(),
-                max_von_mises_pa: f.max_von_mises(),
-                kinetic_energy_j: energies.kinetic,
-                internal_energy_j: energies.internal,
-                contact_force_n: k.and_then(|k| contact.get(k)).copied().unwrap_or(0.0),
-            }
-        })
-        .collect();
-    let frame_peak = nodal.iter().map(NodalFrame::max_von_mises).fold(0.0, f64::max);
+    let min_dt_s = run.min_dt_s;
+    warnings.extend(time_step_collapse_warning(min_dt_s, run.initial_increment));
+
+    let mut nodal = run.frames;
+    let frame_peak = nodal.iter().map(|f| f.nodal.max_von_mises()).fold(0.0, f64::max);
 
     // Frames `duration / (frames − 1)` apart can step over a stiff part's impact entirely; the
-    // impact pass's peak (at every time step through it) joins the frames when it is higher.
+    // streaming per-step peak joins the frames whenever it is higher than the scheduled frames.
     let frame_spacing = s.duration_s / f64::from(s.frames.saturating_sub(1).max(1));
-    let mut peak_kept: Option<usize> = None;
-    let (mut impact_body_vm, mut impact_body_disp) = (Vec::new(), Vec::new());
-    if let Some(p) = impact {
-        impact_body_vm = p.body_peak_vm;
-        impact_body_disp = p.body_peak_disp;
-        if let Some((t0, t1)) = p.contact {
-            let lasted = (t1 - t0).max(p.min_dt_s);
-            if frame_spacing > lasted {
-                warnings.push(format!(
-                    "The output frames are {:.1} µs apart, longer than the impact (the floor force lasted about {:.1} µs): the peak stress, safety \
-factor and floor force are tracked at every {} through the impact instead, and the peak-stress frame is added to the frames",
-                    frame_spacing * 1e6,
-                    lasted * 1e6,
-                    if p.spacing_s <= p.min_dt_s { "time step".to_owned() } else { format!("{:.2} µs", p.spacing_s * 1e6) }
-                ));
-            }
-        }
-        if p.spacing_s > p.min_dt_s {
+    if let Some(shortest) = run.contact.shortest_episode_s {
+        let lasted = shortest.max(min_dt_s);
+        if frame_spacing > lasted {
+            let impact_desc = if run.contact.episode_count > 1 {
+                format!("{} floor impacts, shortest about {:.1} µs", run.contact.episode_count, lasted * 1e6)
+            } else {
+                format!("the floor force lasted about {:.1} µs", lasted * 1e6)
+            };
+            let scope =
+                if run.completed { "throughout the run".to_owned() } else { format!("up to t = {:.4e} s (stopped at the increment cap)", run.time) };
             warnings.push(format!(
-                "The impact peak was sampled every {:.2} µs, not at every {:.3} µs time step, to bound the memory of a large mesh; a finer \
-peak needs a coarser mesh",
-                p.spacing_s * 1e6,
-                p.min_dt_s * 1e6
+                "The output frames are {:.1} µs apart, longer than the impact ({impact_desc}): the peak stress, safety factor and floor force are \
+tracked at every time step {scope} instead, and the peak-stress frame is added to the frames",
+                frame_spacing * 1e6
             ));
         }
-        if let Some(f) = p.frame
-            && f.max_von_mises() > frame_peak
-        {
-            let at = nodal.partition_point(|x| x.time <= f.time);
-            history.insert(
-                at,
-                WireDropHistoryPoint {
-                    time_s: f.time,
-                    max_displacement_m: f.max_displacement(),
-                    max_von_mises_pa: f.max_von_mises(),
-                    kinetic_energy_j: p.energies.kinetic,
-                    internal_energy_j: p.energies.internal,
-                    contact_force_n: p.contact_force_n,
-                },
-            );
-            nodal.insert(at, f);
-            peak_kept = Some(at);
-        }
     }
-    let peak = peak_kept.or_else(|| nodal.iter().enumerate().max_by(|a, b| a.1.max_von_mises().total_cmp(&b.1.max_von_mises())).map(|(k, _)| k));
+
+    let mut peak_kept: Option<usize> = None;
+    if let Some(pf) = run.peak_frame
+        && pf.nodal.max_von_mises() > frame_peak
+    {
+        let at = nodal.partition_point(|x| x.nodal.time <= pf.nodal.time);
+        nodal.insert(at, pf);
+        peak_kept = Some(at);
+    }
+
+    let history: Vec<WireDropHistoryPoint> = nodal
+        .iter()
+        .map(|f| WireDropHistoryPoint {
+            time_s: f.nodal.time,
+            max_displacement_m: f.nodal.max_displacement(),
+            max_von_mises_pa: f.nodal.max_von_mises(),
+            kinetic_energy_j: f.energies.kinetic,
+            internal_energy_j: f.energies.internal,
+            contact_force_n: f.contact_force_n,
+        })
+        .collect();
+
+    let peak =
+        peak_kept.or_else(|| nodal.iter().enumerate().max_by(|a, b| a.1.nodal.max_von_mises().total_cmp(&b.1.nodal.max_von_mises())).map(|(k, _)| k));
     let peak_frame = peak.and_then(|k| nodal.get(k)).ok_or_else(|| WorkerError::Internal("the drop test wrote no frames".into()))?;
-    let peak_von_mises_pa = peak_frame.max_von_mises();
-    let peak_displacement_m = nodal.iter().map(NodalFrame::max_displacement).fold(0.0, f64::max);
+    let peak_von_mises_pa = peak_frame.nodal.max_von_mises();
+    let peak_displacement_m = run.peak_displacement_m.max(nodal.iter().map(|f| f.nodal.max_displacement()).fold(0.0, f64::max));
     if let Some(wall) = floor_point(s, qmesh, n_unit)
-        && let Some(c) = point_contact(&qmesh.points, &qmesh.elements, (&peak_frame.displacement, &peak_frame.von_mises), wall, n_unit)
+        && let Some(c) = point_contact(&qmesh.points, &qmesh.elements, (&peak_frame.nodal.displacement, &peak_frame.nodal.von_mises), wall, n_unit)
     {
         // The struck body's material says whether the contact yields.
         let struck = layout.node_ranges.iter().position(|r| r.contains(&c.node)).and_then(|b| layout.materials.get(b)).unwrap_or(&job.material);
         warnings.extend(point_contact_warning(c.touching, nonlinear::fieldcraft_plastic(&job.analysis, struck).is_some()));
     }
 
-    // Frames: at most `frames`, evenly thinned, keeping the first and the last.
+    // Frames: at most `frames`, evenly thinned, keeping the first, the last, and the peak frame.
     let surface = SurfaceMesh::new(qmesh);
-    // The peak frame is always kept (one frame over `frames` at most).
-    let mut kept: Vec<usize> = match peak_kept {
+    let mut kept: Vec<usize> = match peak {
         Some(at) => {
             let others: Vec<usize> = (0..nodal.len()).filter(|&k| k != at).collect();
             nonlinear::thin_indices(others.len(), s.frames as usize).into_iter().filter_map(|k| others.get(k).copied()).collect()
         }
         None => nonlinear::thin_indices(nodal.len(), s.frames as usize),
     };
-    kept.extend(peak_kept);
+    kept.extend(peak);
     kept.sort_unstable();
     kept.dedup();
     let frames: Vec<SurfaceFrame> = kept
         .into_iter()
-        .filter_map(|k| nodal.get(k).map(|f| (k, f)))
+        .filter_map(|k| nodal.get(k).map(|f| (k, &f.nodal)))
         .map(|(k, f)| {
             let mut frame = nodal_frame(&surface, &time_label(f.time), &f.displacement, &f.von_mises);
             frame.value = Some(f.time).filter(|t| t.is_finite());
@@ -1051,40 +1588,42 @@ peak needs a coarser mesh",
     let surface_field: WireSurfaceField = surface.into_field(&layout.faces, frames);
 
     // The section-cut field and the volume export at the frame of the peak stress.
-    let disp_mag: Vec<f64> = peak_frame.displacement.iter().map(|u| vec3_norm(*u)).collect();
-    let mut volume_fields: Vec<(&str, &[f64])> = vec![(volume_field::VON_MISES, &peak_frame.von_mises), (volume_field::DISP_MAG, &disp_mag)];
-    if plastic && let Some(p) = &peak_frame.plastic_strain {
+    let disp_mag: Vec<f64> = peak_frame.nodal.displacement.iter().map(|u| vec3_norm(*u)).collect();
+    let mut volume_fields: Vec<(&str, &[f64])> = vec![(volume_field::VON_MISES, &peak_frame.nodal.von_mises), (volume_field::DISP_MAG, &disp_mag)];
+    if plastic && let Some(p) = &peak_frame.nodal.plastic_strain {
         volume_fields.push((FIELD_PLASTIC_STRAIN, p));
     }
     let volume_field: Option<WireVolumeField> =
-        volume_field::or_warn(volume_field::build(qmesh, &peak_frame.displacement, &volume_fields), &mut warnings);
+        volume_field::or_warn(volume_field::build(qmesh, &peak_frame.nodal.displacement, &volume_fields), &mut warnings);
     let volume_vtu = if job.export_volume_vtu {
         // The surface frames' own field keys: the volume export names them as the surface export
         // does, and writes the displacement's magnitude and components as the frames have them.
-        let mut vtu_fields: Vec<(&str, &[f64])> = vec![(volume_field::VON_MISES, &peak_frame.von_mises)];
-        if plastic && let Some(p) = &peak_frame.plastic_strain {
+        let mut vtu_fields: Vec<(&str, &[f64])> = vec![(volume_field::VON_MISES, &peak_frame.nodal.von_mises)];
+        if plastic && let Some(p) = &peak_frame.nodal.plastic_strain {
             vtu_fields.push((FIELD_PLASTIC_STRAIN, p));
         }
-        Some(vtu::fields_volume_vtu(qmesh, &peak_frame.displacement, true, &vtu_fields, &layout.cell_body_ids())?)
+        Some(vtu::fields_volume_vtu(qmesh, &peak_frame.nodal.displacement, true, &vtu_fields, &layout.cell_body_ids())?)
     } else {
         None
     };
 
     let drop = WireDropSummary {
         impact_velocity_m_s,
-        duration_s: res.time,
-        increments: res.increments,
+        duration_s: run.time,
+        increments: run.increments,
         min_dt_s,
         peak_von_mises_pa,
         peak_displacement_m,
         peak_contact_force_n,
         peak_deceleration_g,
-        energy_balance_rel: res.energy.relative_error(res.initial_kinetic),
+        energy_balance_rel: run.energy.relative_error(run.initial_kinetic),
         history,
         launch_speed_m_s,
         observed_impact_speed_m_s,
         floor_contact_detected,
     };
+    let has_non_gravity_load = active_loads(job).iter().any(|l| !matches!(l, WireLoad::Gravity { .. }));
+    let mut uncontacted_bodies: Vec<&str> = Vec::new();
     let body_summaries: Vec<WireBodySummary> = if !layout.is_multi() {
         Vec::new()
     } else {
@@ -1094,44 +1633,69 @@ peak needs a coarser mesh",
             .enumerate()
             .map(|(b, id)| {
                 let nodes = layout.node_ranges.get(b).cloned().unwrap_or(0..0);
-                let mut max_u = impact_body_disp.get(b).copied().unwrap_or(0.0);
-                let mut max_vm = impact_body_vm.get(b).copied().unwrap_or(0.0);
-                for f in &nodal {
-                    if let Some(disp) = f.displacement.get(nodes.clone()) {
-                        let f_u = disp.iter().map(|u| vec3_norm(*u)).filter(|v| v.is_finite()).fold(0.0, f64::max);
-                        max_u = max_u.max(f_u);
-                    }
-                    let f_vm = f.von_mises.get(nodes.clone()).map_or(f64::NAN, slice_peak_or_nan);
-                    max_vm = max_preserving_nan(max_vm, f_vm);
+                let max_u = run.body_peak_disp.get(b).copied().unwrap_or(0.0);
+                let max_vm = run.body_peak_vm.get(b).copied().unwrap_or(0.0);
+                let contacted = run.body_contacted.get(b).copied().unwrap_or(false);
+                if !contacted {
+                    uncontacted_bodies.push(id.as_str());
                 }
                 let yield_pa = layout.materials.get(b).and_then(|m| m.yield_pa);
+                let min_safety_factor = if contacted || has_non_gravity_load { crate::body_safety_factor(yield_pa, max_vm) } else { None };
                 WireBodySummary {
                     id: id.clone(),
                     node_count: nodes.len(),
                     element_count: layout.elem_ranges.get(b).map_or(0, |r| r.len()),
                     max_displacement_m: max_u,
                     max_von_mises_pa: max_vm,
-                    min_safety_factor: crate::body_safety_factor(yield_pa, max_vm),
+                    min_safety_factor,
                     min_temperature_c: None,
                     max_temperature_c: None,
                 }
             })
             .collect()
     };
-    let min_safety_factor = if layout.is_multi() {
-        // One warning per material, at the highest peak of its bodies.
+
+    if layout.is_multi() {
+        // One elastic-above-yield warning per material, at the highest peak of its bodies.
         let mut peaks: BTreeMap<&str, (&WireMaterial, f64)> = BTreeMap::new();
         for (b, m) in body_summaries.iter().zip(&layout.materials) {
             let entry = peaks.entry(m.name.as_str()).or_insert((m, b.max_von_mises_pa));
             entry.1 = max_preserving_nan(entry.1, b.max_von_mises_pa);
         }
         warnings.extend(peaks.values().filter_map(|(m, peak)| elastic_above_yield_warning(m, *peak)));
-        crate::complete_safety_factor(body_summaries.iter().map(|b| (b.id.as_str(), b.max_von_mises_pa, b.min_safety_factor)), &mut warnings)
     } else {
         warnings.extend(elastic_above_yield_warning(&job.material, peak_von_mises_pa));
+    }
+
+    if floor_contact_detected && !uncontacted_bodies.is_empty() {
+        for name in &uncontacted_bodies {
+            warnings.push(format!(
+                "Body '{name}' did not contact the floor during the simulated interval ({:.4e} s): its floor impact was not captured; lengthen the \
+duration if every body should strike the floor",
+                run.time
+            ));
+        }
+    }
+
+    let min_safety_factor = if !run.completed {
+        warnings.push(
+            "Safety factor withheld: the drop test stopped at the increment cap before reaching the requested duration, so later impacts or peak \
+stresses may not have been captured"
+                .into(),
+        );
+        None
+    } else if !floor_contact_detected {
+        None
+    } else if layout.is_multi() && !uncontacted_bodies.is_empty() {
+        warnings.push("Assembly safety factor withheld: not every body contacted the floor during the simulated interval".into());
+        None
+    } else if layout.is_multi() {
+        crate::complete_safety_factor(body_summaries.iter().map(|b| (b.id.as_str(), b.max_von_mises_pa, b.min_safety_factor)), &mut warnings)
+    } else {
         crate::body_safety_factor(job.material.yield_pa, peak_von_mises_pa)
     };
-    let dofs = 3 * res.nodes.len();
+
+    let dofs = run.dof_count;
     let summary = WireResultSummary {
         protocol_version: PROTOCOL_VERSION,
         job_id: job.job_id.clone(),
@@ -1152,7 +1716,7 @@ peak needs a coarser mesh",
         applied_force_n: [0.0; 3],
         reaction_force_n: [0.0; 3],
         equilibrium_error_rel: 0.0,
-        strain_energy_j: res.energy.internal,
+        strain_energy_j: run.energy.internal,
         mesh_elapsed_ms,
         solve_elapsed_ms,
         warnings,
@@ -1276,9 +1840,84 @@ pub fn drop_block_checks(out: &SolveOutput) -> OracleResult<Vec<Check>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use fieldcraft_explicit::{Frame, solve_explicit};
+
     use super::*;
-    use crate::{FieldCraftBackend, SimBackend, no_progress};
+    use crate::{FieldCraftBackend, SimBackend, label_index, no_progress};
     use fx_sim_wire::WireErrorCode;
+
+    fn element_to_nodes(elements: &[Vec<u32>], n: usize, labels: &BTreeMap<u32, usize>, per_element: &[f64]) -> Vec<f64> {
+        let mut sum = vec![0.0; n];
+        let mut count = vec![0u32; n];
+        for (e, conn) in elements.iter().enumerate() {
+            let Some(v) = u32::try_from(e + 1).ok().and_then(|l| labels.get(&l)).and_then(|&k| per_element.get(k)).copied() else {
+                continue;
+            };
+            if !v.is_finite() {
+                continue;
+            }
+            for &node in conn {
+                if let (Some(s), Some(c)) = (sum.get_mut(node as usize), count.get_mut(node as usize)) {
+                    *s += v;
+                    *c += 1;
+                }
+            }
+        }
+        sum.iter().zip(&count).map(|(s, &c)| if c > 0 { s / f64::from(c) } else { 0.0 }).collect()
+    }
+
+    fn frame_to_nodal(
+        frame: &Frame,
+        qmesh_elements: &[Vec<u32>],
+        n: usize,
+        nodes: &BTreeMap<u32, usize>,
+        elements: &BTreeMap<u32, usize>,
+    ) -> NodalFrame {
+        let displacement = (0..n)
+            .map(|i| u32::try_from(i + 1).ok().and_then(|l| nodes.get(&l)).and_then(|&k| frame.displacement.get(k)).copied().unwrap_or_default())
+            .collect();
+        let vm_elem: Vec<f64> = frame.stress.iter().map(fieldcraft_fem::von_mises).collect();
+        let von_mises = element_to_nodes(qmesh_elements, n, elements, &vm_elem);
+        let plastic_strain = (!frame.plastic_strain.is_empty()).then(|| element_to_nodes(qmesh_elements, n, elements, &frame.plastic_strain));
+        NodalFrame { time: frame.time, displacement, von_mises, plastic_strain }
+    }
+
+    fn windowed_peak(times: &[f64], values: &[f64], window: f64) -> f64 {
+        let n = times.len().min(values.len());
+        let mut cum = Vec::with_capacity(n);
+        let mut sum = 0.0;
+        for k in 0..n {
+            let dt = if k == 0 { 0.0 } else { times.get(k).copied().unwrap_or(0.0) - times.get(k - 1).copied().unwrap_or(0.0) };
+            let v = values.get(k).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+            sum += v * dt.max(0.0);
+            cum.push(sum);
+        }
+        let raw = values.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
+        if window.is_nan() || window <= 0.0 || n < 2 {
+            return raw;
+        }
+        let mut best: f64 = 0.0;
+        let mut j = 0;
+        for i in 1..n {
+            let ti = times.get(i).copied().unwrap_or(0.0);
+            while j + 1 < i && times.get(j + 1).copied().unwrap_or(0.0) <= ti - window {
+                j += 1;
+            }
+            let span = ti - times.get(j).copied().unwrap_or(0.0);
+            if span >= 0.5 * window {
+                best = best.max((cum.get(i).copied().unwrap_or(0.0) - cum.get(j).copied().unwrap_or(0.0)) / span);
+            }
+        }
+        if best > 0.0 { best } else { raw }
+    }
+
+    fn smallest_increment(increments: &[f64], initial: f64) -> f64 {
+        let mut min_dt = initial;
+        for (idx, &dt) in increments.iter().enumerate() {
+            record_stable_increment(&mut min_dt, dt, idx + 1 == increments.len());
+        }
+        min_dt
+    }
 
     fn assert_checks(checks: &[Check]) {
         for c in checks {
@@ -1371,7 +2010,7 @@ mod tests {
         assert!(res.frames.len() as u64 > res.increments, "a frame at every step");
         let n = prepared.qmesh.points.len();
         let (nodes, elements) = (label_index(&res.nodes), label_index(&res.elements));
-        let vm = res.frames.iter().map(|f| NodalFrame::new(f, &prepared.qmesh.elements, n, &nodes, &elements).max_von_mises()).fold(0.0, f64::max);
+        let vm = res.frames.iter().map(|f| frame_to_nodal(f, &prepared.qmesh.elements, n, &nodes, &elements).max_von_mises()).fold(0.0, f64::max);
         let force = res.history.time.iter().zip(&res.history.constraint_force).map(|(t, f)| (*t, f[2].max(0.0))).collect();
         (vm, force, res.initial_increment / s.dt_scale)
     }
@@ -1483,15 +2122,6 @@ mod tests {
     fn time_labels_read_in_micro_or_milliseconds() {
         assert_eq!(time_label(2.5e-4), "t=250.00 µs");
         assert_eq!(time_label(1.5e-3), "t=1.500 ms");
-    }
-
-    #[test]
-    fn nearest_sample_picks_the_closest_time() {
-        let t = [0.0, 1.0, 2.0, 3.0];
-        assert_eq!(nearest_sample(&t, 1.4), Some(1));
-        assert_eq!(nearest_sample(&t, 1.6), Some(2));
-        assert_eq!(nearest_sample(&t, 9.0), Some(3));
-        assert_eq!(nearest_sample(&[], 1.0), None);
     }
 
     #[test]
@@ -1751,10 +2381,9 @@ mod tests {
     }
 
     #[test]
-    fn the_impact_and_its_peak_pass_report_live_time_inside_their_bands() {
+    fn the_impact_reports_live_time_inside_its_band() {
         let (_, events) = crate::progress::capture::solve(&drop_block_job());
-        crate::progress::capture::band(&events, "Impact time ", 0.5, 0.75, 3);
-        crate::progress::capture::band(&events, "Impact peak pass ", 0.75, 0.85, 1);
+        crate::progress::capture::band(&events, "Impact time ", 0.5, 0.85, 3);
         assert!(events.iter().any(|e| e.1.starts_with("Impact time ") && e.1.ends_with(" µs")), "the 0.25 ms drop reads in µs: {events:?}");
     }
 
@@ -1896,5 +2525,235 @@ mod tests {
         let pdoc = plastic.volume_vtu.as_deref().and_then(|b| std::str::from_utf8(b).ok()).expect("plastic VTU");
         assert!(pdoc.contains("Name=\"PlasticStrain_PEEQ\""), "missing PlasticStrain_PEEQ");
         assert!(!pdoc.contains("Name=\"plastic_strain\""), "unaligned bare plastic_strain name");
+    }
+
+    #[test]
+    fn windowed_peak_tracker_matches_batch_windowed_peak() {
+        let cases: Vec<(Vec<f64>, Vec<f64>, f64)> = vec![
+            // Single impact with initial one-step spike followed by plateau.
+            (
+                (0..40).map(|i| i as f64 * 0.2e-6).collect(),
+                (0..40)
+                    .map(|i| {
+                        if i == 10 {
+                            200_000.0
+                        } else if (11..25).contains(&i) {
+                            40_000.0
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect(),
+                2.0e-6,
+            ),
+            // Two staggered impacts separated by a long quiet gap.
+            (
+                (0..200).map(|i| i as f64 * 0.25e-6).collect(),
+                (0..200)
+                    .map(|i| {
+                        if (5..15).contains(&i) {
+                            30_000.0
+                        } else if (150..165).contains(&i) {
+                            55_000.0
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect(),
+                2.5e-6,
+            ),
+            // Sparse samples wider than the window: falls back to raw peak.
+            (vec![0.0, 1e-3, 2e-3], vec![0.0, 12_345.0, 0.0], 1e-5),
+            // Non-finite samples ignored cleanly.
+            (vec![0.0, 1e-6, 2e-6, 3e-6], vec![0.0, f64::NAN, 5_000.0, 5_000.0], 2e-6),
+        ];
+        for (times, values, window) in cases {
+            let batch = windowed_peak(&times, &values, window);
+            let mut tracker = WindowedPeakTracker::new(window);
+            for (&t, &v) in times.iter().zip(&values) {
+                tracker.push(t, v);
+            }
+            let streamed = tracker.peak();
+            assert!((streamed - batch).abs() <= 1e-12 * batch.max(1.0), "streamed={streamed} batch={batch}");
+        }
+    }
+
+    /// Regression for B1 (06_deep_probes.json commands 1-7): extending the drop duration from
+    /// 0.5 ms to 50 ms on a staggered two-body assembly must still capture the later-impacting
+    /// weak body's peak stress, yield warning, and governing assembly safety factor.
+    #[test]
+    fn b1_staggered_long_duration_matches_short_control_and_flags_weak_body() {
+        let steel = WireMaterial {
+            name: "Steel".into(),
+            young_pa: 200e9,
+            poisson: 0.3,
+            density_kg_m3: Some(7850.0),
+            yield_pa: Some(250e6),
+            hardening_modulus_pa: None,
+            ..crate::steel()
+        };
+        let weak_al = WireMaterial {
+            name: "WeakAl".into(),
+            young_pa: 70e9,
+            poisson: 0.33,
+            density_kg_m3: Some(2700.0),
+            yield_pa: Some(30e6),
+            hardening_modulus_pa: None,
+            ..crate::steel()
+        };
+        let make = |id: &str, duration_s: f64| {
+            let mut job = crate::tied::assembly_job(
+                id,
+                vec![
+                    crate::tied::box_body("BoxA", [20.0, 20.0, 20.0], [0.0, 0.0, 0.0], steel.clone(), None),
+                    crate::tied::box_body("BoxB", [20.0, 20.0, 20.0], [40.0, 0.0, 0.58], weak_al.clone(), None),
+                ],
+                Vec::new(),
+                0.02,
+                Vec::new(),
+                Vec::new(),
+            );
+            job.mesh.quadratic = false;
+            job.analysis = WireAnalysisType::DropTest {
+                drop_height_m: 1.0,
+                initial_velocity_m_s: [0.0; 3],
+                velocity_mode: Some(WireDropVelocityMode::AddToDropHeight),
+                floor_normal: [0.0, 0.0, 1.0],
+                floor_offset_m: 0.00003,
+                floor_friction: 0.0,
+                duration_s,
+                frames: 6,
+                dt_scale: 0.85,
+                nonlinear_geometry: true,
+            };
+            job
+        };
+
+        let ctrl = FieldCraftBackend.solve(&make("drop-mb-ctrl", 0.0005), &mut no_progress()).expect("short control solves");
+        let long = FieldCraftBackend.solve(&make("drop-mb-long", 0.05), &mut no_progress()).expect("long duration solves");
+
+        let dc = ctrl.summary.drop_test.as_ref().expect("ctrl drop summary");
+        let dl = long.summary.drop_test.as_ref().expect("long drop summary");
+        assert!(dc.floor_contact_detected && dl.floor_contact_detected);
+        assert_eq!(ctrl.summary.body_summaries.len(), 2);
+        assert_eq!(long.summary.body_summaries.len(), 2);
+
+        // Extending duration must never erase an earlier body or assembly maximum.
+        for (bc, bl) in ctrl.summary.body_summaries.iter().zip(&long.summary.body_summaries) {
+            assert!(
+                bl.max_von_mises_pa >= bc.max_von_mises_pa * (1.0 - 1e-12),
+                "body {} peak stress dropped on longer duration: short={} long={}",
+                bc.id,
+                bc.max_von_mises_pa,
+                bl.max_von_mises_pa
+            );
+            assert!(
+                bl.max_displacement_m >= bc.max_displacement_m * (1.0 - 1e-12),
+                "body {} peak displacement dropped on longer duration: short={} long={}",
+                bc.id,
+                bc.max_displacement_m,
+                bl.max_displacement_m
+            );
+        }
+        assert!(dl.peak_von_mises_pa >= dc.peak_von_mises_pa * (1.0 - 1e-12));
+        assert!(dl.peak_contact_force_n >= dc.peak_contact_force_n * (1.0 - 1e-12));
+        assert!(dl.peak_displacement_m >= dc.peak_displacement_m * (1.0 - 1e-12));
+
+        // WeakAl (BoxB) yields above 30 MPa and governs the failing assembly safety factor in both runs.
+        assert!(long.summary.body_summaries[1].max_von_mises_pa > 30e6, "BoxB missed impact: {:?}", long.summary.body_summaries[1]);
+        let sf_ctrl = ctrl.summary.min_safety_factor.expect("ctrl assembly SF");
+        let sf_long = long.summary.min_safety_factor.expect("long assembly SF");
+        assert!(sf_ctrl < 1.0 && sf_long < 1.0, "WeakAl must fail in both runs: ctrl={sf_ctrl}, long={sf_long}");
+        assert!(sf_long <= sf_ctrl * (1.0 + 1e-12), "extending duration raised SF: ctrl={sf_ctrl}, long={sf_long}");
+        assert!(
+            long.summary.warnings.iter().any(|w| w.contains("WeakAl") && w.contains("above its yield strength")),
+            "expected WeakAl yield warning in long run: {:?}",
+            long.summary.warnings
+        );
+    }
+
+    /// Regression for B1: extending duration on a drop test with an extra non-gravity mechanical
+    /// force must never miss the impact or reduce earlier maxima.
+    #[test]
+    fn duration_extension_with_extra_force_preserves_peaks() {
+        let make = |duration_s: f64| {
+            let mut job = edit(|s| {
+                s.drop_height_m = 0.0;
+                s.initial_velocity_m_s = [0.0, 0.0, -2.0];
+                s.velocity_mode = WireDropVelocityMode::ReplaceDropHeight;
+                s.floor_offset_m = 0.00003;
+                s.duration_s = duration_s;
+                s.frames = 6;
+            });
+            job.mesh = fx_sim_wire::WireMeshSettings { quadratic: false, ..oracles::mesh(0.02) };
+            job.loads = vec![WireLoad::ForceOnFaces {
+                name: "DownPush".into(),
+                face_refs: Vec::new(),
+                face_names: vec!["Z_MAX".into()],
+                force_n: [0.0, 0.0, -50.0],
+            }];
+            job
+        };
+
+        let short = FieldCraftBackend.solve(&make(0.0005), &mut no_progress()).expect("short drop with load solves");
+        let long = FieldCraftBackend.solve(&make(0.025), &mut no_progress()).expect("long drop with load solves");
+        let ds = short.summary.drop_test.as_ref().expect("short drop summary");
+        let dl = long.summary.drop_test.as_ref().expect("long drop summary");
+        assert!(ds.floor_contact_detected && dl.floor_contact_detected);
+        assert!(dl.peak_von_mises_pa >= ds.peak_von_mises_pa * (1.0 - 1e-12), "short={} long={}", ds.peak_von_mises_pa, dl.peak_von_mises_pa);
+        assert!(
+            dl.peak_contact_force_n >= ds.peak_contact_force_n * (1.0 - 1e-12),
+            "short={} long={}",
+            ds.peak_contact_force_n,
+            dl.peak_contact_force_n
+        );
+        assert!(dl.peak_displacement_m >= ds.peak_displacement_m * (1.0 - 1e-12));
+        let sf_s = short.summary.min_safety_factor.expect("short SF");
+        let sf_l = long.summary.min_safety_factor.expect("long SF");
+        assert!(sf_l <= sf_s * (1.0 + 1e-12), "short SF={sf_s} long SF={sf_l}");
+    }
+
+    /// When a multi-body drop ends before a higher body reaches the floor, the worker must warn
+    /// and withhold the assembly safety factor rather than claiming a passing verdict.
+    #[test]
+    fn uncontacted_body_in_multibody_drop_withholds_assembly_safety_factor_and_warns() {
+        let mut job = staggered_drop_assembly(10.0, Some(30e6));
+        if let WireAnalysisType::DropTest { duration_s, .. } = &mut job.analysis {
+            *duration_s = 0.0002;
+        }
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("partial-contact drop solves");
+        let d = out.summary.drop_test.as_ref().expect("drop summary");
+        assert!(d.floor_contact_detected, "Steel must still impact");
+        assert_eq!(out.summary.body_summaries.len(), 2);
+        assert!(out.summary.body_summaries[0].max_von_mises_pa > 1e6);
+        assert!(out.summary.body_summaries[0].min_safety_factor.is_some());
+        assert!(out.summary.body_summaries[1].min_safety_factor.is_none(), "uncontacted body must not report a noise-derived SF");
+        assert!(out.summary.min_safety_factor.is_none(), "assembly SF must be withheld when Aluminium never contacted the floor");
+        assert!(
+            out.summary.warnings.iter().any(|w| w.contains("Aluminium") && w.contains("did not contact the floor")),
+            "expected warning naming uncontacted Aluminium: {:?}",
+            out.summary.warnings
+        );
+    }
+
+    /// When no floor contact occurs during a gravity fall, numerical noise in free flight must
+    /// not produce a misleading safety factor.
+    #[test]
+    fn no_contact_free_fall_withholds_safety_factor_despite_numerical_noise() {
+        let mut job = edit(|s| {
+            s.drop_height_m = 0.0;
+            s.initial_velocity_m_s = [0.0, 0.0, -0.01];
+            s.velocity_mode = WireDropVelocityMode::ReplaceDropHeight;
+            s.floor_offset_m = 0.01;
+            s.duration_s = 0.001;
+            s.frames = 6;
+        });
+        job.mesh = fx_sim_wire::WireMeshSettings { quadratic: false, ..oracles::mesh(0.02) };
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("no-contact free fall solves");
+        let d = out.summary.drop_test.as_ref().expect("drop summary");
+        assert!(!d.floor_contact_detected);
+        assert!(d.observed_impact_speed_m_s.is_none());
+        assert!(out.summary.min_safety_factor.is_none(), "no-contact drop must withhold safety factor");
+        assert!(out.summary.warnings.iter().any(|w| w.contains("No floor contact occurred")), "{:?}", out.summary.warnings);
     }
 }

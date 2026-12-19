@@ -51,7 +51,8 @@
 
 use std::time::Instant;
 
-use fieldcraft_model::{Directional, ElementKind, Procedure, Thermal, Transient};
+use fieldcraft_fem::heat::{Conduction, face_film, face_weights};
+use fieldcraft_model::{Directional, Load, Procedure, Thermal, Transient};
 use fieldcraft_solver::{HeatResult, solve_heat, solve_static};
 use fx_sim_wire::{
     FIELD_HEAT_FLUX_MAG, FIELD_HEAT_FLUX_X, FIELD_HEAT_FLUX_Y, FIELD_HEAT_FLUX_Z, FIELD_TEMPERATURE, FieldLocation, NamedScalarField,
@@ -417,6 +418,17 @@ fn push_heat_warnings(warnings: &mut Vec<String>, heat_warnings: &[String], negl
     warnings.extend(heat_warnings.iter().filter(|w| !(negligible && w.starts_with("heat supplied and removed differ by "))).cloned());
 }
 
+/// Discrete θ-weighted heat balance components over the final increment of a transient solve:
+/// `C Ṫ + K T_θ = f + R_θ` with `T_θ = θ T_{n+1} + (1 − θ) T_n`.
+struct ThetaBalance {
+    /// θ-weighted nodal reactions (W) per 1-based prescribed node label.
+    reactions: std::collections::BTreeMap<u32, f64>,
+    /// θ-weighted load heat flows (W, positive into the body) keyed by FieldCraft load name.
+    load_flows: std::collections::BTreeMap<String, f64>,
+    /// Consistent stored heat rate `1ᵀ C Ṫ` (W).
+    stored_w: f64,
+}
+
 /// The steady (or final transient) heat balance, per-boundary heat flows and temperature range of
 /// a heat solve.
 ///
@@ -436,6 +448,7 @@ fn thermal_summary(
     nodal: &NodalHeat,
     reference_temp_c: Option<f64>,
     stored_heat_w: Option<f64>,
+    theta_override: Option<&ThetaBalance>,
 ) -> WireThermalSummary {
     let (min_temperature_c, max_temperature_c) = nodal.range(0..nodal.temperature_c.len()).unwrap_or((0.0, 0.0));
     let max_heat_flux_w_m2 = nodal.flux.iter().map(|q| vec3_norm(*q)).filter(|q| q.is_finite()).fold(0.0, f64::max);
@@ -448,60 +461,83 @@ fn thermal_summary(
         load_user_names.insert(crate::fc_load_name(idx, load.name()), load.name().to_string());
     }
 
-    let mut boundary_heat_flows = Vec::new();
-    let mut assigned_nodes: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    // Report physical rates at the final temperature. The conservation diagnostic
+    // instead compares the integrator's weighted rates to storage over the last step.
+    let flows_at = |theta_override: Option<&ThetaBalance>| {
+        let mut boundary_heat_flows = Vec::new();
+        let mut assigned_nodes: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
 
-    // 1. Prescribed-temperature boundaries in deterministic study order; intersection nodes are
-    //    claimed once by the first boundary so reactions are never double-counted.
-    for (idx, c) in crate::active_constraints(job).into_iter().enumerate() {
-        if !matches!(c, WireConstraint::Temperature { .. }) {
-            continue;
+        // 1. Prescribed-temperature boundaries in deterministic study order; intersection nodes are
+        //    claimed once by the first boundary so reactions are never double-counted.
+        for (idx, c) in crate::active_constraints(job).into_iter().enumerate() {
+            if !matches!(c, WireConstraint::Temperature { .. }) {
+                continue;
+            }
+            let set_name = format!("BC_SET_{idx}");
+            let mut net_heat_w = 0.0;
+            if let Some(set) = model.set(&set_name) {
+                for &node_label in &set.nodes {
+                    if assigned_nodes.insert(node_label) {
+                        let r = match theta_override {
+                            Some(tb) => tb.reactions.get(&node_label).copied().unwrap_or(0.0),
+                            None => label_to_idx.get(&node_label).and_then(|&k| heat.reaction.get(k)).copied().unwrap_or(0.0),
+                        };
+                        if r.is_finite() {
+                            net_heat_w += r;
+                        }
+                    }
+                }
+            }
+            boundary_heat_flows.push(WireBoundaryHeatFlow { name: c.name().to_string(), net_heat_w });
         }
-        let set_name = format!("BC_SET_{idx}");
-        let mut net_heat_w = 0.0;
-        if let Some(set) = model.set(&set_name) {
-            for &node_label in &set.nodes {
-                if assigned_nodes.insert(node_label)
-                    && let Some(&k) = label_to_idx.get(&node_label)
-                {
-                    let r = heat.reaction.get(k).copied().unwrap_or(0.0);
-                    if r.is_finite() {
-                        net_heat_w += r;
+
+        // Conservation guard: account for any finite non-zero reaction on a node not claimed above.
+        let mut unassigned_reaction = 0.0;
+        let mut has_unassigned = false;
+        match theta_override {
+            Some(tb) => {
+                for (&label, &r) in &tb.reactions {
+                    if r.is_finite() && r != 0.0 && !assigned_nodes.contains(&label) {
+                        unassigned_reaction += r;
+                        has_unassigned = true;
+                    }
+                }
+            }
+            None => {
+                for (&label, &r) in heat.nodes.iter().zip(&heat.reaction) {
+                    if r.is_finite() && r != 0.0 && !assigned_nodes.contains(&label) {
+                        unassigned_reaction += r;
+                        has_unassigned = true;
                     }
                 }
             }
         }
-        boundary_heat_flows.push(WireBoundaryHeatFlow { name: c.name().to_string(), net_heat_w });
-    }
-
-    // Conservation guard: account for any finite non-zero reaction on a node not claimed above.
-    let mut unassigned_reaction = 0.0;
-    let mut has_unassigned = false;
-    for (&label, &r) in heat.nodes.iter().zip(&heat.reaction) {
-        if r.is_finite() && r != 0.0 && !assigned_nodes.contains(&label) {
-            unassigned_reaction += r;
-            has_unassigned = true;
+        if has_unassigned {
+            boundary_heat_flows.push(WireBoundaryHeatFlow { name: "Other prescribed temperatures".into(), net_heat_w: unassigned_reaction });
         }
-    }
-    if has_unassigned {
-        boundary_heat_flows.push(WireBoundaryHeatFlow { name: "Other prescribed temperatures".into(), net_heat_w: unassigned_reaction });
-    }
 
-    // 2. Physical thermal loads (flux faces, convection faces, volumetric heat sources).
-    for load in &heat.loads {
-        let net_heat_w = if load.heat.is_finite() { load.heat } else { 0.0 };
-        let name = load_user_names.get(&load.name).cloned().unwrap_or_else(|| load.name.clone());
-        boundary_heat_flows.push(WireBoundaryHeatFlow { name, net_heat_w });
-    }
+        // 2. Physical thermal loads (flux faces, convection faces, volumetric heat sources).
+        for load in &heat.loads {
+            let raw = theta_override.and_then(|tb| tb.load_flows.get(&load.name).copied()).unwrap_or(load.heat);
+            let net_heat_w = if raw.is_finite() { raw } else { 0.0 };
+            let name = load_user_names.get(&load.name).cloned().unwrap_or_else(|| load.name.clone());
+            boundary_heat_flows.push(WireBoundaryHeatFlow { name, net_heat_w });
+        }
 
-    let total_heat_in_w: f64 = boundary_heat_flows.iter().map(|b| b.net_heat_w.max(0.0)).sum();
-    let total_heat_out_w: f64 = boundary_heat_flows.iter().map(|b| (-b.net_heat_w).max(0.0)).sum();
-
-    let zero_flow_tol = thermal_zero_flow_tol(qmesh, layout, min_temperature_c, max_temperature_c);
-    let (abs_err, ref_flow) = match stored_heat_w {
-        Some(stored) => ((total_heat_in_w - total_heat_out_w - stored).abs(), total_heat_in_w.max(total_heat_out_w).max(stored.abs())),
-        None => ((total_heat_in_w - total_heat_out_w).abs(), total_heat_in_w.max(total_heat_out_w)),
+        boundary_heat_flows
     };
+    let totals = |flows: &[WireBoundaryHeatFlow]| {
+        let incoming: f64 = flows.iter().map(|b| b.net_heat_w.max(0.0)).sum();
+        let outgoing: f64 = flows.iter().map(|b| (-b.net_heat_w).max(0.0)).sum();
+        (incoming, outgoing)
+    };
+    let boundary_heat_flows = flows_at(None);
+    let (total_heat_in_w, total_heat_out_w) = totals(&boundary_heat_flows);
+    let (step_in, step_out) = theta_override.map_or((total_heat_in_w, total_heat_out_w), |tb| totals(&flows_at(Some(tb))));
+    let zero_flow_tol = thermal_zero_flow_tol(qmesh, layout, min_temperature_c, max_temperature_c);
+    let stored = stored_heat_w.unwrap_or(0.0);
+    let abs_err = (step_in - step_out - stored).abs();
+    let ref_flow = step_in.max(step_out).max(stored.abs());
     let heat_flow_negligible = ref_flow <= zero_flow_tol && abs_err <= zero_flow_tol;
     let heat_balance_error_rel = if heat_flow_negligible { 0.0 } else { abs_err / ref_flow.max(MIN_HEAT_SCALE_W) };
 
@@ -588,7 +624,7 @@ pub fn solve_thermal_job(job: &WireJob, prepared: Prepared, progress: ProgressSi
 
     progress(WireStage::RecoveringStress, "Recovering heat flux", 0.85);
     let nodal = NodalHeat::new(qmesh.points.len(), &heat);
-    let thermal = thermal_summary(job, &model, &qmesh, &layout, &heat, &nodal, None, None);
+    let thermal = thermal_summary(job, &model, &qmesh, &layout, &heat, &nodal, None, None, None);
     push_heat_warnings(&mut warnings, &heat.warnings, thermal.heat_flow_negligible);
     surface_tie_warnings(&mut warnings, &tie_names);
     let surface = SurfaceMesh::new(&qmesh);
@@ -684,7 +720,7 @@ pub fn solve_thermal_stress_job(
 
     progress(WireStage::RecoveringStress, "Recovering stresses and heat flux", 0.85);
     let nodal = NodalHeat::new(qmesh.points.len(), &heat);
-    let mut thermal = thermal_summary(job, &model, &qmesh, &layout, &heat, &nodal, Some(reference_temp_c), None);
+    let mut thermal = thermal_summary(job, &model, &qmesh, &layout, &heat, &nodal, Some(reference_temp_c), None, None);
     push_heat_warnings(&mut warnings, &heat.warnings, thermal.heat_flow_negligible);
     let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
     let (mut summary, mut surface_field) = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
@@ -732,24 +768,9 @@ fn finite_min_max(values: &[f64]) -> Option<(f64, f64)> {
     values.iter().copied().filter(|t| t.is_finite()).fold(None, |acc, t| Some(acc.map_or((t, t), |(lo, hi): (f64, f64)| (lo.min(t), hi.max(t)))))
 }
 
-/// The volume weights `∫ N_j dV` of one element's nodes on its straight-sided corner geometry:
-/// `V/4` per corner of a linear tetrahedron; `−V/20` per corner and `V/5` per mid-side node of a
-/// quadratic one. `None` for any other element.
-fn nodal_volume_weights(kind: ElementKind, xyz: &[[f64; 3]]) -> Option<Vec<f64>> {
-    let (a, b, c, d) = (xyz.first()?, xyz.get(1)?, xyz.get(2)?, xyz.get(3)?);
-    let e = |p: &[f64; 3]| [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
-    let (u, v, w) = (e(b), e(c), e(d));
-    let det = u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0]);
-    let volume = det.abs() / 6.0;
-    match kind {
-        ElementKind::Tet4 => Some(vec![volume / 4.0; 4]),
-        ElementKind::Tet10 => Some((0..10).map(|k| if k < 4 { -volume / 20.0 } else { volume / 5.0 }).collect()),
-        _ => None,
-    }
-}
-
-/// The rate of heat being stored at the end of a transient solve, `Σ ρ c ∫ Ṫ dV` (W), with `Ṫ`
-/// the change over the last frame interval (`None` when it cannot be measured).
+/// The rate of heat being stored at the end of a transient solve, `Σ ρ c ∫ Ṫ dV` (W), assembled
+/// with the consistent element capacity matrix (exact for both linear and curved quadratic tets)
+/// with `Ṫ` the change over the last frame interval (`None` when it cannot be measured).
 fn stored_heat_rate(qmesh: &fieldcraft_mesh::tet::QualityMesh, layout: &BodyLayout, previous: &[f64], last: &[f64], dt: f64) -> Option<f64> {
     if !(dt.is_finite() && dt > 0.0) {
         return None;
@@ -759,16 +780,186 @@ fn stored_heat_rate(qmesh: &fieldcraft_mesh::tet::QualityMesh, layout: &BodyLayo
         let m = layout.material_of_element(e)?;
         let rho_c = m.density_kg_m3? * m.specific_heat_j_kg_k?;
         let xyz: Vec<[f64; 3]> = conn.iter().map(|&n| qmesh.points.get(n as usize).copied()).collect::<Option<_>>()?;
-        let weights = nodal_volume_weights(qmesh.kind, &xyz)?;
-        for (&n, w) in conn.iter().zip(weights) {
-            let (t1, t0) = (last.get(n as usize)?, previous.get(n as usize)?);
-            let rate = (t1 - t0) / dt;
-            if rate.is_finite() {
-                total += rho_c * w * rate;
+        let rates: Vec<f64> = conn
+            .iter()
+            .map(|&n| {
+                let (t1, t0) = (last.get(n as usize)?, previous.get(n as usize)?);
+                let r = (t1 - t0) / dt;
+                r.is_finite().then_some(r)
+            })
+            .collect::<Option<_>>()?;
+        let cap = Conduction::new(qmesh.kind, &xyz).ok()?.capacity(rho_c).ok()?;
+        let cr = cap.mul_vec(&rates);
+        total += cr.iter().sum::<f64>();
+    }
+    total.is_finite().then_some(total)
+}
+
+/// Compute the exact discrete θ-weighted energy balance over the final increment `[t_{n}, t_{n+1}]`
+/// of a generalized-trapezoidal transient solve (`θ < 1`, e.g. Crank–Nicolson `θ = 0.5`):
+/// `C Ṫ + K T_θ = f + R_θ` with `T_θ = θ T_{n+1} + (1 − θ) T_n`.
+///
+/// FieldCraft's `HeatResult::reaction` evaluates `K T_{n+1} + C Ṫ − f` at the end temperature
+/// `T_{n+1}`, which differs from the solved θ-step balance by `(1 − θ) K (T_{n+1} − T_n)`.
+/// Evaluating both prescribed-temperature reactions and convection heat flows at `T_θ` (and
+/// transferring eliminated secondary tie-node residuals to their main nodes via the exact mortar
+/// weights) restores exact discrete energy conservation over the final increment.
+#[allow(clippy::too_many_arguments)]
+fn transient_theta_balance(
+    job: &WireJob,
+    model: &fieldcraft_model::Model,
+    qmesh: &fieldcraft_mesh::tet::QualityMesh,
+    layout: &BodyLayout,
+    tie_mortar_weights: &std::collections::BTreeMap<u32, Vec<(u32, f64)>>,
+    previous_c: &[f64],
+    last_c: &[f64],
+    dt: f64,
+    theta: f64,
+) -> Option<ThetaBalance> {
+    if !(dt.is_finite() && dt > 0.0 && theta.is_finite() && (0.5..=1.0).contains(&theta)) {
+        return None;
+    }
+    let n = qmesh.points.len();
+    if previous_c.len() != n || last_c.len() != n {
+        return None;
+    }
+    let mut t_theta = Vec::with_capacity(n);
+    let mut rate = Vec::with_capacity(n);
+    for (&t0_c, &t1_c) in previous_c.iter().zip(last_c) {
+        let (t0_k, t1_k) = (kelvin(t0_c), kelvin(t1_c));
+        let tt = theta * t1_k + (1.0 - theta) * t0_k;
+        let dr = (t1_k - t0_k) / dt;
+        if !(tt.is_finite() && dr.is_finite()) {
+            return None;
+        }
+        t_theta.push(tt);
+        rate.push(dr);
+    }
+
+    let mut residual = vec![0.0_f64; n];
+    let mut stored_w = 0.0_f64;
+    for (e, conn) in qmesh.elements.iter().enumerate() {
+        let m = layout.material_of_element(e)?;
+        let k = m.conductivity_w_m_k.filter(|v| v.is_finite() && *v > 0.0)?;
+        let rho_c = m.density_kg_m3? * m.specific_heat_j_kg_k?;
+        let xyz: Vec<[f64; 3]> = conn.iter().map(|&ni| qmesh.points.get(ni as usize).copied()).collect::<Option<_>>()?;
+        let t_el: Vec<f64> = conn.iter().map(|&ni| t_theta.get(ni as usize).copied()).collect::<Option<_>>()?;
+        let r_el: Vec<f64> = conn.iter().map(|&ni| rate.get(ni as usize).copied()).collect::<Option<_>>()?;
+        let cond = Conduction::new(qmesh.kind, &xyz).ok()?;
+        let kt = cond.conductivity([k, k, k]).ok()?.mul_vec(&t_el);
+        let cr = cond.capacity(rho_c).ok()?.mul_vec(&r_el);
+        for (&ni, (&kti, &cri)) in conn.iter().zip(kt.iter().zip(&cr)) {
+            if let Some(slot) = residual.get_mut(ni as usize) {
+                *slot += kti + cri;
+            }
+            stored_w += cri;
+        }
+    }
+
+    let resolved = model.resolve().ok()?;
+    let step = model.step(TRANSIENT_THERMAL_STEP)?;
+    let mut load_flows = std::collections::BTreeMap::new();
+    for load_name in &step.loads {
+        let Some(load) = model.load(load_name) else {
+            continue;
+        };
+        match load {
+            Load::SurfaceFlux { set, flux } => {
+                let mut q_load = 0.0;
+                for fc in resolved.sets.get(set).map(|s| s.faces.as_slice()).unwrap_or_default() {
+                    let labels = model.face_nodes(*fc)?;
+                    let xyz: Vec<[f64; 3]> =
+                        labels.iter().map(|&lbl| (lbl as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)).copied()).collect::<Option<_>>()?;
+                    let w = face_weights(&xyz).ok()?;
+                    for (&lbl, &wi) in labels.iter().zip(&w) {
+                        let f_i = wi * flux;
+                        if let Some(slot) = (lbl as usize).checked_sub(1).and_then(|i| residual.get_mut(i)) {
+                            *slot -= f_i;
+                        }
+                        q_load += f_i;
+                    }
+                }
+                load_flows.insert(load_name.clone(), q_load);
+            }
+            Load::Convection { set, film, sink } => {
+                let mut q_load = 0.0;
+                for fc in resolved.sets.get(set).map(|s| s.faces.as_slice()).unwrap_or_default() {
+                    let labels = model.face_nodes(*fc)?;
+                    let xyz: Vec<[f64; 3]> =
+                        labels.iter().map(|&lbl| (lbl as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)).copied()).collect::<Option<_>>()?;
+                    let t_face: Vec<f64> =
+                        labels.iter().map(|&lbl| (lbl as usize).checked_sub(1).and_then(|i| t_theta.get(i)).copied()).collect::<Option<_>>()?;
+                    let w = face_weights(&xyz).ok()?;
+                    let fm = face_film(&xyz, *film).ok()?.mul_vec(&t_face);
+                    for ((&lbl, &wi), &fmi) in labels.iter().zip(&w).zip(&fm) {
+                        let f_i = wi * film * sink;
+                        if let Some(slot) = (lbl as usize).checked_sub(1).and_then(|i| residual.get_mut(i)) {
+                            *slot += fmi - f_i;
+                        }
+                        let ti = (lbl as usize).checked_sub(1).and_then(|i| t_theta.get(i)).copied().unwrap_or(*sink);
+                        q_load += film * wi * (sink - ti);
+                    }
+                }
+                load_flows.insert(load_name.clone(), q_load);
+            }
+            Load::HeatSource { set, power } => {
+                let mut q_load = 0.0;
+                for &el_label in resolved.sets.get(set).map(|s| s.elements.as_slice()).unwrap_or_default() {
+                    let conn = qmesh.elements.get((el_label as usize).checked_sub(1)?)?;
+                    let xyz: Vec<[f64; 3]> = conn.iter().map(|&ni| qmesh.points.get(ni as usize).copied()).collect::<Option<_>>()?;
+                    let src = Conduction::new(qmesh.kind, &xyz).ok()?.source(*power).ok()?;
+                    for (&ni, &si) in conn.iter().zip(&src) {
+                        if let Some(slot) = residual.get_mut(ni as usize) {
+                            *slot -= si;
+                        }
+                        q_load += si;
+                    }
+                }
+                load_flows.insert(load_name.clone(), q_load);
+            }
+            _ => {}
+        }
+    }
+
+    let mut prescribed_nodes = std::collections::BTreeSet::new();
+    for (idx, c) in crate::active_constraints(job).into_iter().enumerate() {
+        if !matches!(c, WireConstraint::Temperature { .. }) {
+            continue;
+        }
+        if let Some(set) = model.set(&format!("BC_SET_{idx}")) {
+            prescribed_nodes.extend(set.nodes.iter().copied());
+        }
+    }
+
+    // Apply `T_pᵀ` across bonded ties: transfer eliminated free secondary nodes' residuals to
+    // their main nodes using the exact mortar weights.
+    for (&s_label, terms) in tie_mortar_weights {
+        if prescribed_nodes.contains(&s_label) {
+            continue;
+        }
+        let Some(si) = (s_label as usize).checked_sub(1) else {
+            continue;
+        };
+        let rs = residual.get(si).copied().unwrap_or(0.0);
+        if let Some(slot) = residual.get_mut(si) {
+            *slot = 0.0;
+        }
+        for &(m_label, w) in terms {
+            if let Some(slot) = (m_label as usize).checked_sub(1).and_then(|mi| residual.get_mut(mi)) {
+                *slot += w * rs;
             }
         }
     }
-    Some(total)
+
+    let mut reactions = std::collections::BTreeMap::new();
+    for &label in &prescribed_nodes {
+        let r = (label as usize).checked_sub(1).and_then(|i| residual.get(i)).copied().unwrap_or(0.0);
+        if !r.is_finite() {
+            return None;
+        }
+        reactions.insert(label, r);
+    }
+    stored_w.is_finite().then_some(ThetaBalance { reactions, load_flows, stored_w })
 }
 
 /// The surface frame of saved time `sample` (at `time_s`, labelled with `decimals` decimals): zero
@@ -816,7 +1007,7 @@ pub fn solve_transient_thermal_job(
     settings: &TransientSettings,
     progress: ProgressSink<'_>,
 ) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, tie_mortar_weights, .. } = prepared;
     progress(WireStage::Solving, "Solving transient heat conduction", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
@@ -842,14 +1033,31 @@ pub fn solve_transient_thermal_job(
         })
         .collect();
 
+    // FieldCraft divides the end time into equal increments, so the step taken may be shorter
+    // than the one asked for.
+    let step_count = settings.increments();
+    let actual_dt_s = settings.end_time_s / step_count.max(1) as f64;
+
     // The final time: temperature, flux and the heat balance with the heat being stored.
+    // For θ < 1 (e.g. Crank–Nicolson θ = 0.5), account for the discrete θ-weighted step balance
+    // `C Ṫ + K T_θ = f + R_θ` when the last two saved frames span one solver increment.
     let nodal = NodalHeat::new(n, &heat);
     let last = frames_c.len().saturating_sub(1);
-    let stored = match (frames_c.get(last.saturating_sub(1)), frames_c.get(last), heat.times.get(last.saturating_sub(1)), heat.times.get(last)) {
-        (Some(prev), Some(end), Some(t0), Some(t1)) if last > 0 => stored_heat_rate(&qmesh, &layout, prev, end, t1 - t0),
-        _ => None,
-    };
-    let thermal = thermal_summary(job, &model, &qmesh, &layout, &heat, &nodal, None, stored);
+    let (theta_balance, stored) =
+        match (frames_c.get(last.saturating_sub(1)), frames_c.get(last), heat.times.get(last.saturating_sub(1)), heat.times.get(last)) {
+            (Some(prev), Some(end), Some(&t0), Some(&t1)) if last > 0 => {
+                let dt = t1 - t0;
+                let tb = if settings.theta < 1.0 - 1e-12 && (dt - actual_dt_s).abs() <= 1e-6 * actual_dt_s.max(1e-12) {
+                    transient_theta_balance(job, &model, &qmesh, &layout, &tie_mortar_weights, prev, end, dt, settings.theta)
+                } else {
+                    None
+                };
+                let stored = tb.as_ref().map(|b| b.stored_w).or_else(|| stored_heat_rate(&qmesh, &layout, prev, end, dt));
+                (tb, stored)
+            }
+            _ => (None, None),
+        };
+    let thermal = thermal_summary(job, &model, &qmesh, &layout, &heat, &nodal, None, stored, theta_balance.as_ref());
     push_heat_warnings(&mut warnings, &heat.warnings, thermal.heat_flow_negligible);
     surface_tie_warnings(&mut warnings, &tie_names);
     let (min_c, max_c) = (thermal.min_temperature_c, thermal.max_temperature_c);
@@ -857,10 +1065,6 @@ pub fn solve_transient_thermal_job(
     // final range above: a part cooling from 100 °C peaks at 100 °C, not at its final maximum.
     let overall_min_temperature_c = history.iter().map(|p| p.min_temperature_c).filter(|t| t.is_finite()).reduce(f64::min);
     let overall_max_temperature_c = history.iter().map(|p| p.max_temperature_c).filter(|t| t.is_finite()).reduce(f64::max);
-    // FieldCraft divides the end time into equal increments, so the step taken may be shorter
-    // than the one asked for.
-    let step_count = settings.increments();
-    let actual_dt_s = settings.end_time_s / step_count.max(1) as f64;
     if (actual_dt_s - settings.dt_s).abs() > 1e-9 * settings.dt_s {
         warnings.push(format!(
             "The time step was evened to {actual_dt_s} s ({step_count} equal steps to the end time of {} s); the study asked for {} s",
@@ -2168,5 +2372,428 @@ mod tests {
         for forbidden in ["displacement", "force", "remote load"] {
             assert!(!combined.contains(forbidden), "thermal error must not mention `{forbidden}`: {err:?}");
         }
+    }
+
+    /// B3: conflicting prescribed temperatures on a shared node or tied face (`06c`, `06d`, `06e`)
+    /// must be refused before any tie deduplication in both tie directions and constraint orders,
+    /// while matching duplicate temperatures continue to solve cleanly.
+    #[test]
+    fn b3_conflicting_temperatures_rejected_before_dedup_in_all_orders() {
+        let make = |reverse_tie: bool, constraints: Vec<WireConstraint>| {
+            let bond = if reverse_tie {
+                tied::tie("Bond", tied::face(0, "Y_MAX"), tied::face(1, "Y_MIN"))
+            } else {
+                tied::tie("Bond", tied::face(1, "Y_MIN"), tied::face(0, "Y_MAX"))
+            };
+            let mut job = tied::assembly_job(
+                "b3-conflict",
+                vec![
+                    tied::box_body("Body1", [50.0, 10.0, 10.0], [0.0, 0.0, 0.0], thermal_steel(), Some(0.004)),
+                    tied::box_body("Body2", [50.0, 10.0, 10.0], [0.0, 10.0, 0.0], thermal_steel(), Some(0.005)),
+                ],
+                vec![bond],
+                0.005,
+                constraints,
+                Vec::new(),
+            );
+            job.material = thermal_steel();
+            job.analysis = WireAnalysisType::Thermal;
+            job
+        };
+
+        let hot_both = WireConstraint::Temperature {
+            name: "Hot".into(),
+            face_names: Vec::new(),
+            face_refs: vec![tied::face(0, "Y_MAX"), tied::face(1, "Y_MIN")],
+            temperature_c: 100.0,
+        };
+        let conflict20 = WireConstraint::Temperature {
+            name: "Conflict20".into(),
+            face_names: Vec::new(),
+            face_refs: vec![tied::face(0, "Y_MAX")],
+            temperature_c: 20.0,
+        };
+        let sink0 =
+            WireConstraint::Temperature { name: "Sink".into(), face_names: Vec::new(), face_refs: vec![tied::face(1, "Y_MAX")], temperature_c: 0.0 };
+
+        // 06d (forward tie), 06e (reversed tie), and reversed constraint order: all refused.
+        for (rev, order) in [
+            (false, vec![hot_both.clone(), conflict20.clone(), sink0.clone()]),
+            (true, vec![hot_both.clone(), conflict20.clone(), sink0.clone()]),
+            (false, vec![conflict20.clone(), hot_both.clone(), sink0.clone()]),
+            (true, vec![conflict20.clone(), hot_both.clone(), sink0.clone()]),
+        ] {
+            let err = wire_error(&make(rev, order));
+            assert_eq!(err.code, WireErrorCode::InvalidInput, "rev={rev}: {err:?}");
+            assert!(err.message.contains("conflicting prescribed temperatures"), "rev={rev}: {err:?}");
+        }
+
+        // 06c: conflicting BC on an adjacent face (`Z_MAX`) sharing an edge with the secondary
+        // tied face (`Y_MAX`) must NOT be silently erased by tie deduplication.
+        let edge_conflict = WireConstraint::Temperature {
+            name: "ColdEdgeConflict".into(),
+            face_names: Vec::new(),
+            face_refs: vec![tied::face(0, "Z_MAX")],
+            temperature_c: 20.0,
+        };
+        for rev in [false, true] {
+            let err = wire_error(&make(rev, vec![hot_both.clone(), edge_conflict.clone()]));
+            assert_eq!(err.code, WireErrorCode::InvalidInput, "06c rev={rev}: {err:?}");
+            assert!(err.message.contains("conflicting prescribed temperatures"), "06c rev={rev}: {err:?}");
+        }
+
+        // Matching-temperature duplicate control solves cleanly to exact 250 W (50 * 5e-4 * 100 / 0.01).
+        let matching = WireConstraint::Temperature {
+            name: "HotDup".into(),
+            face_names: Vec::new(),
+            face_refs: vec![tied::face(0, "Y_MAX")],
+            temperature_c: 100.0,
+        };
+        let out = solve(&make(false, vec![hot_both, matching, sink0])).expect("matching duplicate temp solves");
+        let t = out.summary.thermal.as_ref().expect("thermal");
+        assert!((t.total_heat_in_w - 250.0).abs() < 1e-2, "in={}", t.total_heat_in_w);
+        assert!(t.heat_balance_error_rel < 1e-9, "err={}", t.heat_balance_error_rel);
+    }
+
+    /// B6: overhanging thermal ties (`07a`, `07b`, `07c`, `08a`) prefer the orientation that
+    /// preserves linear conduction (`19.20 W`, no temperature overshoot) regardless of user tie
+    /// order and element order (`tet4` or `tet10`), while mutual partial overhangs are refused.
+    #[test]
+    fn b6_overhang_thermal_tie_preserves_linear_conduction_and_refuses_mutual() {
+        let make_overhang = |reverse_tie: bool, h0: f64, h1: f64, quadratic: bool| {
+            let mut b0 = tied::box_body("Body1", [50.0, 10.0, 14.0], [0.0, 0.0, 0.0], thermal_steel(), Some(h0));
+            let mut b1 = tied::box_body("Body2", [50.0, 10.0, 10.0], [0.0, 10.0, 0.0], thermal_steel(), Some(h1));
+            if let Some(m) = b0.mesh.as_mut() {
+                m.quadratic = quadratic;
+            }
+            if let Some(m) = b1.mesh.as_mut() {
+                m.quadratic = quadratic;
+            }
+            let bond = if reverse_tie {
+                tied::tie("Bond", tied::face(0, "Y_MAX"), tied::face(1, "Y_MIN"))
+            } else {
+                tied::tie("Bond", tied::face(1, "Y_MIN"), tied::face(0, "Y_MAX"))
+            };
+            let mut job = tied::assembly_job(
+                "b6-overhang",
+                vec![b0, b1],
+                vec![bond],
+                h1,
+                vec![
+                    WireConstraint::Temperature {
+                        name: "Hot".into(),
+                        face_names: Vec::new(),
+                        face_refs: vec![tied::face(0, "X_MIN"), tied::face(1, "X_MIN")],
+                        temperature_c: 100.0,
+                    },
+                    WireConstraint::Temperature {
+                        name: "Cold".into(),
+                        face_names: Vec::new(),
+                        face_refs: vec![tied::face(0, "X_MAX"), tied::face(1, "X_MAX")],
+                        temperature_c: 20.0,
+                    },
+                ],
+                Vec::new(),
+            );
+            job.material = thermal_steel();
+            job.mesh.quadratic = quadratic;
+            job.analysis = WireAnalysisType::Thermal;
+            job
+        };
+
+        // 1. Exact analytic linear-conduction test on the coarse 4 mm / 5 mm Tet4 overhang mesh
+        // (`08a`: natural flux + convection BCs, no Dirichlet crosspoints at the tied edge).
+        // Exact solution: Q = 80_000 * 2.4e-4 = 19.20 W, T(50 mm) = 20 + 80_000 / 10_000 = 28 °C,
+        // T(0 mm) = 28 + 80_000 * 0.05 / 50 = 108 °C. Both tie orientations reorient to the
+        // wholly-covered secondary side and reproduce linear conduction to machine precision.
+        for (tag, rev) in [("08a-sec-tet4-natural", false), ("08a-main-tet4-natural", true)] {
+            let mut job = make_overhang(rev, 0.004, 0.005, false);
+            job.constraints.clear();
+            job.loads = vec![
+                WireLoad::HeatFlux {
+                    name: "In".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(0, "X_MIN"), tied::face(1, "X_MIN")],
+                    flux_w_m2: 80_000.0,
+                },
+                WireLoad::Convection {
+                    name: "Out".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(0, "X_MAX"), tied::face(1, "X_MAX")],
+                    film_w_m2_k: 10_000.0,
+                    ambient_temp_c: 20.0,
+                },
+            ];
+            let out = solve(&job).unwrap_or_else(|e| panic!("{tag} failed: {e}"));
+            let t = out.summary.thermal.as_ref().expect("thermal");
+            assert!((t.total_heat_in_w - 19.20).abs() < 1e-6, "{tag}: in={} (expected 19.20 W)", t.total_heat_in_w);
+            assert!((t.total_heat_out_w - 19.20).abs() < 1e-6, "{tag}: out={} (expected 19.20 W)", t.total_heat_out_w);
+            assert!(
+                (t.min_temperature_c - 28.0).abs() < 1e-6 && (t.max_temperature_c - 108.0).abs() < 1e-6,
+                "{tag}: T=[{}, {}] (expected [28, 108])",
+                t.min_temperature_c,
+                t.max_temperature_c,
+            );
+            assert!(t.heat_balance_error_rel < 1e-9, "{tag}: err={}", t.heat_balance_error_rel);
+        }
+
+        // 2. Exact 1D linear conduction with Dirichlet end temperatures across combined
+        // cross-section 240 mm²: Q = 50 * 2.4e-4 * 80 / 0.05 = 19.20 W.
+        // Note: on Dirichlet-tied crosspoints, secondary Dirichlet BCs are deduplicated so dual
+        // mortar elimination does not over-constrain main interior nodes; the resulting localized
+        // O(h) boundary-layer perturbation on linear Tet4 elements converges from +0.091 °C at
+        // 4/5 mm to +0.005 °C at the same 4:5 non-matching ratio refined to 2/2.5 mm.
+        for (tag, rev, h0, h1, quad) in [
+            ("07a-sec-8mm-tet10", false, 0.008, 0.008, true),
+            ("07b-main-8mm-tet10", true, 0.008, 0.008, true),
+            ("07c-sec-tet4", false, 0.002, 0.0025, false),
+            ("07c-main-tet4", true, 0.002, 0.0025, false),
+        ] {
+            let out = solve(&make_overhang(rev, h0, h1, quad)).unwrap_or_else(|e| panic!("{tag} failed: {e}"));
+            let t = out.summary.thermal.as_ref().expect("thermal");
+            assert!((t.total_heat_in_w - 19.20).abs() < 0.05, "{tag}: in={} (expected 19.20 W)", t.total_heat_in_w);
+            assert!((t.total_heat_out_w - 19.20).abs() < 0.05, "{tag}: out={} (expected 19.20 W)", t.total_heat_out_w);
+            assert!(t.min_temperature_c >= 19.95 && t.max_temperature_c <= 100.05, "{tag}: T=[{}, {}]", t.min_temperature_c, t.max_temperature_c);
+            assert!(t.heat_balance_error_rel < 1e-9, "{tag}: err={}", t.heat_balance_error_rel);
+            if !quad {
+                // Keep the original coarse prescribed-temperature case in the regression.
+                // Its total transfer must be accurate even before refining the tied edges.
+                let coarse = solve(&make_overhang(rev, 0.004, 0.005, false)).expect("coarse overhang");
+                let tc = coarse.summary.thermal.as_ref().expect("coarse heat flow");
+                assert!((tc.total_heat_in_w - 19.20).abs() < 0.05 && (tc.total_heat_out_w - 19.20).abs() < 0.05);
+                assert!(tc.heat_balance_error_rel < 1e-9);
+                let end_error = |s: &WireThermalSummary| (s.max_temperature_c - 100.0).abs().max((s.min_temperature_c - 20.0).abs());
+                assert!(end_error(t) <= end_error(tc) + 1e-9, "{tag}: end-temperature error grew under refinement");
+            }
+        }
+
+        // Mutual partial overhang (Body1 overhangs in z, Body2 overhangs in x): refused.
+        let mut mutual = tied::assembly_job(
+            "b6-mutual-overhang",
+            vec![
+                tied::box_body("Body1", [40.0, 10.0, 14.0], [0.0, 0.0, 0.0], thermal_steel(), Some(0.006)),
+                tied::box_body("Body2", [40.0, 10.0, 10.0], [10.0, 10.0, 0.0], thermal_steel(), Some(0.006)),
+            ],
+            vec![tied::tie("Bond", tied::face(1, "Y_MIN"), tied::face(0, "Y_MAX"))],
+            0.006,
+            vec![
+                WireConstraint::Temperature {
+                    name: "Hot".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(0, "X_MIN")],
+                    temperature_c: 100.0,
+                },
+                WireConstraint::Temperature {
+                    name: "Cold".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(1, "X_MAX")],
+                    temperature_c: 20.0,
+                },
+            ],
+            Vec::new(),
+        );
+        mutual.material = thermal_steel();
+        mutual.analysis = WireAnalysisType::Thermal;
+        let err = wire_error(&mutual);
+        assert_eq!(err.code, WireErrorCode::InvalidInput, "{err:?}");
+        assert!(err.message.contains("overlap"), "{err:?}");
+    }
+
+    /// B10: compatible prescribed temperatures on either side of a planar (`01e`/`01f`, `09g`) or
+    /// curved (`09a`/`09b`, `10a`/`10b`) bond solve cleanly in either tie direction, while genuine
+    /// cross-tie conflicts (`03b`/`03c`) are refused in both directions.
+    #[test]
+    fn b10_compatible_planar_and_curved_tied_temperatures_solve_in_either_order() {
+        // 1. Planar tied-face-only BC (`01e` vs `01f`, 4 mm / 5 mm): exact 200.0 W in both orders.
+        for (tag, reverse_tie) in [("01e-sec-only", false), ("01f-main-only", true)] {
+            let bond = if reverse_tie {
+                tied::tie("Bond", tied::face(0, "Y_MAX"), tied::face(1, "Y_MIN"))
+            } else {
+                tied::tie("Bond", tied::face(1, "Y_MIN"), tied::face(0, "Y_MAX"))
+            };
+            let mut job = tied::assembly_job(
+                tag,
+                vec![
+                    tied::box_body("Body1", [50.0, 10.0, 10.0], [0.0, 0.0, 0.0], thermal_steel(), Some(0.004)),
+                    tied::box_body("Body2", [50.0, 10.0, 10.0], [0.0, 10.0, 0.0], thermal_steel(), Some(0.005)),
+                ],
+                vec![bond],
+                0.005,
+                vec![
+                    WireConstraint::Temperature {
+                        name: "Hot".into(),
+                        face_names: Vec::new(),
+                        face_refs: vec![tied::face(0, "Y_MAX")],
+                        temperature_c: 100.0,
+                    },
+                    WireConstraint::Temperature {
+                        name: "Cold".into(),
+                        face_names: Vec::new(),
+                        face_refs: vec![tied::face(1, "Y_MAX")],
+                        temperature_c: 20.0,
+                    },
+                ],
+                Vec::new(),
+            );
+            job.material = thermal_steel();
+            job.analysis = WireAnalysisType::Thermal;
+            let out = solve(&job).unwrap_or_else(|e| panic!("{tag} failed: {e}"));
+            let t = out.summary.thermal.as_ref().expect("thermal");
+            assert!((t.total_heat_in_w - 200.0).abs() < 0.05, "{tag}: in={}", t.total_heat_in_w);
+            assert!(t.heat_balance_error_rel < 1e-9, "{tag}: err={}", t.heat_balance_error_rel);
+        }
+
+        // 2. Thermal stress with BC on secondary tied face only (`09g`).
+        let mut ts_sec = tied::assembly_job(
+            "09g-ts-sec-only",
+            vec![
+                tied::box_body("Body1", [50.0, 10.0, 10.0], [0.0, 0.0, 0.0], thermal_steel(), Some(0.004)),
+                tied::box_body("Body2", [50.0, 10.0, 10.0], [0.0, 10.0, 0.0], thermal_steel(), Some(0.005)),
+            ],
+            vec![tied::tie("Bond", tied::face(1, "Y_MIN"), tied::face(0, "Y_MAX"))],
+            0.005,
+            vec![
+                WireConstraint::Temperature {
+                    name: "Hot".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(0, "Y_MAX")],
+                    temperature_c: 100.0,
+                },
+                WireConstraint::Temperature {
+                    name: "Cold".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(1, "Y_MAX")],
+                    temperature_c: 20.0,
+                },
+                tied::fixed_refs("Clamp", vec![tied::face(1, "Y_MAX")]),
+            ],
+            Vec::new(),
+        );
+        ts_sec.material = thermal_steel();
+        ts_sec.analysis = WireAnalysisType::ThermalStress { reference_temp_c: 20.0 };
+        let ts_out = solve(&ts_sec).expect("09g thermal stress solves");
+        assert!((ts_out.summary.thermal.as_ref().expect("thermal").total_heat_in_w - 200.0).abs() < 0.05);
+        assert!(ts_out.summary.equilibrium_error_rel < 1e-6);
+
+        // 3. Curved concentric quarter-cylinders (`r in [4, 10]` and `r in [10, 16]`, `h = 40 mm`)
+        //    in BOTH tie orientations on 4/5 mm and coarse 8 mm meshes (`09a`/`09b`/`10a`/`10b`).
+        //    Exact 1D axial conduction: k * (pi/4 * (0.016^2 - 0.004^2)) * 80 / 0.04 = 18.8496 W.
+        let exact_curved_w = STEEL_K * 0.25 * std::f64::consts::PI * (0.016_f64.powi(2) - 0.004_f64.powi(2)) * 80.0 / 0.04;
+        for (tag, reverse_tie, h0, h1, thermal_stress) in [
+            ("09a-curved-sec-inner", false, 0.004, 0.005, false),
+            ("09b-curved-sec-outer", true, 0.004, 0.005, false),
+            ("10b-curved-coarse-8mm", true, 0.008, 0.008, false),
+            ("10a-curved-thermal-stress", true, 0.005, 0.006, true),
+        ] {
+            let inner = crate::build_quarter_cylinder_mm(4.0, 10.0, 40.0, 8);
+            let outer = crate::build_quarter_cylinder_mm(10.0, 16.0, 40.0, 8);
+            let bond = if reverse_tie {
+                tied::tie("Fit", tied::face(0, "OUTER_CYL"), tied::face(1, "INNER_CYL"))
+            } else {
+                tied::tie("Fit", tied::face(1, "INNER_CYL"), tied::face(0, "OUTER_CYL"))
+            };
+            let mut constraints = vec![
+                WireConstraint::Temperature {
+                    name: "Bot".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(0, "Z_MIN"), tied::face(1, "Z_MIN")],
+                    temperature_c: 100.0,
+                },
+                WireConstraint::Temperature {
+                    name: "Top".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(0, "Z_MAX"), tied::face(1, "Z_MAX")],
+                    temperature_c: 20.0,
+                },
+            ];
+            if thermal_stress {
+                constraints.push(tied::fixed_refs("Clamp", vec![tied::face(0, "Z_MIN"), tied::face(1, "Z_MIN")]));
+            }
+            let mut job = tied::assembly_job(
+                tag,
+                vec![
+                    fx_sim_wire::WireBody {
+                        id: "Inner".into(),
+                        geometry: inner,
+                        material: thermal_steel(),
+                        mesh: Some(oracles::mesh(h0)),
+                        shell: None,
+                    },
+                    fx_sim_wire::WireBody {
+                        id: "Outer".into(),
+                        geometry: outer,
+                        material: thermal_steel(),
+                        mesh: Some(oracles::mesh(h1)),
+                        shell: None,
+                    },
+                ],
+                vec![bond],
+                h1,
+                constraints,
+                Vec::new(),
+            );
+            job.material = thermal_steel();
+            job.analysis = if thermal_stress { WireAnalysisType::ThermalStress { reference_temp_c: 20.0 } } else { WireAnalysisType::Thermal };
+            let out = solve(&job).unwrap_or_else(|e| panic!("{tag} failed: {e}"));
+            let t = out.summary.thermal.as_ref().expect("thermal");
+            assert!((t.total_heat_in_w - exact_curved_w).abs() / exact_curved_w < 0.02, "{tag}: in={} vs exact {exact_curved_w}", t.total_heat_in_w);
+            assert!(t.heat_balance_error_rel < 1e-9, "{tag}: err={}", t.heat_balance_error_rel);
+        }
+    }
+
+    /// Balance note: Crank–Nicolson (`theta = 0.5`) one-step (`07g`), multi-step (`06i`), tied
+    /// assembly (`06h`), and backward Euler (`07f`, `theta = 1.0`) transient thermal studies all
+    /// conserve discrete step heat balance to machine precision.
+    #[test]
+    fn transient_theta_heat_balance_matches_discrete_step_for_cn_and_be() {
+        let mut mat = thermal_steel();
+        mat.density_kg_m3 = Some(7850.0);
+        mat.specific_heat_j_kg_k = Some(500.0);
+
+        for (tag, end_time_s, dt_s, theta) in [("07g-cn-1step", 0.5, 0.5, 0.5), ("06i-cn-10step", 5.0, 0.5, 0.5), ("07f-be-10step", 5.0, 0.5, 1.0)] {
+            let mut job = oracles::job(
+                tag,
+                build_box_geometry_mm(50.0, 10.0, 10.0),
+                oracles::mesh(0.005),
+                vec![temperature("Hot", &["X_MIN"], 100.0)],
+                vec![convection("Air", &["X_MAX"], 50.0, 20.0)],
+            );
+            job.material = mat.clone();
+            job.analysis = WireAnalysisType::TransientThermal { end_time_s, dt_s, initial_temp_c: 20.0, theta };
+            let out = solve(&job).unwrap_or_else(|e| panic!("{tag} failed: {e}"));
+            let t = out.summary.thermal.as_ref().expect("thermal summary");
+            assert!(t.heat_balance_error_rel < 1e-9, "{tag}: heat_balance_error_rel = {} (was 0.3834 on 07g!)", t.heat_balance_error_rel);
+        }
+
+        // Tied two-body Crank–Nicolson transient (`06h_transient_tied_compatible_cn`).
+        let mut tied_cn = tied::assembly_job(
+            "06h-tied-cn",
+            vec![
+                tied::box_body("Body1", [50.0, 10.0, 10.0], [0.0, 0.0, 0.0], mat.clone(), Some(0.004)),
+                tied::box_body("Body2", [50.0, 10.0, 10.0], [0.0, 10.0, 0.0], mat.clone(), Some(0.005)),
+            ],
+            vec![tied::tie("Bond", tied::face(1, "Y_MIN"), tied::face(0, "Y_MAX"))],
+            0.005,
+            vec![
+                WireConstraint::Temperature {
+                    name: "Hot".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(0, "X_MIN"), tied::face(1, "X_MIN")],
+                    temperature_c: 100.0,
+                },
+                WireConstraint::Temperature {
+                    name: "Cold".into(),
+                    face_names: Vec::new(),
+                    face_refs: vec![tied::face(0, "X_MAX"), tied::face(1, "X_MAX")],
+                    temperature_c: 20.0,
+                },
+            ],
+            Vec::new(),
+        );
+        tied_cn.material = mat;
+        tied_cn.analysis = WireAnalysisType::TransientThermal { end_time_s: 10.0, dt_s: 1.0, initial_temp_c: 20.0, theta: 0.5 };
+        let out = solve(&tied_cn).expect("06h tied CN solves");
+        let t = out.summary.thermal.as_ref().expect("thermal summary");
+        assert!(t.heat_balance_error_rel < 1e-9, "06h tied CN heat_balance_error_rel = {}", t.heat_balance_error_rel);
     }
 }
