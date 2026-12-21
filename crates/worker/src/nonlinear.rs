@@ -40,7 +40,7 @@ use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult, face_vertices, mean};
 use crate::{
     Prepared, ProgressSink, SolveOutput, SurfaceMesh, Timing, active_loads, build_box_geometry_mm, held_motions, label_index, scalar_field,
-    solver_limits, static_results, steel_no_poisson, tied, unheld_groups, validate_job, vec3_norm, volume_field, vtu,
+    solver_limits, static_results, steel_no_poisson, tied, unheld_groups, validate_job, vec3_norm, vtu,
 };
 
 /// Name of the FieldCraft step of a nonlinear static study.
@@ -483,7 +483,9 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
     let final_pressure = has_contacts.then(|| nodal_contact_pressure(&res.contacts, qmesh.points.len()));
 
     let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
-    let (mut summary, mut surface_field) = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
+    let mut results = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
+    let summary = &mut results.summary;
+    let surface_field = &mut results.surface_field;
 
     // History: one point per converged increment (frame k + 1 is converged increment k).
     let converged: Vec<_> = history.increments.iter().filter(|i| i.converged).collect();
@@ -494,7 +496,7 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
     };
     let load_scale = |name: &str| -> f64 { load_paths.get(name).map_or(final_load_factor, |path| eval_load_path(path, final_load_factor)) };
     crate::apply_equilibrium_diagnostics_full(
-        &mut summary,
+        summary,
         &model,
         NONLINEAR_STEP,
         &qmesh,
@@ -599,8 +601,7 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
         None
     };
     let plastic_field: Vec<(&str, &[f64])> = if plastic { vec![(FIELD_PLASTIC_STRAIN, &peeq)] } else { Vec::new() };
-    let volume_field = volume_field::from_static(&qmesh, &res, &plastic_field, &mut summary.warnings);
-    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
+    results.finish(job, &qmesh, &res, volume_vtu, &plastic_field)
 }
 
 /// Warning when the final converged load factor falls short of or overshoots the target load factor.

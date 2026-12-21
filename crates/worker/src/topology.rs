@@ -1924,7 +1924,7 @@ pub fn solve_topology_job(
     let final_res = design_result(&mesh, &elements, &reduced, &f, &rho, &solved.u, p, &stats, threads)?;
     let (nodal, nodal_filtered) = nodal_of(&rho, &x, beta);
     let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
-    let (mut summary, mut surface_field) = static_results(job, &qmesh, &layout, &final_res, warnings, &tie_names, timing);
+    let crate::StaticResults { mut summary, mut surface_field, .. } = static_results(job, &qmesh, &layout, &final_res, warnings, &tie_names, timing);
     let compliance_final_j = solved.compliance;
     summary.strain_energy_j = 0.5 * compliance_final_j;
     let achieved = elements.iter().zip(&rho).map(|(e, r)| e.volume * r).sum::<f64>() / total_volume;

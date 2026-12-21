@@ -44,8 +44,8 @@
 use std::fmt::Write as _;
 
 use fx_sim_wire::{
-    FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_SF, FieldLocation, WireAnalysisType, WireFatigueBodySummary, WireFatigueConfig,
-    WireFatigueSummary, WireJob, WireMeanStressCorrection, WireSurfaceField, WireVolumeField, WireVolumeScalar,
+    FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_SF, FieldLocation, SurfaceFrame, WireAnalysisType, WireFatigueBodySummary,
+    WireFatigueConfig, WireFatigueSummary, WireJob, WireMeanStressCorrection, WireResultSummary,
 };
 
 use crate::errors::WorkerError;
@@ -303,7 +303,7 @@ impl Curve {
     }
 }
 
-/// Per-volume-node fatigue arrays ready for volumetric VTU export (`mesh.vtu`).
+/// Fatigue evaluated once in mesh-node order, before any display rounding.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VolumeFatigueArrays {
     /// `log10(life_cycles)` per mesh node (display-capped at `9.0` for infinite life).
@@ -315,6 +315,23 @@ pub struct VolumeFatigueArrays {
 }
 
 impl VolumeFatigueArrays {
+    pub fn fields(&self) -> [(&'static str, &[f64]); 3] {
+        [(FIELD_FATIGUE_LOG_LIFE, &self.log_life), (FIELD_FATIGUE_DAMAGE, &self.damage), (FIELD_FATIGUE_SF, &self.safety_factor)]
+    }
+
+    /// Solids supply the exterior-to-mesh index map. Shells already use mesh order.
+    pub fn add_to_frame(&self, frame: &mut SurfaceFrame, nodes: impl Iterator<Item = usize> + Clone) -> Result<(), WorkerError> {
+        for (name, values) in self.fields() {
+            let field = nodes
+                .clone()
+                .map(|i| values.get(i).map(|&v| v as f32))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| WorkerError::Internal("surface node outside the fatigue mesh".into()))?;
+            frame.fields.push(scalar_field(name, unit(name), FieldLocation::Node, field));
+        }
+        Ok(())
+    }
+
     /// Canonical VTU point-data `(name, values)` triples matching surface VTU exports
     /// (`fatigue_log_life_log10_n_`, `fatigue_damage`, `fatigue_sf`).
     pub fn vtu_arrays(&self) -> [(&'static str, &[f64]); 3] {
@@ -459,39 +476,35 @@ fn unit(name: &str) -> &'static str {
     if name == FIELD_FATIGUE_LOG_LIFE { "log10(N)" } else { "" }
 }
 
-/// Per-body material and layout metadata for fatigue evaluation.
+/// Per-body material and peak stress metadata for fatigue evaluation.
 struct BodySpec {
     name: String,
     material_name: String,
     young_pa: f64,
     yield_pa: Option<f64>,
     max_vm: f64,
-    elem_count: usize,
-    face_count: usize,
 }
 
 /// Builds per-body specs for a single-body or multi-body solve.
-fn body_specs(job: &WireJob, out: &SolveOutput) -> Result<Vec<BodySpec>, WorkerError> {
+fn body_specs(job: &WireJob, summary: &WireResultSummary) -> Result<Vec<BodySpec>, WorkerError> {
     if job.bodies.len() > 1 {
-        if out.summary.body_summaries.len() != job.bodies.len() {
+        if summary.body_summaries.len() != job.bodies.len() {
             return Err(WorkerError::Internal(format!(
                 "fatigue evaluation found {} body summaries for {} bodies",
-                out.summary.body_summaries.len(),
+                summary.body_summaries.len(),
                 job.bodies.len()
             )));
         }
         Ok(job
             .bodies
             .iter()
-            .zip(&out.summary.body_summaries)
+            .zip(&summary.body_summaries)
             .map(|(body, bs)| BodySpec {
                 name: body.id.clone(),
                 material_name: body.material.name.clone(),
                 young_pa: body.material.young_pa,
                 yield_pa: positive_finite(body.material.yield_pa),
                 max_vm: bs.max_von_mises_pa,
-                elem_count: bs.element_count,
-                face_count: body.geometry.faces.len(),
             })
             .collect())
     } else if let Some(only) = job.bodies.first() {
@@ -500,9 +513,7 @@ fn body_specs(job: &WireJob, out: &SolveOutput) -> Result<Vec<BodySpec>, WorkerE
             material_name: only.material.name.clone(),
             young_pa: only.material.young_pa,
             yield_pa: positive_finite(only.material.yield_pa),
-            max_vm: out.summary.max_von_mises_pa,
-            elem_count: out.summary.element_count,
-            face_count: only.geometry.faces.len(),
+            max_vm: summary.max_von_mises_pa,
         }])
     } else {
         Ok(vec![BodySpec {
@@ -510,9 +521,7 @@ fn body_specs(job: &WireJob, out: &SolveOutput) -> Result<Vec<BodySpec>, WorkerE
             material_name: job.material.name.clone(),
             young_pa: job.material.young_pa,
             yield_pa: positive_finite(job.material.yield_pa),
-            max_vm: out.summary.max_von_mises_pa,
-            elem_count: out.summary.element_count,
-            face_count: job.geometry.faces.len(),
+            max_vm: summary.max_von_mises_pa,
         }])
     }
 }
@@ -612,81 +621,13 @@ each material",
     warnings
 }
 
-/// Prefix sums of `counts` (`[0, c0, c0 + c1, ...]`).
-fn prefix_offsets(counts: impl IntoIterator<Item = usize>) -> Vec<usize> {
-    let mut offsets = vec![0usize];
-    let mut acc = 0usize;
-    for c in counts {
-        acc = acc.saturating_add(c);
-        offsets.push(acc);
-    }
-    offsets
-}
-
-/// Maps each exterior surface vertex of a multi-body [`WireSurfaceField`] to its owning 0-based
-/// body index via global CAD face ranges (`assembly::Assembly` numbers body `b`'s faces in
-/// `face_offsets[b]..face_offsets[b + 1]`, and bodies never share mesh nodes).
-fn surface_node_bodies(surface: &WireSurfaceField, face_counts: &[usize]) -> Vec<Option<usize>> {
-    let offsets = prefix_offsets(face_counts.iter().copied());
-    let nb = face_counts.len();
-    let mut owner = vec![None; surface.positions_m.len()];
-    for (tri, &fid) in surface.tri_indices.iter().zip(&surface.tri_face) {
-        let body = offsets.partition_point(|&o| o <= fid as usize).saturating_sub(1);
-        if body < nb {
-            for &v in tri {
-                if let Some(slot) = owner.get_mut(v as usize) {
-                    *slot = Some(body);
-                }
-            }
-        }
-    }
-    owner
-}
-
-/// Maps each corner vertex of a multi-body [`WireVolumeField`] to its owning 0-based body index
-/// via element ranges (`merge_meshes` concatenates body `b`'s elements in
-/// `elem_offsets[b]..elem_offsets[b + 1]`, and bodies never share mesh nodes).
-fn volume_field_node_bodies(volume: &WireVolumeField, elem_counts: &[usize]) -> Vec<Option<usize>> {
-    let offsets = prefix_offsets(elem_counts.iter().copied());
-    let nb = elem_counts.len();
-    let mut owner = vec![None; volume.positions_m.len()];
-    for (elem, tet) in volume.tet_corners.iter().enumerate() {
-        let body = offsets.partition_point(|&o| o <= elem).saturating_sub(1);
-        if body < nb {
-            for &v in tet {
-                if let Some(slot) = owner.get_mut(v as usize) {
-                    *slot = Some(body);
-                }
-            }
-        }
-    }
-    owner
-}
-
-/// Evaluates the three nodal fatigue fields over `von_mises`, using each node's owning body curve
-/// when `node_bodies` is provided (multi-body) or `curves[0]` for a single body.
-fn fields_per_node(von_mises: &[f32], node_bodies: Option<&[Option<usize>]>, curves: &[Curve]) -> [(&'static str, Vec<f32>); 3] {
-    let mut log_life = Vec::with_capacity(von_mises.len());
-    let mut damage = Vec::with_capacity(von_mises.len());
-    let mut sf = Vec::with_capacity(von_mises.len());
-    for (i, &vm) in von_mises.iter().enumerate() {
-        let curve = match node_bodies {
-            Some(owners) => owners.get(i).copied().flatten().and_then(|b| curves.get(b)),
-            None => curves.first(),
-        };
-        let p = curve.map_or_else(Point::unloaded, |c| c.evaluate(f64::from(vm)));
-        log_life.push(p.log_life as f32);
-        damage.push(p.damage as f32);
-        sf.push(p.sf as f32);
-    }
-    [(FIELD_FATIGUE_LOG_LIFE, log_life), (FIELD_FATIGUE_DAMAGE, damage), (FIELD_FATIGUE_SF, sf)]
-}
-
-/// Adds the fatigue fields to the final static frame of the surface field, to the volume
-/// section-cut field, and to the volumetric VTU export (when present), and populates
-/// [`WireFatigueSummary`] (evaluating each body with its own material before aggregating).
-pub fn apply(job: &WireJob, cfg: &WireFatigueConfig, out: &mut SolveOutput) -> Result<(), WorkerError> {
-    let specs = body_specs(job, out)?;
+/// Use the same full-precision stresses for the summary and every export. Evaluating
+/// a rounded display field can switch a finite life to infinite life at the knee.
+pub fn evaluate_mesh(job: &WireJob, summary: &mut WireResultSummary, von_mises: &[f64]) -> Result<Option<VolumeFatigueArrays>, WorkerError> {
+    let Some(cfg) = &job.fatigue else {
+        return Ok(None);
+    };
+    let specs = body_specs(job, summary)?;
     let is_multi = specs.len() > 1;
     if cfg.mean_stress == WireMeanStressCorrection::Soderberg {
         let missing: Vec<(&str, &str)> = specs
@@ -697,45 +638,21 @@ pub fn apply(job: &WireJob, cfg: &WireFatigueConfig, out: &mut SolveOutput) -> R
         if !missing.is_empty() {
             for (body_name, mat_name) in missing {
                 let target = if is_multi { format!("stressed body '{body_name}' (material '{mat_name}')") } else { format!("material '{mat_name}'") };
-                out.summary.warnings.push(format!(
+                summary.warnings.push(format!(
                     "Fatigue results withheld: Soderberg mean-stress correction requires a positive yield strength on {target}; assign a yield \
 strength or use Goodman, Gerber or None"
                 ));
             }
-            return Ok(());
+            return Ok(None);
         }
     }
 
     let curves: Vec<Curve> = specs.iter().map(|b| Curve::new(cfg, b.yield_pa)).collect();
-    let surface_owners = is_multi.then(|| {
-        let face_counts: Vec<usize> = specs.iter().map(|b| b.face_count).collect();
-        surface_node_bodies(&out.surface_field, &face_counts)
-    });
-    // A nonlinear study's final state is its last frame; every other study has one static frame.
-    let frame = if job.analysis.is_nonlinear() { out.surface_field.frames.last_mut() } else { out.surface_field.frames.first_mut() };
-    let frame = frame.ok_or_else(|| WorkerError::Internal("the solve produced no result frame for the fatigue evaluation".into()))?;
-    let von_mises = frame
-        .fields
-        .iter()
-        .find(|f| f.name == crate::volume_field::VON_MISES && f.location == FieldLocation::Node)
-        .map(|f| f.values.clone())
-        .ok_or_else(|| WorkerError::Internal("the result frame has no nodal von Mises stress for the fatigue evaluation".into()))?;
-    for (name, values) in fields_per_node(&von_mises, surface_owners.as_deref(), &curves) {
-        frame.fields.push(scalar_field(name, unit(name), FieldLocation::Node, values));
-    }
-
-    if let Some(volume) = out.volume_field.as_mut() {
-        let vm = volume.field(crate::volume_field::VON_MISES).map(|f| f.values.clone());
-        if let Some(vm) = vm {
-            let vol_owners = is_multi.then(|| {
-                let elem_counts: Vec<usize> = specs.iter().map(|b| b.elem_count).collect();
-                volume_field_node_bodies(volume, &elem_counts)
-            });
-            for (name, values) in fields_per_node(&vm, vol_owners.as_deref(), &curves) {
-                volume.fields.push(WireVolumeScalar { name: name.to_string(), values });
-            }
-        }
-    }
+    // Body summaries use the contiguous node ranges of the merged mesh. No
+    // face-name or coordinate matching is needed, even across coincident ties.
+    let counts: Vec<_> = summary.body_summaries.iter().map(|body| body.node_count).collect();
+    let arrays = volume_fatigue_arrays(job, cfg, von_mises, &counts)?
+        .ok_or_else(|| WorkerError::Internal("nodal fatigue and summary disagree on missing yield strength".into()))?;
 
     let mut evaluated = Vec::with_capacity(specs.len());
     let mut body_results = Vec::with_capacity(if is_multi { specs.len() } else { 0 });
@@ -764,7 +681,7 @@ strength or use Goodman, Gerber or None"
     let max_damage = evaluated.iter().map(|p| p.damage).fold(0.0_f64, f64::max);
     let min_fatigue_sf = evaluated.iter().map(|p| p.sf).fold(MAX_FATIGUE_SF, f64::min);
     let min_endurance_sf = evaluated.iter().map(|p| p.endurance_sf).fold(MAX_FATIGUE_SF, f64::min);
-    out.summary.fatigue = Some(WireFatigueSummary {
+    summary.fatigue = Some(WireFatigueSummary {
         load_ratio: cfg.load_ratio,
         mean_stress: cfg.mean_stress,
         // An infinite life is shown as the display cap; a finite one as it is.
@@ -777,13 +694,13 @@ strength or use Goodman, Gerber or None"
         body_results,
     });
     if max_damage > 1.0 {
-        out.summary.warnings.push(format!(
+        summary.warnings.push(format!(
             "Fatigue: the part fails before its design life ({:.3e} cycles): the shortest life is {:.3e} cycles (damage {:.3})",
             cfg.design_cycles, min_life_cycles, max_damage
         ));
     }
-    out.summary.warnings.extend(qualification_warnings(cfg, &specs, &evaluated, is_multi));
-    Ok(())
+    summary.warnings.extend(qualification_warnings(cfg, &specs, &evaluated, is_multi));
+    Ok(Some(arrays))
 }
 
 // ---------------------------------------------------------------- analytical oracles
@@ -1254,6 +1171,30 @@ mod tests {
         );
         let wh_vtu = out_wh.volume_vtu.as_deref().and_then(|b| std::str::from_utf8(b).ok()).expect("ASCII volume VTU");
         assert!(!wh_vtu.contains(crate::vtu::VTU_FATIGUE_LOG_LIFE), "withheld fatigue must not write volume VTU fatigue arrays");
+    }
+
+    #[test]
+    fn fatigue_classifies_each_node_before_rounding_and_surface_remapping() {
+        let cfg = oracle_config(-1.0, WireMeanStressCorrection::Goodman);
+        let job = oracle_bar_job("knee", ORACLE_SE_PA, cfg.clone());
+        // Two distinct stresses become the same displayed f32 stress at the knee.
+        let vm = [ORACLE_SE_PA - 1.0, ORACLE_SE_PA + 1.0];
+        assert_eq!(vm[0] as f32, vm[1] as f32);
+        let arrays = volume_fatigue_arrays(&job, &cfg, &vm, &[]).expect("evaluate").expect("fields");
+        assert_eq!(arrays.damage[0], 0.0);
+        assert!(arrays.damage[1] > 1.0);
+        let mut frame = SurfaceFrame {
+            label: "Static".into(),
+            displacements_m: vec![[0.0; 3]; 2],
+            max_displacement_m: 0.0,
+            fields: vec![],
+            value: None,
+            sample_index: None,
+        };
+        arrays.add_to_frame(&mut frame, [1, 0].into_iter()).expect("surface");
+        let values = |name: &str| &frame.fields.iter().find(|f| f.name == name).expect("field").values;
+        assert_eq!(values(FIELD_FATIGUE_DAMAGE), &[1.0_f32, 0.0]);
+        assert_eq!(values(FIELD_FATIGUE_LOG_LIFE), &[6.0_f32, 9.0]);
     }
 
     #[test]

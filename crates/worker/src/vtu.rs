@@ -952,6 +952,7 @@ fn write_document(
 }
 
 /// Slice the body between `<tag...>` and `</tag>` in an ASCII VTU document.
+#[cfg(test)]
 fn xml_section<'a>(doc: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
@@ -964,6 +965,7 @@ fn xml_section<'a>(doc: &'a str, tag: &str) -> Option<&'a str> {
 }
 
 /// Parse an ASCII `<DataArray ... Name="{name}" ...>` inside `section` as `f64` values.
+#[cfg(test)]
 fn parse_section_array_f64(section: &str, name: &str) -> Option<Vec<f64>> {
     let needle = format!("Name=\"{name}\"");
     let at = section.find(&needle)?;
@@ -976,6 +978,7 @@ fn parse_section_array_f64(section: &str, name: &str) -> Option<Vec<f64>> {
 }
 
 /// Extract a named scalar `<DataArray>` from the `<PointData>` section of an ASCII VTU document.
+#[cfg(test)]
 pub fn extract_point_scalar(doc: &str, name: &str) -> Option<Vec<f64>> {
     let section = xml_section(doc, "PointData")?;
     parse_section_array_f64(section, name)

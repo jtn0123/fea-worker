@@ -114,7 +114,10 @@ pub fn from_static(
     extra: &[(&str, &[f64])],
     warnings: &mut Vec<String>,
 ) -> Option<WireVolumeField> {
-    let nodal = NodalStatic::new(qmesh.points.len(), res);
+    from_nodal(qmesh, &NodalStatic::new(qmesh.points.len(), res), extra, warnings)
+}
+
+pub fn from_nodal(qmesh: &QualityMesh, nodal: &NodalStatic, extra: &[(&str, &[f64])], warnings: &mut Vec<String>) -> Option<WireVolumeField> {
     let mut fields: Vec<(&str, &[f64])> = vec![(VON_MISES, &nodal.von_mises), (DISP_MAG, &nodal.disp_mag)];
     fields.extend_from_slice(extra);
     or_warn(build(qmesh, &nodal.displacement, &fields), warnings)

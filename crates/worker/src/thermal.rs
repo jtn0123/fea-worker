@@ -723,11 +723,13 @@ pub fn solve_thermal_stress_job(
     let mut thermal = thermal_summary(job, &model, &qmesh, &layout, &heat, &nodal, Some(reference_temp_c), None, None);
     push_heat_warnings(&mut warnings, &heat.warnings, thermal.heat_flow_negligible);
     let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
-    let (mut summary, mut surface_field) = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
+    let mut results = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
+    let summary = &mut results.summary;
+    let surface_field = &mut results.surface_field;
 
     // Thermal loads are self-equilibrating, so use the gross-scale force and moment equilibrium
     // diagnostics with at least `MIN_FORCE_SCALE_N` for free-expansion noise.
-    crate::apply_equilibrium_diagnostics(&mut summary, &model, THERMAL_STRESS_STEP, &qmesh, &layout, &res, MIN_FORCE_SCALE_N);
+    crate::apply_equilibrium_diagnostics(summary, &model, THERMAL_STRESS_STEP, &qmesh, &layout, &res, MIN_FORCE_SCALE_N);
     summary.dof_count = summary.dof_count.max(heat.stats.dofs);
     thermal.body_reference_temps_c = body_reference_temps(&layout.materials, reference_temp_c, &mut summary.warnings);
     summary.thermal = Some(thermal);
@@ -744,13 +746,7 @@ pub fn solve_thermal_stress_job(
     } else {
         None
     };
-    let volume_field = volume_field::from_static(
-        &qmesh,
-        &res,
-        &[(FIELD_TEMPERATURE, &nodal.temperature_c), (FIELD_HEAT_FLUX_MAG, &flux_magnitude(&nodal))],
-        &mut summary.warnings,
-    );
-    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
+    results.finish(job, &qmesh, &res, volume_vtu, &[(FIELD_TEMPERATURE, &nodal.temperature_c), (FIELD_HEAT_FLUX_MAG, &flux_magnitude(&nodal))])
 }
 
 // ---------------------------------------------------------------- transient thermal (Phase 4C)

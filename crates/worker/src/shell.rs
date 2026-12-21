@@ -2488,7 +2488,7 @@ fn solve_static_shell(job: &WireJob, sh: &WireShellSection, built: ShellModel, p
     let displacements_m: Vec<[f32; 3]> = u.iter().map(|d| d.map(|c| c as f32)).collect();
     let comp = |c: usize| u.iter().map(|d| d[c] as f32).collect::<Vec<f32>>();
     let disp_mag: Vec<f32> = u.iter().map(|d| vec3_norm(*d) as f32).collect();
-    let frame = SurfaceFrame {
+    let mut frame = SurfaceFrame {
         label: "Static".into(),
         displacements_m,
         max_displacement_m: max_displacement_m as f32,
@@ -2518,6 +2518,9 @@ fn solve_static_shell(job: &WireJob, sh: &WireShellSection, built: ShellModel, p
     summary.moment_equilibrium_error_rel = Some(eq.moment_error_rel);
     summary.moment_equilibrium_residual_n_m = Some(eq.moment_residual_n_m);
     summary.strain_energy_j = strain_energy_j;
+    if let Some(arrays) = crate::fatigue::evaluate_mesh(job, &mut summary, &skins.node_vm)? {
+        arrays.add_to_frame(&mut frame, 0..n)?;
+    }
     let surface_field = surface_field(job, &mesh, vec![frame]);
     Ok(SolveOutput { summary, surface_field, volume_vtu: None, volume_field: None })
 }

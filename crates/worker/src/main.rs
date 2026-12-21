@@ -726,43 +726,11 @@ impl SimBackend for FieldCraftBackend {
         } else {
             self.solve_solid(job, progress)?
         };
-        if let Some(cfg) = &job.fatigue {
-            if fatigue::applies(&job.analysis) {
-                fatigue::apply(job, cfg, &mut out)?;
-                append_fatigue_to_volume_vtu(job, cfg, &mut out)?;
-            } else {
-                out.summary.warnings.push(format!("Fatigue settings do not act in a {} study and are ignored", analysis_name(&job.analysis)));
-            }
+        if job.fatigue.is_some() && !fatigue::applies(&job.analysis) {
+            out.summary.warnings.push(format!("Fatigue settings do not act in a {} study and are ignored", analysis_name(&job.analysis)));
         }
         Ok(out)
     }
-}
-
-/// Append the three fatigue point-data arrays (`fatigue_log_life_log10_n_`, `fatigue_damage`,
-/// `fatigue_sf` — matching the surface VTU export names in `export_vtu.rs`) to an ASCII solid
-/// volume VTU after fatigue post-processing runs, using `fatigue::volume_fatigue_arrays` so
-/// per-body materials and Soderberg withholding match the surface export identically.
-fn append_fatigue_to_volume_vtu(job: &WireJob, cfg: &fx_sim_wire::WireFatigueConfig, out: &mut SolveOutput) -> Result<(), WorkerError> {
-    if !job.export_volume_vtu {
-        return Ok(());
-    }
-    let Some(bytes) = out.volume_vtu.as_deref() else {
-        return Ok(());
-    };
-    let Ok(doc) = std::str::from_utf8(bytes) else {
-        return Ok(());
-    };
-    let Some(von_mises) = vtu::extract_point_scalar(doc, vtu::VTU_VON_MISES_AVG) else {
-        return Ok(());
-    };
-    let body_node_counts: Vec<usize> =
-        if job.bodies.len() > 1 { out.summary.body_summaries.iter().map(|b| b.node_count).collect() } else { Vec::new() };
-    let Some(arrays) = fatigue::volume_fatigue_arrays(job, cfg, &von_mises, &body_node_counts)? else {
-        return Ok(());
-    };
-    let updated = fatigue::append_fatigue_to_vtu(doc, &arrays)?;
-    out.volume_vtu = Some(updated.into_bytes());
-    Ok(())
 }
 
 impl FieldCraftBackend {
@@ -1882,11 +1850,10 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
 
     progress(WireStage::RecoveringStress, "Recovering stresses", 0.85);
     let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
-    let (mut summary, surface_field) = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
-    apply_equilibrium_diagnostics(&mut summary, &model, STATIC_STEP, &qmesh, &layout, &res, 0.0);
+    let mut results = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
+    apply_equilibrium_diagnostics(&mut results.summary, &model, STATIC_STEP, &qmesh, &layout, &res, 0.0);
     let volume_vtu = if job.export_volume_vtu { Some(vtu::volume_vtu(&qmesh, &res, &layout.cell_body_ids())?) } else { None };
-    let volume_field = volume_field::from_static(&qmesh, &res, &[], &mut summary.warnings);
-    Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
+    results.finish(job, &qmesh, &res, volume_vtu, &[])
 }
 
 /// Relative force or moment equilibrium residual above which a trust warning is surfaced.
@@ -2216,6 +2183,41 @@ struct Timing {
     cad_volume_error_rel: Option<f64>,
 }
 
+/// The surface retains its exact mesh-node mapping until all final-state
+/// post-processing has finished, including nonlinear history assembly.
+struct StaticResults {
+    summary: WireResultSummary,
+    surface_field: WireSurfaceField,
+    surface_nodes: Vec<u32>,
+}
+
+impl StaticResults {
+    fn finish(
+        self,
+        job: &WireJob,
+        qmesh: &QualityMesh,
+        res: &fieldcraft_solver::StaticResult,
+        mut volume_vtu: Option<String>,
+        extra: &[(&str, &[f64])],
+    ) -> Result<SolveOutput, WorkerError> {
+        let Self { mut summary, mut surface_field, surface_nodes } = self;
+        let nodal = volume_field::NodalStatic::new(qmesh.points.len(), res);
+        let fatigue = fatigue::evaluate_mesh(job, &mut summary, &nodal.von_mises)?;
+        let mut fields = extra.to_vec();
+        if let Some(arrays) = &fatigue {
+            // For nonlinear statics only the last frame is the solved final state.
+            let frame = surface_field.frames.last_mut().ok_or_else(|| WorkerError::Internal("missing final fatigue frame".into()))?;
+            arrays.add_to_frame(frame, surface_nodes.iter().map(|&n| n as usize))?;
+            fields.extend(arrays.fields());
+            if let Some(doc) = &volume_vtu {
+                volume_vtu = Some(fatigue::append_fatigue_to_vtu(doc, arrays)?);
+            }
+        }
+        let volume_field = volume_field::from_nodal(qmesh, &nodal, &fields, &mut summary.warnings);
+        Ok(SolveOutput { summary, surface_field, volume_vtu: volume_vtu.map(String::into_bytes), volume_field })
+    }
+}
+
 /// The summary and frame 0 (`"Static"`) surface field of a solved static (or thermal stress)
 /// step: displacements, stresses, safety factors, equilibrium, strain energy and diagnostics.
 fn static_results(
@@ -2226,7 +2228,7 @@ fn static_results(
     mut warnings: Vec<String>,
     tie_names: &[(String, String)],
     timing: Timing,
-) -> (WireResultSummary, WireSurfaceField) {
+) -> StaticResults {
     let Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel } = timing;
     warnings.extend(res.warnings.iter().cloned());
     surface_tie_warnings(&mut warnings, tie_names);
@@ -2266,7 +2268,7 @@ fn static_results(
         layout.material_of_element(e).map_or((job.material.young_pa, job.material.poisson), |m| (m.young_pa, m.poisson))
     });
 
-    let surface_field = extract_surface_field(qmesh, res, &layout.faces);
+    let (surface_field, surface_nodes) = extract_surface_field(qmesh, res, &layout.faces);
     let surface_max_von_mises_pa = f64::from(surface_field.max_von_mises_pa());
     if max_von_mises_pa > surface_max_von_mises_pa * 1.05 {
         warnings.push(format!(
@@ -2335,7 +2337,7 @@ fn static_results(
         moment_equilibrium_residual_n_m: None,
     };
 
-    (summary, surface_field)
+    StaticResults { summary, surface_field, surface_nodes }
 }
 
 /// Positive finite `yield_pa / stress_pa`, or `None` when either input is missing, non-positive
@@ -2459,10 +2461,11 @@ fn scalar_field(name: &str, unit: &str, location: FieldLocation, values: Vec<f32
 /// stress of the element it belongs to and element-to-element jumps stay visible. `von_mises_avg`,
 /// `principal_max` and `principal_min` come from `res.stress`, the nodal average over the elements
 /// sharing a node.
-fn extract_surface_field(qmesh: &QualityMesh, res: &fieldcraft_solver::StaticResult, faces: &[WireFace]) -> WireSurfaceField {
-    let surface = SurfaceMesh::new(qmesh);
+fn extract_surface_field(qmesh: &QualityMesh, res: &fieldcraft_solver::StaticResult, faces: &[WireFace]) -> (WireSurfaceField, Vec<u32>) {
+    let mut surface = SurfaceMesh::new(qmesh);
     let frame = static_frame(&surface, res, "Static");
-    surface.into_field(faces, vec![frame])
+    let surface_nodes = std::mem::take(&mut surface.mesh_node);
+    (surface.into_field(faces, vec![frame]), surface_nodes)
 }
 
 /// One static result frame labelled `label` on `surface`: the [`STATIC_FIELD_NAMES`] fields of
@@ -4583,6 +4586,60 @@ mod tests {
         let sf = vtu::extract_point_scalar(&doc, vtu::VTU_FATIGUE_SF).expect("fatigue_sf");
         let min_vtu_sf = sf.iter().copied().fold(f64::INFINITY, f64::min);
         assert!((min_vtu_sf - fat.min_fatigue_sf).abs() < 1e-3, "volume min SF {min_vtu_sf} vs summary {}", fat.min_fatigue_sf);
+    }
+
+    /// Fully reversed axial loading and zero Poisson ratio give the same amplitude
+    /// at every node. Rounding stress to f32 before fatigue would reverse the life
+    /// classification in both cases, even though the final fields fit in f32.
+    #[test]
+    fn fatigue_near_the_knee_preserves_the_life_branch_in_every_nodal_export() {
+        use fx_sim_wire::{FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_SF, WireFatigueConfig, WireMeanStressCorrection};
+        const KSI: f64 = 1_000.0 * 0.453_592_37 * 9.806_65 / (0.0254 * 0.0254);
+        const CYCLES: f64 = 1e7;
+        // 45 ksi rounds down to 310264064 Pa. The second amplitude rounds up to 310264096 Pa.
+        for (peak, limit) in [(45.0 * KSI, 310_264_073.0), (310_264_085.0, 310_264_090.0)] {
+            let cfg = WireFatigueConfig {
+                load_ratio: -1.0,
+                ultimate_pa: 117.0 * KSI,
+                endurance_pa: limit,
+                endurance_cycles: CYCLES,
+                design_cycles: CYCLES,
+                mean_stress: WireMeanStressCorrection::Goodman,
+            };
+            let infinite = peak <= limit;
+            let life = if infinite { fatigue::INFINITE_LIFE } else { fatigue::basquin_life_exact(peak, cfg.ultimate_pa, limit, CYCLES) };
+            let damage = if infinite { 0.0 } else { CYCLES / life };
+            let mut job = fatigue::oracle_bar_job("fatigue-knee", peak, cfg);
+            job.material.yield_pa = Some(98.5 * KSI);
+            job.export_volume_vtu = true;
+            let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("uniform axial fatigue solve");
+            let f = out.summary.fatigue.as_ref().unwrap();
+            assert_eq!(f.infinite_life, infinite, "peak {peak} Pa, limit {limit} Pa");
+            assert!((f.min_life_cycles / life - 1.0).abs() < 1e-8 && (f.max_damage - damage).abs() < 1e-8, "{f:?}");
+            let surface = &out.surface_field;
+            let volume = out.volume_field.as_ref().unwrap();
+            let doc = std::str::from_utf8(out.volume_vtu.as_deref().unwrap()).unwrap();
+            for (name, vtu_name, expected) in [
+                (FIELD_FATIGUE_LOG_LIFE, vtu::VTU_FATIGUE_LOG_LIFE, life.log10()),
+                (FIELD_FATIGUE_DAMAGE, vtu::VTU_FATIGUE_DAMAGE, damage),
+                (FIELD_FATIGUE_SF, vtu::VTU_FATIGUE_SF, limit / peak),
+            ] {
+                for (source, field, count) in [
+                    ("FXSF", &surface.field(0, name).unwrap().values, surface.positions_m.len()),
+                    ("FXVF", &volume.field(name).unwrap().values, volume.positions_m.len()),
+                ] {
+                    assert!(count > 0 && field.len() == count);
+                    for (i, &value) in field.iter().enumerate() {
+                        assert!((f64::from(value) - expected).abs() < 1e-6, "{source} {name}[{i}] = {value}, expected {expected}");
+                    }
+                }
+                let values = vtu::extract_point_scalar(doc, vtu_name).unwrap();
+                assert_eq!(values.len(), out.summary.node_count);
+                for (i, value) in values.iter().enumerate() {
+                    assert!((value - expected).abs() < 1e-8, "VTU {vtu_name}[{i}] = {value}, expected {expected}");
+                }
+            }
+        }
     }
 
     /// B8: touching bonded shear control (`07i`) balances moments to machine precision without a
