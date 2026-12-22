@@ -551,6 +551,123 @@ mod tests {
         Ok(())
     }
 
+    /// The names of a job's ties with consistent weights.
+    fn consistent(job: &WireJob) -> Vec<String> {
+        let prepared = crate::prepare_model(job, &mut no_progress()).expect("prepares");
+        prepared.joints.keys().cloned().collect()
+    }
+
+    #[test]
+    fn isolated_non_nested_ties_balance_force_and_moment_exactly() {
+        // One joint, its sides swapped, and two joints in one study.
+        let one = tied_cantilever_job();
+        let mut swapped = one.clone();
+        swapped.ties = vec![tie("Split", face(0, "X_MAX"), face(1, "X_MIN"))];
+        let mut two = one.clone();
+        two.bodies.push(box_body("End", [30.0, 10.0, 10.0], [100.0, 0.0, 0.0], steel(), None));
+        two.ties.push(tie("Second", face(1, "X_MAX"), face(2, "X_MIN")));
+        two.loads = vec![force_refs("Tip", vec![face(2, "X_MAX")], [30.0, 50.0, -100.0])];
+        let mut energy = Vec::new();
+        for (job, joints) in [(&one, 1), (&swapped, 1), (&two, 2)] {
+            assert_eq!(consistent(job).len(), joints);
+            let s = FieldCraftBackend.solve(job, &mut no_progress()).expect("solves").summary;
+            println!("{joints} joints: {:?} {:?}", s.equilibrium_error_rel, s.moment_equilibrium_error_rel);
+            assert!(s.equilibrium_error_rel < 1e-9 && s.moment_equilibrium_error_rel.is_some_and(|e| e < 1e-8), "{s:?}");
+            energy.push(s.strain_energy_j);
+        }
+        assert!((energy[0] / energy[1] - 1.0).abs() < 1e-3, "{energy:?}");
+
+        // Uniform tension across two joints of three materials: u = F/A Σ L/E.
+        let mut bar = composite_bar_job();
+        bar.bodies.push(box_body("End", [30.0, 10.0, 10.0], [100.0, 0.0, 0.0], steel_no_poisson(), Some(0.004)));
+        bar.ties.push(tie("Second", face(1, "X_MAX"), face(2, "X_MIN")));
+        bar.loads = vec![force_refs("Pull", vec![face(2, "X_MAX")], [BAR_FORCE_N, 0.0, 0.0])];
+        assert_eq!(consistent(&bar).len(), 2);
+        let s = FieldCraftBackend.solve(&bar, &mut no_progress()).expect("solves").summary;
+        let delta = composite_bar_delta() + BAR_FORCE_N * 0.03 / (steel_no_poisson().young_pa * 1e-4);
+        assert!((s.strain_energy_j / (0.5 * BAR_FORCE_N * delta) - 1.0).abs() < 1e-8, "{} vs {delta}", s.strain_energy_j);
+        assert!(s.stress_jump.is_some_and(|j| j.max_jump_rel < 1e-8));
+        assert!(s.body_summaries.iter().all(|b| (b.max_von_mises_pa / (BAR_FORCE_N / 1e-4) - 1.0).abs() < 1e-8));
+    }
+
+    #[test]
+    fn other_ties_keep_the_dual_formulation_and_solve() {
+        let base = tied_cantilever_job();
+        let with = |change: &dyn Fn(&mut WireJob)| {
+            let mut job = base.clone();
+            change(&mut job);
+            job
+        };
+        let remote = WireLoad::RemoteLoad {
+            name: "Arm".into(),
+            face_refs: vec![face(1, "X_MAX")],
+            face_names: Vec::new(),
+            point_m: None,
+            force_n: [0.0, 0.0, -10.0],
+            moment_n_m: [0.0; 3],
+        };
+        for (what, job) in [
+            ("a support on the interface's edge", bimetallic_job()),
+            ("a support beside the interface", with(&|job| job.constraints.push(fixed_refs("Side", vec![face(1, "Y_MIN")])))),
+            ("another tie on the same edges", {
+                // Two bodies side by side on a third, with their own common face tied too.
+                with(&|job| {
+                    job.bodies = vec![
+                        box_body("Base", [40.0, 10.0, 10.0], [0.0; 3], steel(), Some(0.004)),
+                        box_body("Left", [20.0, 10.0, 10.0], [0.0, 0.0, 10.0], steel(), Some(0.005)),
+                        box_body("Right", [20.0, 10.0, 10.0], [20.0, 0.0, 10.0], steel(), Some(0.0045)),
+                    ];
+                    job.ties = vec![tie("Left", face(0, "Z_MAX"), face(1, "Z_MIN")), tie("Right", face(0, "Z_MAX"), face(2, "Z_MIN"))];
+                })
+            }),
+            ("partial coverage", with(&|job| job.bodies[1] = box_body("Tip", [50.0, 8.0, 8.0], [50.0, 1.0, 1.0], steel(), Some(0.005)))),
+            ("a remote load", with(&|job| job.loads.push(remote.clone()))),
+            ("a second face", with(&|job| job.ties[0].main.push(face(1, "X_MIN")))),
+            ("modes", with_analysis(base.clone(), WireAnalysisType::Modal { modes: 1, min_hz: None, max_hz: None })),
+        ] {
+            println!("{what}");
+            assert!(consistent(&job).is_empty(), "{what}");
+            assert!(FieldCraftBackend.solve(&job, &mut no_progress()).is_ok(), "{what}");
+        }
+        assert_eq!(consistent(&base).len(), 1);
+    }
+
+    #[test]
+    fn a_joint_too_large_or_not_solved_falls_back_with_a_warning() {
+        let warned = |s: &fx_sim_wire::WireResultSummary, text: &str| s.warnings.iter().filter(|w| w.contains(text)).count();
+        let job = tied_cantilever_job();
+        let prepare = || crate::prepare_model(&job, &mut no_progress()).expect("prepares");
+        let solve = |prepared| crate::solve_static_job(&job, prepared, &mut no_progress()).expect("solves").summary;
+        let good = solve(prepare());
+        assert_eq!(warned(&good, "accurate"), 0, "{:?}", good.warnings);
+        let mut dual = prepare();
+        dual.joints.clear();
+        let dual = solve(dual);
+        // A joint the solve refuses: a node the model does not have.
+        let mut broken = prepare();
+        broken.joints.values_mut().for_each(|w| w.extend([(u32::MAX, Vec::new())]));
+        let broken = solve(broken);
+        assert_eq!(warned(&broken, "did not solve"), 1, "{:?}", broken.warnings);
+        assert_eq!((broken.strain_energy_j, broken.max_displacement_m), (dual.strain_energy_j, dual.max_displacement_m));
+        assert_ne!(good.strain_energy_j, dual.strain_energy_j);
+
+        let plates = assembly_job(
+            "tied-plates",
+            vec![
+                box_body("Lower", [10.0, 10.0, 1.0], [0.0; 3], steel(), Some(0.0006)),
+                box_body("Upper", [10.0, 10.0, 1.0], [0.0, 0.0, 1.0], steel(), Some(0.0005)),
+            ],
+            vec![tie("Glue", face(0, "Z_MAX"), face(1, "Z_MIN"))],
+            0.0005,
+            vec![fixed_refs("Clamp", vec![face(0, "Z_MIN")])],
+            vec![force_refs("Shear", vec![face(1, "Z_MAX")], [50.0, 0.0, 20.0])],
+        );
+        assert!(consistent(&plates).is_empty());
+        let s = FieldCraftBackend.solve(&plates, &mut no_progress()).expect("solves").summary;
+        assert_eq!(warned(&s, "Bonded interface 'Glue' has"), 1, "{:?}", s.warnings);
+        assert!(s.equilibrium_error_rel < 1e-9);
+    }
+
     #[test]
     fn bimetallic_stresses_are_not_averaged_across_bodies() {
         assert_all(bimetallic_oracle());

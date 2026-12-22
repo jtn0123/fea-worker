@@ -387,20 +387,20 @@ const LINEAR_MIN_COVERAGE: f64 = 0.98;
 /// accepted as preserving linear fields on flat and curved interfaces.
 const LINEAR_MAX_TANGENTIAL_ERR_REL: f64 = 0.05;
 /// Negligible relative mortar weight threshold (matches FieldCraft's tie assembly).
-const MORTAR_NEGLIGIBLE: f64 = 1e-12;
+pub(crate) const MORTAR_NEGLIGIBLE: f64 = 1e-12;
 
 /// One element face prepared for mortar overlap integration.
-struct MortarFace {
+pub(crate) struct MortarFace {
     /// 1-based node labels in the element face's node order (`tri3` or `tri6`).
-    nodes: Vec<u32>,
+    pub nodes: Vec<u32>,
     /// Nodal coordinates in meters.
-    xyz: Vec<[f64; 3]>,
+    pub xyz: Vec<[f64; 3]>,
     /// Outward face area vector.
-    area_vec: [f64; 3],
+    pub area_vec: [f64; 3],
     /// Maximum corner-to-corner edge length (m).
     max_edge: f64,
     /// Position reach (m): explicit tolerance or half the adjacent element thickness.
-    reach: f64,
+    pub reach: f64,
 }
 
 /// Summary of one candidate orientation (`main -> secondary`) of a bonded mortar tie, computed
@@ -529,7 +529,7 @@ fn dual_coefficients(xs: &[[f64; 3]]) -> Option<([[f64; FACE_NODES]; FACE_NODES]
 }
 
 /// Build [`MortarFace`] descriptors for a set of element faces on `qmesh`.
-fn build_mortar_faces(qmesh: &QualityMesh, faces: &[ElementFace], position_tolerance_m: Option<f64>) -> Vec<MortarFace> {
+pub(crate) fn build_mortar_faces(qmesh: &QualityMesh, faces: &[ElementFace], position_tolerance_m: Option<f64>) -> Vec<MortarFace> {
     let kind_faces = qmesh.kind.faces();
     let mut out = Vec::with_capacity(faces.len());
     for ef in faces {
@@ -603,9 +603,9 @@ fn planar_normal(faces: &[MortarFace]) -> Option<[f64; 3]> {
 
 // Strictly relative to a face's length or area. The regular tie tolerances admit small
 // overhangs and curved midsides, neither of which proves inclusion of the trace spaces.
-const REFINEMENT_TOL: f64 = 1e-10;
+pub(crate) const REFINEMENT_TOL: f64 = 1e-10;
 
-fn straight_triangles_in_one_plane(main: &[MortarFace], secondary: &[MortarFace]) -> bool {
+pub(crate) fn straight_triangles_in_one_plane(main: &[MortarFace], secondary: &[MortarFace]) -> bool {
     if secondary.is_empty() {
         return false;
     }

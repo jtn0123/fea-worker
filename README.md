@@ -75,16 +75,30 @@ warnings and keeps the selected faces.
 This rule requires one face per side on distinct bodies, opposite normals and
 full coverage in both directions. Neither side may share nodes with a support
 or another tie. Contact or a remote load anywhere in the job disables the rule.
-The existing overhang and thermal checks apply separately. On nonnested meshes,
-check local stress under refinement and, for fully overlapping faces, compare
-both tie directions. A stable tip displacement alone cannot verify joint stress.
+The existing overhang and thermal checks apply separately.
 
-Run both tests from the worker root and inspect the diagnostics even when both pass.
+**Nonnested Tet10 meshes.** FieldCraft's dual mortar tie carries uniform tractions
+exactly but not linear ones, so bending leaves a stress error at such a joint that
+depends on the tie direction. Under the same conditions as the nested rule, on flat,
+straight-sided, fully overlapping faces with no gap, the worker replaces it with
+standard mortar weights D⁻¹M (`consistent.rs`). Tension and pure bending then cross
+the joint exactly in either direction. The weights couple all nodes of the joint, so
+the rule stops at 1200 nodes on the larger side, for all such joints of a study
+together, and at the job's factorization limit for the coupling's own memory. Above that, or if this solve fails, the worker warns and uses the dual tie.
+
+Every other tie stays dual, and so does every tie in any study but a linear static one
+(modal, harmonic, buckling, thermal, thermal stress, nonlinear, drop test, topology). There, check local stress under refinement and, for fully overlapping
+faces, compare both tie directions. A stable tip displacement alone cannot verify
+joint stress. Bodies that differ in stiffness and lateral contraction also have real
+stress peaks along the joint's edges, which no tie formulation removes.
+
+Run these tests from the worker root and inspect the diagnostics even when they pass.
 
 ```bash
 cargo test --release --locked --bin fea-worker -- \
   mortar_tie_transfers_uniform_and_bending_tractions \
-  pure_bending_across_matching_and_nested_tet10_ties --nocapture --test-threads=1
+  pure_bending_across_matching_and_nested_tet10_ties \
+  consistent:: --nocapture --test-threads=1
 ```
 
 **Load transfer.** For each tie direction, compare the worker's transposed mortar weights
@@ -109,6 +123,12 @@ the original error. Displacement and energy errors must stay below 1% in this
 control. Stress error of 1% or more prints `UNQUALIFIED` even if the test passes.
 The worker's surface stress jump measures disagreement between adjacent elements and
 cannot establish the error against that field.
+
+The `consistent::` tests repeat this on nonnested meshes and opposite diagonals in both
+directions, about both axes, with tension, on a tilted joint and with unequal moduli.
+They require errors below 10⁻⁸ in displacement, energy, stress and balance, and print
+the dual tie's errors beside them. With the dual weights, the worker's solve must
+reproduce FieldCraft's within 10⁻⁹.
 
 ## Ground rules
 

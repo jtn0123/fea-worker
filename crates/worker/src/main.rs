@@ -1,6 +1,7 @@
 mod assembly;
 mod buckle;
 mod cfd;
+mod consistent;
 mod diagnostics;
 mod drop_test;
 mod errors;
@@ -707,6 +708,8 @@ struct Prepared {
     /// For every held 1-based secondary tie node: its eliminated mortar weights `[(main_label, w)]`
     /// purely in terms of main-side 1-based node labels (for transient theta heat accounting).
     tie_mortar_weights: BTreeMap<u32, Vec<(u32, f64)>>,
+    /// The ties of a linear static study solved with consistent instead of the dual weights above.
+    joints: consistent::Joints,
     /// The contact pairs and stabilization springs of a nonlinear static study (empty otherwise).
     contacts: nonlinear::ContactModel,
 }
@@ -1256,6 +1259,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
     } else {
         BTreeMap::new()
     };
+    let mut consistent = consistent_ties(&qmesh, job, &collected_constraints, &collected_ties, &mut warnings);
 
     // Apply constraints.
     for (idx, c, group) in collected_constraints {
@@ -1308,6 +1312,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
     // Bond tied faces: FieldCraft's dual mortar tie makes every secondary node follow the main
     // surface under it (static, modal, buckling and thermal steps alike).
     let mut tie_names = Vec::with_capacity(collected_ties.len());
+    let mut joints = consistent::Joints::new();
     for (idx, tie, main, secondary) in collected_ties {
         let name = tie.name.as_str();
         let (main_set, secondary_set) = (format!("TIE_MAIN_{idx}"), format!("TIE_SEC_{idx}"));
@@ -1316,6 +1321,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         let tie_name = format!("TIE_{idx}_{}", sanitize_fc_name("T", name));
         let tie_name = tie_name[..tie_name.len().min(64)].to_string();
         model.add_tie(&tie_name, fieldcraft_model::Tie { main: main_set, secondary: secondary_set, position_tolerance: tie.position_tolerance_m })?;
+        joints.extend(consistent.remove(&idx).map(|weights| (tie_name.clone(), weights)));
         tie_names.push((tie_name, tie.name.clone()));
     }
 
@@ -1359,6 +1365,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         layout,
         tie_names,
         tie_mortar_weights,
+        joints,
         contacts: nonlinear::ContactModel { names: contact_names, stabilization },
     })
 }
@@ -1599,6 +1606,38 @@ fn isolated_static_tie(job: &WireJob, constraints: &[(usize, &WireConstraint, Bo
         && a.body != b.body
         && constraints.iter().all(|(_, _, group)| separate(group))
         && ties.iter().enumerate().all(|(j, (_, _, m, s))| j == index || (separate(m) && separate(s)))
+}
+
+/// The weights of the isolated static ties that take the consistent mortar formulation, by tie
+/// index. The other ties, and every tie of another study, keep FieldCraft's.
+fn consistent_ties(
+    qmesh: &QualityMesh,
+    job: &WireJob,
+    constraints: &[(usize, &WireConstraint, BoundGroup)],
+    ties: &[BoundTie<'_>],
+    warnings: &mut Vec<String>,
+) -> BTreeMap<usize, consistent::Weights> {
+    let mut out = BTreeMap::new();
+    let mut left = consistent::MAX_NODES;
+    for (i, (idx, tie, main, secondary)) in ties.iter().enumerate() {
+        if !isolated_static_tie(job, constraints, ties, i) {
+            continue;
+        }
+        match consistent::joint(qmesh, &main.faces, &secondary.faces, left) {
+            consistent::Joint::Weights(weights, nodes) => {
+                left = left.saturating_sub(nodes);
+                out.insert(*idx, weights);
+            }
+            consistent::Joint::TooLarge(nodes) => warnings.push(format!(
+                "Bonded interface '{}' has {nodes} nodes on one side, too many for the most accurate stress transfer (limit {} for all \
+                 bonded interfaces together). Stress next to this joint is less accurate; a coarser mesh on its faces avoids this",
+                tie.name,
+                consistent::MAX_NODES,
+            )),
+            consistent::Joint::NotApplicable => {}
+        }
+    }
+    out
 }
 
 /// B6 / B8 / B10: Analyze every bonded tie in both orientations, choose the orientation that
@@ -1869,12 +1908,23 @@ fn resolve_thermal_tie_bcs(
 
 /// Solve a prepared static study and recover its stresses, surface field and summary.
 fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, joints, .. } = prepared;
     // 3. Solve static step (respecting thread cap).
     progress(WireStage::Solving, "Solving", 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
-    let res = fieldcraft_parallel::with_threads(threads, || solve_static(&model, Some(STATIC_STEP), &limits))?;
+    let res = fieldcraft_parallel::with_threads(threads, || {
+        if !joints.is_empty() {
+            match consistent::solve(&model, STATIC_STEP, &joints, &limits) {
+                Err(e) if !matches!(e, fieldcraft_solver::Error::Model(fieldcraft_model::Error::Cancelled)) => warnings.push(format!(
+                    "The most accurate stress transfer across the bonded interfaces did not solve ({e}); the standard one was used, and stress \
+                     next to those joints is less accurate"
+                )),
+                done => return done,
+            }
+        }
+        solve_static(&model, Some(STATIC_STEP), &limits)
+    })?;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
 
     progress(WireStage::RecoveringStress, "Recovering stresses", 0.85);
