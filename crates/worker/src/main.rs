@@ -14,6 +14,7 @@ mod oracles;
 mod progress;
 mod psd;
 mod rigid;
+mod seating;
 mod shell;
 mod suggest_ties;
 mod supports;

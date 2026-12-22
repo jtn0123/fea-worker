@@ -14,6 +14,8 @@ use fx_sim_wire::{WireJob, WireMeshQuality, WireStressJumpStats, WireSurfaceFiel
 /// the last bound.
 pub const JACOBIAN_BIN_EDGES: [f64; 4] = [0.1, 0.2, 0.4, 0.6];
 
+/// How the warning for a large stress jump starts.
+pub const STRESS_JUMP_WARNING: &str = "Large element-to-element stress jump";
 /// A relative surface stress jump above this is reported as a warning.
 pub const STRESS_JUMP_WARN_REL: f64 = 0.35;
 
@@ -133,7 +135,7 @@ pub fn stress_jump_warning(stats: &WireStressJumpStats, job: &WireJob) -> Option
         format!("face {}", names.join(", "))
     };
     let mut warning = format!(
-        "Large element-to-element stress jump ({:.1}% of peak) near {near} — refine the mesh or check for a sharp-corner singularity",
+        "{STRESS_JUMP_WARNING} ({:.1}% of peak) near {near} — refine the mesh or check for a sharp-corner singularity",
         stats.max_jump_rel * 100.0
     );
     // Match the surface's qualified names. Copies of a part can share every local face name.

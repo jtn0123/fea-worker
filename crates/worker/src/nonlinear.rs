@@ -9,7 +9,8 @@
 //! group of bodies that its own supports and ties leave free therefore gets weak grounded springs
 //! on all its nodes ([`add_stabilization`]): `1e-4 · E · L` in all (`E` the group's smallest
 //! Young's modulus, `L` its bounding-box diagonal), far below the body's own axial stiffness
-//! `E A / L`. The force they carry at the end is reported as a warning.
+//! `E A / L`. They only start the solve: [`crate::seating`] releases them once the contact has
+//! closed, and the force they still carry at the end is reported as a warning.
 //!
 //! # Frames
 //! The surface field holds up to [`MAX_NONLINEAR_FRAMES`] converged increments, thinned evenly and
@@ -22,22 +23,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::time::Instant;
 
+use fieldcraft_fem::element::{Extrapolation, element_type, extrapolation};
 use fieldcraft_model::contact::PENALTY_SCALE_RANGE;
 use fieldcraft_model::{
-    ArcConstraint, ArcLength, Contact, ContactSurfaces, Direction, Friction, Hardening, InitialPenetration, MAX_NONLINEAR_INCREMENTS, Model,
-    NonlinearStatic, Plastic, Procedure, Set, Spring, Target,
+    ArcConstraint, ArcLength, Contact, ContactSurfaces, Direction, ElementKind, Friction, Hardening, InitialPenetration, MAX_NONLINEAR_INCREMENTS,
+    Model, NonlinearStatic, Plastic, Procedure, Set, Spring, Target,
 };
-use fieldcraft_solver::StaticResult;
+use fieldcraft_solver::ElementStress;
 use fieldcraft_solver::nonlinear::Frame;
 use fx_sim_wire::{
     FIELD_CONTACT_PRESSURE, FIELD_PLASTIC_STRAIN, FieldLocation, SurfaceFrame, WireAnalysisType, WireArcLength, WireConstraint, WireContact,
-    WireContactSummary, WireErrorCode, WireFaceRef, WireIncrementPoint, WireJob, WireLoad, WireMaterial, WireNonlinearSummary, WireStage,
-    WireSurfaceField, default_initial_increment,
+    WireContactSummary, WireErrorCode, WireFaceRef, WireIncrementPoint, WireJob, WireLoad, WireMaterial, WireNonlinearSummary, WireResultSummary,
+    WireStage, WireSurfaceField, default_initial_increment,
 };
 
-use crate::assembly::Assembly;
+use crate::assembly::{Assembly, BodyLayout};
 use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult, face_vertices, mean};
+use crate::seating;
 use crate::{
     Prepared, ProgressSink, SolveOutput, SurfaceMesh, Timing, active_loads, build_box_geometry_mm, held_motions, label_index, scalar_field,
     solver_limits, static_results, steel_no_poisson, tied, unheld_groups, validate_job, vec3_norm, vtu,
@@ -80,6 +83,9 @@ pub struct Stabilized {
     pub label: String,
     /// The 1-based node labels the springs act on.
     pub nodes: Vec<u32>,
+    /// The FieldCraft node set of `nodes`, and the springs on it for x, y and z.
+    pub set: String,
+    pub springs: Vec<String>,
     /// Spring stiffness per node and direction (N/m).
     pub stiffness_per_node: f64,
 }
@@ -383,18 +389,19 @@ pub fn add_stabilization(
         let stiffness_per_node = total / nodes.len() as f64;
         let set = format!("STAB_SET_{gi}");
         model.add_set(&set, Set { nodes: nodes.clone(), ..Set::default() })?;
-        for dof in 1..=3u8 {
+        let springs: Vec<String> = (1..=3u8).map(|dof| format!("STAB_{gi}_{dof}")).collect();
+        for (dof, name) in (1u8..).zip(&springs) {
             model.add_spring(
-                &format!("STAB_{gi}_{dof}"),
+                name,
                 Spring::Spring { first: Target::Set(set.clone()), second: None, direction: Direction::Dof(dof), stiffness: stiffness_per_node },
             )?;
         }
         let label = asm.bodies_label(&group);
         warnings.push(format!(
-            "{label} {} held only through contact: weak stabilizing springs ({total:.3e} N/m in all, grounded) steady it while the contact closes",
+            "{label} {} held only through contact: weak stabilizing springs ({total:.3e} N/m in all, grounded) steady it while the contact closes and are then released",
             if group.len() == 1 { "is" } else { "are" }
         ));
-        out.push(Stabilized { label, nodes, stiffness_per_node });
+        out.push(Stabilized { label, nodes, set, springs, stiffness_per_node });
     }
     Ok(out)
 }
@@ -464,21 +471,27 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
     progress(WireStage::Solving, label, 0.55);
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
-    let res = crate::progress::Relay::new(WireStage::Solving, label, 0.55, 0.84)
+    let springs = &contacts.stabilization;
+    let seated = crate::progress::Relay::new(WireStage::Solving, label, 0.55, 0.84)
         .label(&load_factor_label)
-        .run(progress, || crate::progress::with_threads(threads, || fieldcraft_solver::solve_nonlinear(&model, Some(NONLINEAR_STEP), &limits)))?
+        .run(progress, || crate::progress::with_threads(threads, || seating::solve(&model, &limits, springs)))?
         .map_err(solver_error)?;
+    warnings.extend(seating::warnings(springs, &seated));
+    let held = seating::holds(&seated);
+    let springs = seating::final_springs(springs, seated.stiffness);
+    let res = seated.result;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
     let history = res.nonlinear.as_ref().ok_or_else(|| WorkerError::Internal("the nonlinear solve returned no history".into()))?;
 
     progress(WireStage::RecoveringStress, "Recovering stresses", 0.85);
     let solver_idx = label_index(&res.nodes);
-    warnings.extend(stabilization_warnings(&contacts.stabilization, &res, &solver_idx));
 
     // Per mesh node: equivalent plastic strain and contact pressure.
     let plastic = layout.materials.iter().any(|m| fieldcraft_plastic(&job.analysis, m).is_some());
-    let peeq = nodal_plastic_strain(&qmesh.elements, qmesh.points.len(), &res);
-    let max_plastic_strain = res.elements.iter().flat_map(|e| e.plastic_strain.iter().copied()).filter(|v| v.is_finite()).fold(0.0, f64::max);
+    let peeq = nodal_plastic_strain(&qmesh.elements, qmesh.points.len(), &res.elements)?;
+    // The integration points lie inside the elements, so their largest value misses a peak at the
+    // surface; the nodal average can miss a peak inside. The larger of the two covers both.
+    let max_plastic_strain = res.elements.iter().flat_map(|e| &e.plastic_strain).chain(&peeq).copied().fold(0.0, f64::max);
     let has_contacts = !contacts.names.is_empty();
     let final_pressure = has_contacts.then(|| nodal_contact_pressure(&res.contacts, qmesh.points.len()));
 
@@ -486,6 +499,14 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
     let mut results = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
     let summary = &mut results.summary;
     let surface_field = &mut results.surface_field;
+    count_yielding(summary, &layout, &res.elements, &peeq, held);
+    // Stresses of a body that artificial springs hold say nothing about its margins.
+    let withheld = (!held).then(|| WireJob { fatigue: None, ..job.clone() });
+    let job = withheld.as_ref().unwrap_or(job);
+    if !held {
+        summary.min_safety_factor = None;
+        summary.body_summaries.iter_mut().for_each(|b| b.min_safety_factor = None);
+    }
 
     // History: one point per converged increment (frame k + 1 is converged increment k).
     let converged: Vec<_> = history.increments.iter().filter(|i| i.converged).collect();
@@ -495,6 +516,14 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
         _ => BTreeMap::new(),
     };
     let load_scale = |name: &str| -> f64 { load_paths.get(name).map_or(final_load_factor, |path| eval_load_path(path, final_load_factor)) };
+    // A study that unloads ends near zero force and stress: round-off is judged by what the part
+    // carried on the way (a hundredth of the force, so a softening study is still judged by its end).
+    let carried = history.frames.iter().map(|f| increment_point(f, 0));
+    let (force, stress) = carried.fold((0.0, 0.0), |(f, s): (f64, f64), p| (f.max(p.reaction_force_mag_n), s.max(p.max_von_mises_pa)));
+    if summary.max_von_mises_pa < 1e-6 * stress {
+        summary.stress_jump = None;
+        summary.warnings.retain(|w| !w.starts_with(crate::diagnostics::STRESS_JUMP_WARNING));
+    }
     crate::apply_equilibrium_diagnostics_full(
         summary,
         &model,
@@ -502,10 +531,10 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
         &qmesh,
         &layout,
         &res,
-        0.0,
+        0.01 * force,
         nonlinear_geometry,
         &load_scale,
-        &contacts.stabilization,
+        &springs,
     );
     let mut points = Vec::with_capacity(converged.len());
     for (k, inc) in converged.iter().enumerate() {
@@ -740,52 +769,74 @@ fn nodal_contact_pressure(contacts: &[fieldcraft_solver::contact::ContactResult]
     out
 }
 
-/// Per mesh node (0-based, `n` nodes): the equivalent plastic strain, each element's mean over
-/// its integration points averaged over the elements around the node.
-fn nodal_plastic_strain(elements: &[Vec<u32>], n: usize, res: &StaticResult) -> Vec<f64> {
+/// Makes the safety factors count the yielding on the way, which the final stress does not show
+/// after unloading: with isotropic hardening a body with plastic strain `εp` has reached the
+/// stress `σy + H εp`, so its factor is at most `σy / (σy + H εp)`. Yielded bodies are reported; the factors are
+/// withheld later when the contact does not hold every body (`held`).
+fn count_yielding(summary: &mut WireResultSummary, layout: &BodyLayout, stresses: &[ElementStress], peeq: &[f64], held: bool) {
+    for (b, material) in layout.materials.iter().enumerate() {
+        let (Some(yield_pa), Some(hardening)) = (material.yield_pa, material.hardening_modulus_pa) else { continue };
+        let of_body = |label: u32| layout.elem_ranges.get(b).is_some_and(|r| (label as usize).checked_sub(1).is_some_and(|e| r.contains(&e)));
+        let nodal = layout.node_ranges.get(b).and_then(|r| peeq.get(r.clone())).unwrap_or_default();
+        let strain = stresses.iter().filter(|e| of_body(e.label)).flat_map(|e| &e.plastic_strain).chain(nodal).copied().fold(0.0, f64::max);
+        if strain <= 0.0 {
+            continue;
+        }
+        let reached = yield_pa / (yield_pa + hardening * strain);
+        let lower = |factor: Option<f64>| Some(factor.map_or(reached, |f| f.min(reached)));
+        if let Some(body) = summary.body_summaries.get_mut(b) {
+            // The factor of the whole study is withheld when another body has none.
+            body.min_safety_factor = lower(body.min_safety_factor);
+            summary.min_safety_factor = summary.min_safety_factor.map(|f| f.min(reached));
+        } else {
+            summary.min_safety_factor = lower(summary.min_safety_factor);
+        }
+        let name = if layout.is_multi() { format!("Body '{}'", layout.ids.get(b).map_or("", String::as_str)) } else { "The part".to_owned() };
+        summary.warnings.push(format!(
+            "{name} has yielded: its largest plastic strain is {:.3}%{}",
+            100.0 * strain,
+            if held { ", and its safety factor counts the highest stress it has reached, not only the final one" } else { "" }
+        ));
+    }
+}
+
+/// Per mesh node (0-based, `n` nodes): the equivalent plastic strain, recovered as the solver
+/// recovers nodal stress. Each element's integration-point values are extrapolated linearly to its
+/// own nodes, then averaged over the elements around a node. Bodies never share nodes, so the
+/// average stays within one body.
+///
+/// Plastic strain cannot be negative, so an extrapolated value below zero counts as zero. In an
+/// element cut by the elastic-plastic boundary this cannot overshoot at a corner: replacing the
+/// negative part of a linear field by zero at the far points only lowers the corner value.
+fn nodal_plastic_strain(elements: &[Vec<u32>], n: usize, stresses: &[ElementStress]) -> Result<Vec<f64>, WorkerError> {
+    let mut maps: Vec<(ElementKind, Extrapolation)> = Vec::new();
     let mut sum = vec![0.0; n];
     let mut count = vec![0usize; n];
     for (e, conn) in elements.iter().enumerate() {
         let Some(es) = u32::try_from(e + 1)
             .ok()
-            .and_then(|label| res.elements.binary_search_by_key(&label, |s| s.label).ok())
-            .and_then(|at| res.elements.get(at))
+            .and_then(|label| stresses.binary_search_by_key(&label, |s| s.label).ok())
+            .and_then(|at| stresses.get(at))
+            .filter(|es| !es.plastic_strain.is_empty())
         else {
             continue;
         };
-        let element_mean = mean(es.plastic_strain.iter().copied().filter(|v| v.is_finite()));
-        if !element_mean.is_finite() {
-            continue;
+        if !maps.iter().any(|(kind, _)| *kind == es.kind) {
+            let ty = element_type(es.kind).map_err(|e| WorkerError::Internal(e.to_string()))?;
+            maps.push((es.kind, extrapolation(ty, ty.full).map_err(|e| WorkerError::Internal(e.to_string()))?));
         }
-        for &node in conn {
+        let Some((_, map)) = maps.iter().find(|(kind, _)| *kind == es.kind) else { continue };
+        if es.plastic_strain.len() != map.points || es.plastic_strain.iter().any(|v| !v.is_finite()) {
+            return Err(WorkerError::Internal(format!("element {} has no usable plastic strain at its {} integration points", es.label, map.points)));
+        }
+        for (&node, weights) in conn.iter().zip(map.weights.chunks_exact(map.points)) {
             if let (Some(s), Some(c)) = (sum.get_mut(node as usize), count.get_mut(node as usize)) {
-                *s += element_mean;
+                *s += weights.iter().zip(&es.plastic_strain).map(|(w, v)| w * v).sum::<f64>().max(0.0);
                 *c += 1;
             }
         }
     }
-    sum.iter().zip(&count).map(|(s, &c)| if c > 0 { s / c as f64 } else { 0.0 }).collect()
-}
-
-/// The force each group's stabilization springs carry at the end (`k Σ u` over its nodes).
-fn stabilization_warnings(stabilized: &[Stabilized], res: &StaticResult, solver_idx: &BTreeMap<u32, usize>) -> Vec<String> {
-    let applied = vec3_norm(res.applied_total);
-    stabilized
-        .iter()
-        .map(|s| {
-            let mut force = [0.0; 3];
-            for label in &s.nodes {
-                if let Some(u) = solver_idx.get(label).and_then(|&i| res.displacement.get(i)) {
-                    for (acc, uk) in force.iter_mut().zip(u) {
-                        *acc += s.stiffness_per_node * uk;
-                    }
-                }
-            }
-            let f = vec3_norm(force);
-            let share = if applied > 0.0 { format!(" ({:.3}% of the applied load)", 100.0 * f / applied) } else { String::new() };
-            format!("The stabilizing springs of {} carry {f:.4e} N at the end{share}", s.label)
-        })
-        .collect()
+    Ok(sum.iter().zip(&count).map(|(s, &c)| if c > 0 { s / c as f64 } else { 0.0 }).collect())
 }
 
 // ---------------------------------------------------------------- oracles
@@ -1194,6 +1245,135 @@ mod tests {
         let back = WireSurfaceField::from_bytes(&bytes).expect("decode");
         assert_eq!(back, out.surface_field);
         assert_checks(&plastic_bar_oracle().expect("oracle"));
+        // A uniform bar has the same plastic strain at every node, and the summary agrees with it.
+        for v in final_node_field(&out.surface_field, FIELD_PLASTIC_STRAIN).expect("plastic strain") {
+            assert!((v / plastic_bar_strain() - 1.0).abs() < 1e-6, "{v}");
+        }
+        assert!((nl.max_plastic_strain / plastic_bar_strain() - 1.0).abs() < 1e-9, "{}", nl.max_plastic_strain);
+    }
+
+    /// Two Tet10 elements sharing a face: their nodes (corners, then mid-sides) and connectivity.
+    fn tet_pair() -> (Vec<[f64; 3]>, Vec<Vec<u32>>) {
+        let mut nodes = vec![[0.0, 0.0, 0.0], [1.2, 0.1, 0.0], [0.2, 0.9, 0.1], [0.1, 0.2, 1.1], [1.1, 1.0, 0.9]];
+        let mut mids: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        let elements = [[0u32, 1, 2, 3], [1, 4, 2, 3]]
+            .into_iter()
+            .map(|corners| {
+                let mut conn = corners.to_vec();
+                conn.resize(10, 0);
+                for edge in ElementKind::Tet10.edges() {
+                    let [a, b, m] = **edge else { panic!("a Tet10 edge has three nodes") };
+                    let (na, nb) = (corners[a], corners[b]);
+                    conn[m] = *mids.entry((na.min(nb), na.max(nb))).or_insert_with(|| {
+                        let (p, q) = (nodes[na as usize], nodes[nb as usize]);
+                        nodes.push(std::array::from_fn(|k| 0.5 * (p[k] + q[k])));
+                        nodes.len() as u32 - 1
+                    });
+                }
+                conn
+            })
+            .collect();
+        (nodes, elements)
+    }
+
+    /// The elements' plastic strain when `field` gives it at each integration point.
+    fn sampled(nodes: &[[f64; 3]], elements: &[Vec<u32>], field: &dyn Fn([f64; 3]) -> f64) -> Vec<ElementStress> {
+        let points = element_type(ElementKind::Tet10).expect("Tet10").full.points();
+        elements
+            .iter()
+            .zip(1..)
+            .map(|(conn, label)| ElementStress {
+                label,
+                kind: ElementKind::Tet10,
+                points: Vec::new(),
+                nodal: Vec::new(),
+                plastic_strain: points
+                    .iter()
+                    .map(|p| {
+                        let [x, y, z] = p.xi;
+                        let shares = [1.0 - x - y - z, x, y, z];
+                        field(std::array::from_fn(|k| conn.iter().zip(shares).map(|(&n, w)| w * nodes[n as usize][k]).sum()))
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_unloaded_part_still_counts_as_yielded() {
+        // Pulled past yield, then released to zero stress.
+        let mut job = plastic_bar_job();
+        job.loads.push(WireLoad::ForceOnFaces {
+            name: "Release".into(),
+            face_refs: Vec::new(),
+            face_names: vec!["X_MAX".into()],
+            force_n: [-BAR_FORCE, 0.0, 0.0],
+        });
+        if let WireAnalysisType::NonlinearStatic { preload_loads, .. } = &mut job.analysis {
+            *preload_loads = vec!["Pull".into()];
+        }
+        let s = solve(&job).expect("solve").summary;
+        assert!(s.max_von_mises_pa < 1.0, "{}", s.max_von_mises_pa);
+        // The bar had reached BAR_FORCE / A.
+        let expected = BAR_YIELD / (BAR_FORCE / 1e-4);
+        let factor = s.min_safety_factor.expect("safety factor");
+        assert!((factor / expected - 1.0).abs() < 1e-6, "{factor} against {expected}");
+        assert!(s.warnings.iter().any(|w| w.contains("has yielded")), "{:?}", s.warnings);
+        for round_off in ["equilibrium", "stress jump"] {
+            assert!(!s.warnings.iter().any(|w| w.contains(round_off)), "{:?}", s.warnings);
+        }
+    }
+
+    #[test]
+    fn a_linear_plastic_strain_is_recovered_exactly_at_the_nodes() {
+        let (nodes, elements) = tet_pair();
+        let linear = |p: [f64; 3]| 1e-3 + 2e-3 * p[0] - 5e-4 * p[1] + 3e-3 * p[2];
+        let stresses = sampled(&nodes, &elements, &linear);
+        let recovered = nodal_plastic_strain(&elements, nodes.len(), &stresses).expect("recovery");
+        for (p, v) in nodes.iter().zip(&recovered) {
+            assert!((v - linear(*p)).abs() < 1e-15, "{v} at {p:?}, not {}", linear(*p));
+        }
+        // The peak is at a node, above every integration point.
+        let peak = |values: &mut dyn Iterator<Item = f64>| values.fold(0.0, f64::max);
+        assert!(peak(&mut recovered.iter().copied()) > peak(&mut stresses.iter().flat_map(|s| s.plastic_strain.iter().copied())));
+        let uniform = sampled(&nodes, &elements, &|_| 2.5e-3);
+        for v in nodal_plastic_strain(&elements, nodes.len(), &uniform).expect("recovery") {
+            assert!((v - 2.5e-3).abs() < 1e-15, "{v}");
+        }
+    }
+
+    #[test]
+    fn recovered_plastic_strain_stays_zero_where_nothing_yielded() {
+        let (nodes, elements) = tet_pair();
+        let elastic = sampled(&nodes, &elements, &|_| 0.0);
+        assert!(nodal_plastic_strain(&elements, nodes.len(), &elastic).expect("recovery").iter().all(|v| *v == 0.0));
+        // Only the first element yields: nodes of the second alone stay at zero.
+        let mut mixed = sampled(&nodes, &elements, &|_| 1e-3);
+        mixed[1].plastic_strain.fill(0.0);
+        let recovered = nodal_plastic_strain(&elements, nodes.len(), &mixed).expect("recovery");
+        for n in elements[1].iter().filter(|n| !elements[0].contains(n)) {
+            assert_eq!(recovered[*n as usize], 0.0);
+        }
+        // An elastic material has no plastic strain at all.
+        mixed.iter_mut().for_each(|s| s.plastic_strain.clear());
+        assert!(nodal_plastic_strain(&elements, nodes.len(), &mixed).expect("recovery").iter().all(|v| *v == 0.0));
+        // Values that do not fit the element's integration points are refused.
+        mixed[0].plastic_strain = vec![1e-3; 3];
+        assert!(nodal_plastic_strain(&elements, nodes.len(), &mixed).is_err());
+    }
+
+    #[test]
+    fn an_element_cut_by_the_elastic_boundary_does_not_overshoot() {
+        let (nodes, elements) = tet_pair();
+        // max(0, linear), its zero moved through the elements.
+        for step in 0..=24 {
+            let start = f64::from(step) * 0.05;
+            let kinked = |p: [f64; 3]| (4e-3 * (p[2] - start)).max(0.0);
+            let recovered = nodal_plastic_strain(&elements, nodes.len(), &sampled(&nodes, &elements, &kinked)).expect("recovery");
+            for (p, v) in nodes.iter().zip(&recovered).take(5) {
+                assert!((0.0..=kinked(*p) + 1e-15).contains(v), "{v} at {p:?}, not up to {} (zero at {start})", kinked(*p));
+            }
+        }
     }
 
     #[test]
