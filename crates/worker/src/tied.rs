@@ -310,6 +310,150 @@ mod tests {
         assert_all(tied_vs_solid_oracle());
     }
 
+    // For ν = 0, u = (−κxz, 0, κx²/2) is an exact 3D solution, including at the clamp.
+    // Use structured Tet10 cells to hold the face diagonals fixed. Only copy geometry and
+    // connectivity from the cube benchmark. This exercises the same FieldCraft static solve
+    // as the worker with a linearly varying traction unavailable as a wire load.
+    #[test]
+    fn pure_bending_across_matching_and_nested_tet10_ties() -> Result<(), Box<dyn std::error::Error>> {
+        use fieldcraft_model::{
+            BoundaryCondition, Distribution, Elastic, ElementFace, ElementKind, Load, Material, Model, Procedure, Section, SectionKind, Set, Step,
+            Target, Tie,
+        };
+        use std::collections::BTreeMap;
+
+        let (length, h, young, curvature) = (0.1_f64, 0.01_f64, 200e9, 0.02);
+        let moment = young * curvature * h.powi(4) / 12.0;
+        let peak = young * curvature * h / 2.0;
+        let tip = curvature * length * length / 2.0;
+        for (case, divisions, main) in [("one piece", &[4][..], 0), ("matching", &[2, 2], 0), ("coarse main", &[2, 4], 0), ("fine main", &[2, 4], 1)]
+        {
+            let mut model = Model::default();
+            let mut joint = [Vec::new(), Vec::new()];
+            let mut forces = BTreeMap::<u32, f64>::new();
+            for (side, &n) in divisions.iter().enumerate() {
+                let cube = crate::build_tet10_cube_model(n)?;
+                let offset = model.nodes().len() as u32;
+                for (&label, node) in cube.nodes() {
+                    let [x, y, z] = node.xyz;
+                    model.set_node(offset + label, [length * (side as f64 + x) / divisions.len() as f64, h * (y - 0.5), h * (z - 0.5)])?;
+                }
+                for cell in cube.elements().values() {
+                    let element = model.elements().len() as u32 + 1;
+                    model.set_element(element, ElementKind::Tet10, cell.nodes.iter().map(|id| offset + id).collect())?;
+                    for (f, slots) in cell.kind.faces().iter().enumerate() {
+                        let on = |x| slots.iter().all(|&i| cube.nodes()[&cell.nodes[i]].xyz[0] == x);
+                        if divisions.len() == 2 && on(1.0 - side as f64) {
+                            joint[side].push(ElementFace { element, face: (f + 1) as u8 });
+                        }
+                        if side + 1 != divisions.len() || !on(1.0) {
+                            continue;
+                        }
+                        // Integrate N_i * t_x exactly on a straight Tri6 using barycentric
+                        // moments. t_x = −Eκz, so the end load has no transverse shear.
+                        let id = |i: usize| offset + cell.nodes[slots[i]];
+                        let t = |i| -young * curvature * model.nodes()[&id(i)].xyz[2];
+                        let area = 0.5 * (h / n as f64).powi(2);
+                        for i in 0..3 {
+                            let (a, b, c) = (t(i), t((i + 1) % 3), t((i + 2) % 3));
+                            *forces.entry(id(i)).or_default() += area * (2.0 * a - b - c) / 60.0;
+                            *forces.entry(id(i + 3)).or_default() += area * (2.0 * a + 2.0 * b + c) / 15.0;
+                        }
+                    }
+                }
+            }
+            if divisions.len() == 2 {
+                for (side, faces) in joint.into_iter().enumerate() {
+                    assert_eq!(faces.len(), 2 * divisions[side].pow(2));
+                    model.add_set(if main == side { "Main" } else { "Secondary" }, Set { faces, ..Set::default() })?;
+                }
+                model.add_tie("Bond", Tie { main: "Main".into(), secondary: "Secondary".into(), position_tolerance: None })?;
+            }
+            let elements = model.elements().keys().copied().collect();
+            let nodes = model.nodes().iter().filter_map(|(&id, p)| (p.xyz[0] == 0.0).then_some(id)).collect();
+            model.add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young, poisson: 0.0 }), ..Material::default() })?;
+            model.add_set("All", Set { elements, ..Set::default() })?;
+            model.add_set("Root", Set { nodes, ..Set::default() })?;
+            model.add_section(
+                "Solid",
+                Section {
+                    set: "All".into(),
+                    material: "Steel".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Default::default(),
+                    reference_point: None,
+                },
+            )?;
+            model.add_step(Step::new("Bend", Procedure::Static {}), None)?;
+            model.add_boundary_condition(
+                "Clamp",
+                BoundaryCondition::Displacement { target: Target::Set("Root".into()), values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
+            )?;
+            model.set_boundary_condition_active("Bend", "Clamp", true)?;
+            // Adjacent triangles can cancel exactly. FieldCraft rejects a zero force load.
+            forces.retain(|_, fx| *fx != 0.0);
+            let (mut my, mut mz) = (0.0, 0.0);
+            for (&id, &fx) in &forces {
+                let [_, y, z] = model.nodes()[&id].xyz;
+                my += z * fx;
+                mz -= y * fx;
+                let name = format!("End{id}");
+                model.add_set(&name, Set { nodes: vec![id], ..Set::default() })?;
+                model
+                    .add_load(&name, Load::Force { target: Target::Set(name.clone()), vector: [fx, 0.0, 0.0], distribution: Distribution::Total })?;
+                model.set_load_active("Bend", &name, true)?;
+            }
+            assert!(forces.values().sum::<f64>().abs() < 1e-12 * moment / h);
+            assert!((my + moment).abs() < 1e-12 * moment && mz.abs() < 1e-12 * moment);
+            let res = fieldcraft_parallel::with_threads(1, || crate::solve_static(&model, Some("Bend"), &crate::Limits::default()))?;
+            let (mut u_err, mut work, mut reaction) = (0.0_f64, 0.0, 0.0);
+            assert_eq!(res.nodes.len(), model.nodes().len());
+            for (i, id) in res.nodes.iter().enumerate() {
+                let [x, _, z] = model.nodes()[id].xyz;
+                let [ux, uy, uz] = res.displacement[i];
+                assert!(res.displacement[i].iter().all(|v| v.is_finite()), "{case}: displacement at node {id}");
+                u_err = u_err.max(crate::vec3_norm([ux + curvature * x * z, uy, uz - curvature * x * x / 2.0]) / tip);
+                work += forces.get(id).copied().unwrap_or_default() * ux;
+                reaction += z * res.reaction[i][0] - x * res.reaction[i][2];
+            }
+            let energy_err = (0.5 * work / (0.5 * moment * curvature * length) - 1.0).abs();
+            assert!(crate::vec3_norm(res.reaction_total) < 1e-8 * moment / h && (reaction / moment - 1.0).abs() < 1e-8, "{case}");
+
+            // Separate stress computed at integration points from extrapolation to nodes.
+            // Normalize every component by outer-fiber stress, including at the neutral axis.
+            let error = |mut s: [f64; 6], z: f64| {
+                s[0] += young * curvature * z;
+                assert!(s.iter().all(|v| v.is_finite()), "{case}: stress at z={z}");
+                s.into_iter().map(f64::abs).fold(0.0, f64::max) / peak
+            };
+            let (mut gauss, mut joint_err, mut bulk_err) = (0.0_f64, 0.0_f64, 0.0_f64);
+            assert_eq!(res.elements.len(), model.elements().len());
+            for es in &res.elements {
+                assert_eq!((es.points.len(), es.nodal.len()), (4, 10));
+                for p in &es.points {
+                    gauss = gauss.max(error(p.stress, p.xyz[2]));
+                }
+                for (&id, &s) in model.elements()[&es.label].nodes.iter().zip(&es.nodal) {
+                    let [x, _, z] = model.nodes()[&id].xyz;
+                    let worst = if x == length / 2.0 { &mut joint_err } else { &mut bulk_err };
+                    *worst = worst.max(error(s, z));
+                }
+            }
+            let stress = gauss.max(joint_err).max(bulk_err);
+            let verdict = if stress < 0.01 { "PASS" } else { "UNQUALIFIED" };
+            println!(
+                "Pure bending {case}: u={u_err:e}, U={energy_err:e}, integration={gauss:e}, joint={joint_err:e}, off joint={bulk_err:e}, stress {verdict}"
+            );
+            // Only the fine-main case must project onto a coarser secondary trace space.
+            if main == 0 {
+                assert!(u_err < 1e-8 && energy_err < 1e-8 && stress < 1e-8, "{case}");
+            } else {
+                assert!(u_err < 0.01 && energy_err < 0.01, "{case}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn bimetallic_stresses_are_not_averaged_across_bodies() {
         assert_all(bimetallic_oracle());

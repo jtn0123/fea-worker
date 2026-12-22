@@ -63,6 +63,34 @@ The self-test gates compare results with closed-form answers: axial bar, Lamé c
 buckling, cantilever modes, Miles' equation, energy balance in drop tests, duct pressure drop and
 more. Every gate must pass in CI.
 
+### Bonded interface checks
+
+Run both tests from the worker root and inspect the diagnostics even when both pass.
+
+```bash
+cargo test --release --locked --bin fea-worker -- \
+  mortar_tie_transfers_uniform_and_bending_tractions \
+  pure_bending_across_matching_and_nested_tet10_ties --nocapture --test-threads=1
+```
+
+**Load transfer.** For each tie direction, compare the worker's transposed mortar weights
+applied to secondary forces with directly integrated main-face forces on flat Tet10 faces.
+Uniform tension gives 1 N. Linear traction gives zero force and a 1.6 N·m bending moment.
+Require linear displacement reproduction and force and moment balance within relative
+10⁻⁹. The nodal L1 residual relative to the direct force vector must also be below 10⁻⁹ for
+uniform traction and for the mirrored matching control. Under bending on nonmatching
+meshes, inspect this residual separately. Balanced moments alone cannot verify local loads.
+
+**Pure bending.** The FieldCraft static solve uses a clamped, homogeneous beam with zero
+Poisson ratio and exactly integrated end traction −Eκz. The exact displacement is
+(−κxz, 0, κx²/2) and the only nonzero stress component is σₓₓ = −Eκz. The one-piece,
+matching and nested coarse-main controls require relative errors below 10⁻⁸ in displacement,
+energy and stress. With the fine face as main, displacement and energy errors must stay
+below 1%. A stress error of 1% or more leaves stress `UNQUALIFIED`. Compare integration
+points and extrapolated element nodes against the exact field, scaled by outer-fibre stress.
+The worker's surface stress jump measures disagreement between adjacent elements and
+cannot establish the error against that field.
+
 ## Ground rules
 
 - Clean-room only: no GPL, LGPL or AGPL code, and no output of GPL tools used as test oracles.

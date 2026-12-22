@@ -987,6 +987,133 @@ mod tests {
         (merged.mesh, f0, f1)
     }
 
+    // Match the 40 mm flexible support and 160 mm beam in the CAD bending check.
+    // For a matching control reflect the support, retaining distinct node labels.
+    fn flexure_patch(sizes: [f64; 2], matching: bool) -> QualityMesh {
+        let mesh = |length_mm, offset, h| {
+            let mut job = crate::axial_bar_job();
+            job.geometry = crate::translate_geometry(crate::build_box_geometry_mm(length_mm, 10.0, 6.0), [offset, 0.0, 0.0]);
+            job.mesh = crate::oracles::mesh(h);
+            crate::tests::mesh_only(&job)
+        };
+        let support = mesh(40.0, 0.0, sizes[0]);
+        let beam = if matching {
+            let mut copy = support.clone();
+            for p in &mut copy.points {
+                p[0] = 0.080 - p[0];
+            }
+            // Restore positive orientation by exchanging corners 0 and 1 and their incident midsides.
+            for tet in &mut copy.elements {
+                tet.swap(0, 1);
+                tet.swap(5, 6);
+                tet.swap(7, 8);
+            }
+            for b in &mut copy.boundary {
+                b.opposite = [1, 0, 2, 3][usize::from(b.opposite)];
+                if b.face < 2 {
+                    b.face = 1 - b.face; // X_MIN and X_MAX
+                }
+            }
+            copy
+        } else {
+            mesh(160.0, 0.040, sizes[1])
+        };
+        merge_meshes(vec![support, beam], &[0, 6, 12]).unwrap().mesh
+    }
+
+    // Integrate N_i t on each straight Tri6 analytically using barycentric monomials.
+    // Uniform t gives 1 N. Linear t = M (z - h/2) / I gives zero force and M = 10 N × 160 mm.
+    fn patch_forces(mesh: &QualityMesh, faces: &[ElementFace], bending: bool) -> BTreeMap<u32, f64> {
+        let mut forces = BTreeMap::new();
+        for face in faces {
+            let tet = &mesh.elements[face.element as usize - 1];
+            let slots = mesh.kind.faces()[usize::from(face.face) - 1];
+            assert_eq!(slots.len(), 6);
+            let nodes = std::array::from_fn::<_, 6, _>(|i| tet[slots[i]]);
+            let p = nodes.map(|n| mesh.points[n as usize]);
+            let area = 0.5 * ((p[1][1] - p[0][1]) * (p[2][2] - p[0][2]) - (p[2][1] - p[0][1]) * (p[1][2] - p[0][2])).abs();
+            let t = [0, 1, 2].map(|i| if bending { 1.6 * (p[i][2] - 0.003) / 1.8e-10 } else { 1.0 / 6e-5 });
+            for i in 0..3 {
+                let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                for (mid, (a, b)) in p[i + 3].into_iter().zip(p[i].into_iter().zip(p[j])) {
+                    assert!((mid - 0.5 * (a + b)).abs() < 1e-12);
+                }
+                *forces.entry(nodes[i] + 1).or_default() += area * (2.0 * t[i] - t[j] - t[k]) / 60.0;
+                *forces.entry(nodes[i + 3] + 1).or_default() += area * (2.0 * t[i] + 2.0 * t[j] + t[k]) / 15.0;
+            }
+        }
+        forces
+    }
+
+    #[test]
+    fn mortar_tie_transfers_uniform_and_bending_tractions() {
+        // Algebraic checks on the worker's mortar analysis, before solving or recovering stresses.
+        // Allow for roundoff and the 1e-12 coefficient cutoff when accumulating many rows.
+        const TOL: f64 = 1e-9;
+        for (sizes, matching) in [([0.004, 0.004], true), ([0.004, 0.005], false), ([0.0025, 0.0035], false)] {
+            let mesh = flexure_patch(sizes, matching);
+            let sides = [face_group(&mesh, 1), face_group(&mesh, 6)]; // support X_MAX, beam X_MIN
+            // Compare coordinates grouped by triangle, ignoring body labels and winding.
+            // Equal counts alone miss distinct diagonals. Round to a picometre for reflection.
+            let triangles = sides.each_ref().map(|(faces, _)| {
+                let mut patch = Vec::new();
+                for face in faces {
+                    let tet = &mesh.elements[face.element as usize - 1];
+                    let slots = mesh.kind.faces()[usize::from(face.face) - 1];
+                    let mut xyz = std::array::from_fn::<_, 6, _>(|i| mesh.points[tet[slots[i]] as usize].map(|x| (x * 1e12).round() as i64));
+                    xyz.sort_unstable();
+                    patch.push(xyz);
+                }
+                patch.sort_unstable();
+                patch
+            });
+            eprintln!("mortar sizes={sizes:?}, nodes={:?}", sides.each_ref().map(|s| s.1.len()));
+            assert_eq!(triangles[0] == triangles[1], matching, "sizes={sizes:?}");
+            for main in 0..2 {
+                let (mf, mn) = &sides[main];
+                let (sf, sn) = &sides[1 - main];
+                let tie = analyze_mortar_tie(&mesh, mf, sf, sn, None);
+                assert!(tie.preserves_linear() && !tie.has_structural_gap());
+                assert!(tie.max_tangential_err_rel < TOL && (tie.coverage_ratio - 1.0).abs() < TOL);
+                let point = |label: u32| mesh.points[label as usize - 1];
+                for bending in [false, true] {
+                    let direct = patch_forces(&mesh, mf, bending);
+                    let secondary = patch_forces(&mesh, sf, bending);
+                    // u_s = W u_m implies f_m = Wᵀ f_s by virtual work.
+                    let mut transferred: BTreeMap<u32, f64> = mn.iter().map(|&n| (n, 0.0)).collect();
+                    for (&s, &f) in &secondary {
+                        let row = &tie.expanded_weights[&s];
+                        assert!((row.iter().map(|&(_, w)| w).sum::<f64>() - 1.0).abs() < TOL);
+                        for &(m, w) in row {
+                            *transferred.get_mut(&m).unwrap() += w * f;
+                        }
+                    }
+                    let residual = |n: u32| transferred[&n] - direct[&n];
+                    let scale = direct.values().map(|f| f.abs()).sum::<f64>();
+                    let l1 = mn.iter().map(|&n| residual(n).abs()).sum::<f64>() / scale;
+                    let df = mn.iter().map(|&n| residual(n)).sum::<f64>();
+                    let dm = mn.iter().map(|&n| (point(n)[2] - 0.003) * residual(n)).sum::<f64>();
+                    let case = format!("matching={matching}, sizes={sizes:?}, main={main}, bending={bending}");
+                    eprintln!("mortar {case}: ΔFx={df:e} N, ΔMy={dm:e} Nm, relative nodal L1={l1:e}");
+                    let (force, moment) = if bending { (0.0, 1.6) } else { (1.0, 0.0) };
+                    for forces in [&direct, &secondary, &transferred] {
+                        let fx = forces.values().sum::<f64>();
+                        let my = forces.iter().map(|(&n, f)| (point(n)[2] - 0.003) * f).sum::<f64>();
+                        let mz = forces.iter().map(|(&n, f)| (0.005 - point(n)[1]) * f).sum::<f64>();
+                        assert!((fx - force).abs() < TOL * scale, "{case}: Fx={fx}");
+                        assert!((my - moment).abs() < TOL * scale * 0.003 && mz.abs() < TOL * scale * 0.005, "{case}: My={my}, Mz={mz}");
+                    }
+                    // Reproducing rotations guarantees the moment, not every nodal force under a
+                    // traction gradient on different meshes. Report that residual independently.
+                    assert!(l1.is_finite());
+                    if matching || !bending {
+                        assert!(l1 < TOL, "{case}: relative nodal L1={l1}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn mortar_tie_analysis_distinguishes_clean_overhang_mutual_and_gap() {
         // 1. Coincident non-matching faces (4 mm / 5 mm): both directions preserve linear fields.

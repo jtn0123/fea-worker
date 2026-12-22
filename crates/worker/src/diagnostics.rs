@@ -8,7 +8,7 @@ use fieldcraft_mesh::quality::{Metric, element_quality};
 use fieldcraft_mesh::tet::QualityMesh;
 use fieldcraft_model::ElementKind;
 use fieldcraft_solver::ElementStress;
-use fx_sim_wire::{WireMeshQuality, WireStressJumpStats, WireSurfaceField};
+use fx_sim_wire::{WireJob, WireMeshQuality, WireStressJumpStats, WireSurfaceField};
 
 /// Upper bounds of the first four scaled-Jacobian bins; the fifth holds everything at or above
 /// the last bound.
@@ -121,7 +121,7 @@ pub fn stress_jump(field: &WireSurfaceField, elements: &[ElementStress]) -> Opti
 }
 
 /// The warning for a large relative stress jump, if `stats` has one.
-pub fn stress_jump_warning(stats: &WireStressJumpStats) -> Option<String> {
+pub fn stress_jump_warning(stats: &WireStressJumpStats, job: &WireJob) -> Option<String> {
     if stats.max_jump_rel.is_nan() || stats.max_jump_rel <= STRESS_JUMP_WARN_REL {
         return None;
     }
@@ -132,10 +132,33 @@ pub fn stress_jump_warning(stats: &WireStressJumpStats) -> Option<String> {
         let names: Vec<String> = stats.max_jump_faces.iter().map(|f| format!("'{f}'")).collect();
         format!("face {}", names.join(", "))
     };
-    Some(format!(
+    let mut warning = format!(
         "Large element-to-element stress jump ({:.1}% of peak) near {near} — refine the mesh or check for a sharp-corner singularity",
         stats.max_jump_rel * 100.0
-    ))
+    );
+    // Match the surface's qualified names. Copies of a part can share every local face name.
+    let at_tie = job.ties.iter().flat_map(|tie| tie.main.iter().chain(&tie.secondary)).any(|r| {
+        if job.bodies.len() <= 1 {
+            return r.body == 0 && stats.max_jump_faces.contains(&r.face);
+        }
+        let Some(body) = job.bodies.get(r.body as usize) else { return false };
+        let label = crate::assembly::qualified_name(&body.id, &r.face);
+        // Body IDs and local names may both contain "::". Only trust an unambiguous label.
+        stats.max_jump_faces.contains(&label)
+            && !job.bodies.iter().any(|other| {
+                other.id != body.id
+                    && label
+                        .strip_prefix(&other.id)
+                        .and_then(|s| s.strip_prefix("::"))
+                        .is_some_and(|name| other.geometry.faces.iter().any(|face| face.persistent_name == name))
+            })
+    });
+    if at_tie {
+        warning.push_str(
+            ". Local stress at a bonded joint can depend on which side is main. Refine both meshes and, for fully overlapping faces, compare both tie directions before relying on local stress.",
+        );
+    }
+    Some(warning)
 }
 
 #[cfg(test)]

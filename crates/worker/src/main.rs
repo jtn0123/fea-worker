@@ -2282,7 +2282,7 @@ fn static_results(
     // "Can I trust this number?": mesh shape quality and element-to-element stress jumps.
     let mesh_quality = diagnostics::mesh_quality(qmesh);
     let stress_jump = diagnostics::stress_jump(&surface_field, &res.elements);
-    if let Some(warning) = stress_jump.as_ref().and_then(diagnostics::stress_jump_warning) {
+    if let Some(warning) = stress_jump.as_ref().and_then(|stats| diagnostics::stress_jump_warning(stats, job)) {
         warnings.push(warning);
     }
 
@@ -4298,6 +4298,7 @@ mod tests {
 
     #[test]
     fn stress_jump_warning_names_the_faces_or_the_point() {
+        let job = oracles::cantilever_job();
         let mut stats = fx_sim_wire::WireStressJumpStats {
             max_jump_pa: 4e6,
             max_jump_rel: 0.4,
@@ -4306,15 +4307,64 @@ mod tests {
             max_jump_faces: vec!["X_MIN".into(), "Y_MAX".into()],
             max_unaveraged_von_mises_pa: 12e6,
         };
-        let w = diagnostics::stress_jump_warning(&stats).expect("warns");
+        let w = diagnostics::stress_jump_warning(&stats, &job).expect("warns");
         assert!(w.contains("40.0% of peak") && w.contains("'X_MIN', 'Y_MAX'"), "{w}");
         stats.max_jump_faces.clear();
-        let w = diagnostics::stress_jump_warning(&stats).expect("warns");
+        let w = diagnostics::stress_jump_warning(&stats, &job).expect("warns");
         assert!(w.contains("(0.000, 10.000, 2.000) mm"), "{w}");
         stats.max_jump_rel = 0.35;
-        assert_eq!(diagnostics::stress_jump_warning(&stats), None);
+        assert_eq!(diagnostics::stress_jump_warning(&stats, &job), None);
         stats.max_jump_rel = f64::NAN;
-        assert_eq!(diagnostics::stress_jump_warning(&stats), None);
+        assert_eq!(diagnostics::stress_jump_warning(&stats, &job), None);
+    }
+
+    #[test]
+    fn stress_jump_warning_recognizes_either_side_of_the_bond_by_body_and_face() {
+        let mut job = tied::composite_bar_job();
+        let mut stats = fx_sim_wire::WireStressJumpStats {
+            max_jump_pa: 4e6,
+            max_jump_rel: 0.4,
+            rms_jump_rel: 0.05,
+            max_jump_pos_m: [0.05, 0.01, 0.002],
+            max_jump_faces: Vec::new(),
+            max_unaveraged_von_mises_pa: 12e6,
+        };
+        for face in ["Aluminium::X_MIN", "Steel::X_MAX"] {
+            stats.max_jump_faces = vec!["Steel::Y_MAX".into(), face.into()];
+            let warning = diagnostics::stress_jump_warning(&stats, &job).unwrap();
+            assert!(warning.contains("compare both tie directions"), "{warning}");
+        }
+        stats.max_jump_rel = 0.3;
+        assert_eq!(diagnostics::stress_jump_warning(&stats, &job), None);
+        stats.max_jump_rel = 0.4;
+        stats.max_jump_faces = vec!["Steel::X_MIN".into(), "Aluminium::X_MAX".into()];
+        let generic = diagnostics::stress_jump_warning(&stats, &job).unwrap();
+        assert!(generic.ends_with("check for a sharp-corner singularity"), "{generic}");
+        job.ties.clear();
+        stats.max_jump_faces = vec!["Steel::X_MAX".into()];
+        let generic = diagnostics::stress_jump_warning(&stats, &job).unwrap();
+        assert!(generic.ends_with("check for a sharp-corner singularity"), "{generic}");
+    }
+
+    #[test]
+    fn stress_jump_warning_skips_an_ambiguous_bond_label() {
+        let mut job = tied::composite_bar_job();
+        job.bodies[0].id = "A".into();
+        job.bodies[1].id = "A::B".into();
+        let stats = fx_sim_wire::WireStressJumpStats {
+            max_jump_pa: 4e6,
+            max_jump_rel: 0.4,
+            rms_jump_rel: 0.05,
+            max_jump_pos_m: [0.05, 0.01, 0.002],
+            max_jump_faces: vec!["A::B::X_MIN".into()],
+            max_unaveraged_von_mises_pa: 12e6,
+        };
+        let warning = diagnostics::stress_jump_warning(&stats, &job).unwrap();
+        assert!(warning.contains("compare both tie directions"), "{warning}");
+        let other = job.bodies[0].geometry.faces.iter_mut().find(|f| f.persistent_name == "Y_MAX").unwrap();
+        other.persistent_name = "B::X_MIN".into();
+        let generic = diagnostics::stress_jump_warning(&stats, &job).unwrap();
+        assert!(generic.ends_with("check for a sharp-corner singularity"), "{generic}");
     }
 
     /// The text of one named `DataArray` (or the `Points` array), split into numbers.
