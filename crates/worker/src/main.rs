@@ -1235,7 +1235,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
     }
 
     // Collect ties.
-    let mut collected_ties: Vec<(usize, &fx_sim_wire::WireTie, BoundGroup, BoundGroup)> = Vec::with_capacity(job.ties.len());
+    let mut collected_ties: Vec<BoundTie<'_>> = Vec::with_capacity(job.ties.len());
     for (idx, tie) in job.ties.iter().enumerate() {
         let name = tie.name.as_str();
         let main = collect(name, &tie.main, &mut warnings)?;
@@ -1243,20 +1243,16 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         collected_ties.push((idx, tie, main, secondary));
     }
 
-    let is_thermal =
-        matches!(job.analysis, WireAnalysisType::Thermal | WireAnalysisType::ThermalStress { .. } | WireAnalysisType::TransientThermal { .. });
-    let is_structural = job.analysis.uses_structural();
-
     // B3: Validate all prescribed-temperature conflicts on shared nodes before any tie orientation
     // choice or redundant-node deduplication, regardless of tie direction or constraint order.
-    let prescribed_temps = if is_thermal { collect_prescribed_temperatures(&collected_constraints)? } else { BTreeMap::new() };
+    let prescribed_temps = if job.analysis.uses_thermal() { collect_prescribed_temperatures(&collected_constraints)? } else { BTreeMap::new() };
 
     // B6 / B8 / B10: Analyze bonded ties, prefer the orientation that preserves linear conduction
     // and moment equilibrium (and avoids over-constrained secondary thermal faces), refuse
     // unsupported partial overhangs or structural gaps, and resolve compatible prescribed
     // temperatures across ties using curved sub-facets and exact mortar weights.
     let tie_mortar_weights = if !collected_ties.is_empty() {
-        resolve_ties_and_thermal_bcs(&qmesh, is_thermal, is_structural, &prescribed_temps, &mut collected_constraints, &mut collected_ties)?
+        resolve_ties_and_thermal_bcs(&qmesh, job, &prescribed_temps, &mut collected_constraints, &mut collected_ties, &mut warnings)?
     } else {
         BTreeMap::new()
     };
@@ -1588,6 +1584,23 @@ fn count_unmatched_prescribed_secondary(
     unmatched
 }
 
+type BoundTie<'a> = (usize, &'a fx_sim_wire::WireTie, BoundGroup, BoundGroup);
+
+/// Reversing a nested tie changes which nodes FieldCraft eliminates. Keep the selected
+/// order if either side interacts with a support, another tie or a coupled load.
+/// Fatigue postprocessing leaves the underlying linear static solve eligible.
+fn isolated_static_tie(job: &WireJob, constraints: &[(usize, &WireConstraint, BoundGroup)], ties: &[BoundTie<'_>], index: usize) -> bool {
+    let Some((_, tie, main, secondary)) = ties.get(index) else { return false };
+    let ([a], [b]) = (tie.main.as_slice(), tie.secondary.as_slice()) else { return false };
+    let separate = |group: &BoundGroup| main.nodes.is_disjoint(&group.nodes) && secondary.nodes.is_disjoint(&group.nodes);
+    job.analysis.is_static()
+        && job.contacts.is_empty()
+        && !job.loads.iter().any(|l| matches!(l, WireLoad::RemoteLoad { .. }))
+        && a.body != b.body
+        && constraints.iter().all(|(_, _, group)| separate(group))
+        && ties.iter().enumerate().all(|(j, (_, _, m, s))| j == index || (separate(m) && separate(s)))
+}
+
 /// B6 / B8 / B10: Analyze every bonded tie in both orientations, choose the orientation that
 /// preserves linear fields and avoids over-constrained prescribed secondary faces, refuse
 /// unsupported partial overhangs or structural gaps that cannot conserve, and resolve compatible
@@ -1595,12 +1608,14 @@ fn count_unmatched_prescribed_secondary(
 /// secondary node for downstream diagnostics (transient theta heat accounting).
 fn resolve_ties_and_thermal_bcs(
     qmesh: &QualityMesh,
-    is_thermal: bool,
-    is_structural: bool,
+    job: &WireJob,
     prescribed: &BTreeMap<u32, (f64, String)>,
     constraints: &mut [(usize, &WireConstraint, BoundGroup)],
-    ties: &mut [(usize, &fx_sim_wire::WireTie, BoundGroup, BoundGroup)],
+    ties: &mut [BoundTie<'_>],
+    warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<u32, Vec<(u32, f64)>>, WorkerError> {
+    let is_thermal = job.analysis.uses_thermal();
+    let is_structural = job.analysis.uses_structural();
     // Nodes carrying a nonzero mechanical prescribed displacement (avoid moving these onto a
     // tie's secondary side when choosing between two otherwise clean orientations).
     let mut nonzero_disp_nodes: BTreeSet<u32> = BTreeSet::new();
@@ -1675,6 +1690,20 @@ fn resolve_ties_and_thermal_bcs(
                 (true, rev)
             }
             (true, false) => (false, fwd),
+            // A coarse Tri6 displacement restricts exactly to each of its subdivisions.
+            // With the fine side as main, projection onto the coarse mesh can instead
+            // distort the linear traction of pure bending even at perfect moment balance.
+            (true, true)
+                if rev.secondary_refines_main
+                    && !fwd.secondary_refines_main
+                    && [&fwd, &rev].iter().all(|m| (m.coverage_ratio - 1.0).abs() <= 1e-9 && !m.has_structural_gap())
+                    && isolated_static_tie(job, constraints, ties, i) =>
+            {
+                warnings.push(format!(
+                    "Tie '{tie_name}' uses the finer mesh as secondary to preserve displacement across the joint. The solver reversed the roles of the two bonded faces without changing their selection."
+                ));
+                (true, rev)
+            }
             (true, true) => {
                 // Both orientations preserve linear fields. For thermal studies, prefer putting a
                 // face with unmatched prescribed temperatures on the main side so secondary nodes
@@ -1741,7 +1770,7 @@ fn resolve_thermal_tie_bcs(
     qmesh: &QualityMesh,
     prescribed: &BTreeMap<u32, (f64, String)>,
     constraints: &mut [(usize, &WireConstraint, BoundGroup)],
-    ties: &[(usize, &fx_sim_wire::WireTie, BoundGroup, BoundGroup)],
+    ties: &[BoundTie<'_>],
     mortars: &[assembly::MortarTieAnalysis],
 ) -> Result<(), WorkerError> {
     let mut redundant: BTreeSet<u32> = BTreeSet::new();
@@ -4294,6 +4323,60 @@ mod tests {
         // The warning appears exactly when the relative jump is large.
         let warned = summary.warnings.iter().any(|w| w.contains("element-to-element stress jump"));
         assert_eq!(warned, jump.max_jump_rel > diagnostics::STRESS_JUMP_WARN_REL, "{:?}", summary.warnings);
+    }
+
+    #[test]
+    fn nested_tie_role_changes_require_an_isolated_static_interface() {
+        let mut job = tied::composite_bar_job();
+        let group = |node| BoundGroup { nodes: BTreeSet::from([node]), ..BoundGroup::default() };
+        let tie = job.ties[0].clone();
+        let interface = || (0, &tie, group(1), group(2));
+        let clamp = |node| (0, &job.constraints[0], group(node));
+        let eligible = |job: &WireJob| isolated_static_tie(job, &[clamp(3)], &[interface()], 0);
+        assert!(eligible(&job));
+        for node in [1, 2] {
+            assert!(!isolated_static_tie(&job, &[clamp(node)], &[interface()], 0));
+            for (m, s) in [(node, 4), (4, node)] {
+                assert!(!isolated_static_tie(&job, &[], &[interface(), (1, &tie, group(m), group(s))], 0));
+            }
+        }
+        let mut multi = tie.clone();
+        multi.main.push(tied::face(1, "Y_MIN"));
+        assert!(!isolated_static_tie(&job, &[], &[(0, &multi, group(1), group(2))], 0));
+        let mut multi_secondary = tie.clone();
+        multi_secondary.secondary.push(tied::face(0, "Y_MIN"));
+        assert!(!isolated_static_tie(&job, &[], &[(0, &multi_secondary, group(1), group(2))], 0));
+        let mut same_body = tie.clone();
+        same_body.secondary[0].body = same_body.main[0].body;
+        assert!(!isolated_static_tie(&job, &[], &[(0, &same_body, group(1), group(2))], 0));
+        for analysis in [
+            WireAnalysisType::Thermal,
+            WireAnalysisType::ThermalStress { reference_temp_c: 20.0 },
+            WireAnalysisType::Modal { modes: 3, min_hz: None, max_hz: None },
+            nonlinear::large_deflection_job(true).analysis,
+        ] {
+            job.analysis = analysis;
+            assert!(!eligible(&job));
+        }
+        job.analysis = WireAnalysisType::Static;
+        job.contacts.push(fx_sim_wire::WireContact {
+            name: "Contact".into(),
+            main: tie.main.clone(),
+            secondary: tie.secondary.clone(),
+            friction: 0.0,
+            penalty_scale: None,
+        });
+        assert!(!eligible(&job));
+        job.contacts.clear();
+        job.loads.push(WireLoad::RemoteLoad {
+            name: "Moment".into(),
+            face_names: Vec::new(),
+            face_refs: tie.main.clone(),
+            point_m: None,
+            force_n: [0.0; 3],
+            moment_n_m: [1.0, 0.0, 0.0],
+        });
+        assert!(!eligible(&job));
     }
 
     #[test]

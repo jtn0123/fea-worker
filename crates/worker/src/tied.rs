@@ -310,6 +310,90 @@ mod tests {
         assert_all(tied_vs_solid_oracle());
     }
 
+    // Feed the structured mesh to the same tie resolver as prepare_model. Labels in the
+    // solver are one-based, while QualityMesh indices start at zero.
+    fn resolve_bending_tie(
+        model: &fieldcraft_model::Model,
+        joint: &[Vec<fieldcraft_model::ElementFace>; 2],
+        main: usize,
+    ) -> Result<[Vec<fieldcraft_model::ElementFace>; 2], WorkerError> {
+        use crate::BoundGroup;
+        use fieldcraft_mesh::tet::QualityMesh;
+
+        assert!(model.nodes().keys().copied().eq(1..=model.nodes().len() as u32));
+        assert!(model.elements().keys().copied().eq(1..=model.elements().len() as u32));
+        let mesh = QualityMesh {
+            points: model.nodes().values().map(|node| node.xyz).collect(),
+            elements: model.elements().values().map(|cell| cell.nodes.iter().map(|n| n - 1).collect()).collect(),
+            kind: fieldcraft_model::ElementKind::Tet10,
+            boundary: Vec::new(),
+            report: Default::default(),
+        };
+        let bind = |faces| {
+            let mut group = BoundGroup { faces, ..Default::default() };
+            for f in &group.faces {
+                let cell = &model.elements()[&f.element];
+                for &i in cell.kind.faces()[usize::from(f.face) - 1] {
+                    group.nodes.insert(cell.nodes[i]);
+                }
+            }
+            group
+        };
+        let group = |side: usize| bind(joint[side].clone());
+        if main == 1 {
+            // Rotate the plane normal off all three axes, then translate the pair.
+            let mut rotated = mesh.clone();
+            for p in &mut rotated.points {
+                let [x, y, z] = *p;
+                *p = [0.125 + (x + 2.0 * y + 2.0 * z) / 3.0, -0.25 + (2.0 * x + y - 2.0 * z) / 3.0, 0.375 + (-2.0 * x + 2.0 * y - z) / 3.0];
+            }
+            let nested =
+                |fine: BoundGroup| crate::assembly::analyze_mortar_tie(&rotated, &joint[0], &fine.faces, &fine.nodes, None).secondary_refines_main;
+            assert!(nested(group(1)));
+            assert!(!nested(bind(joint[1][1..].to_vec())));
+            let mut duplicate = joint[1].clone();
+            duplicate.push(duplicate[0]);
+            assert!(!nested(bind(duplicate)));
+        }
+        // Only the support and tie definitions are needed here. The solver receives
+        // consistent end tractions separately below.
+        let mut job = tied_cantilever_job();
+        job.loads.clear();
+        let refs = [face(0, "X_MAX"), face(1, "X_MIN")];
+        job.ties[0] = tie("Bond", refs[main].clone(), refs[1 - main].clone());
+        let resolve = |blocked: Option<usize>| -> Result<_, WorkerError> {
+            let mut ties = [(0, &job.ties[0], group(main), group(1 - main))];
+            let nodes = model.nodes().iter().filter_map(|(&id, p)| (p.xyz[0] == 0.0).then_some(id)).collect();
+            let mut constraints = vec![(0, &job.constraints[0], BoundGroup { nodes, ..Default::default() })];
+            let fixed;
+            if let Some(side) = blocked {
+                fixed = fixed_refs("Interface support", vec![refs[side].clone()]);
+                constraints.push((1, &fixed, group(side)));
+            }
+            let mut warnings = Vec::new();
+            let weights = crate::resolve_ties_and_thermal_bcs(&mesh, &job, &Default::default(), &mut constraints, &mut ties, &mut warnings)?;
+            let [(_, _, a, b)] = ties;
+            assert!(weights.keys().eq(b.nodes.iter()));
+            let swap = main == 1 && blocked.is_none();
+            if swap {
+                assert_eq!(warnings.len(), 1);
+                assert!(warnings[0].contains("finer mesh as secondary"), "{warnings:?}");
+            } else {
+                assert!(warnings.is_empty(), "{warnings:?}");
+            }
+            let chosen = if swap { 1 - main } else { main };
+            assert_eq!(a.faces, joint[chosen]);
+            assert_eq!(b.faces, joint[1 - chosen]);
+            Ok([a.faces, b.faces])
+        };
+        if main == 1 {
+            // A support on either side must prevent reversal.
+            resolve(Some(0))?;
+            resolve(Some(1))?;
+        }
+        resolve(None)
+    }
+
     // For ν = 0, u = (−κxz, 0, κx²/2) is an exact 3D solution, including at the clamp.
     // Use structured Tet10 cells to hold the face diagonals fixed. Only copy geometry and
     // connectivity from the cube benchmark. This exercises the same FieldCraft static solve
@@ -326,8 +410,14 @@ mod tests {
         let moment = young * curvature * h.powi(4) / 12.0;
         let peak = young * curvature * h / 2.0;
         let tip = curvature * length * length / 2.0;
-        for (case, divisions, main) in [("one piece", &[4][..], 0), ("matching", &[2, 2], 0), ("coarse main", &[2, 4], 0), ("fine main", &[2, 4], 1)]
-        {
+        for (case, divisions, main, worker) in [
+            ("one piece", &[4][..], 0, false),
+            ("matching", &[2, 2], 0, false),
+            ("coarse main", &[2, 4], 0, false),
+            ("fine main", &[2, 4], 1, false),
+            ("worker coarse main requested", &[2, 4], 0, true),
+            ("worker fine main requested", &[2, 4], 1, true),
+        ] {
             let mut model = Model::default();
             let mut joint = [Vec::new(), Vec::new()];
             let mut forces = BTreeMap::<u32, f64>::new();
@@ -363,9 +453,16 @@ mod tests {
                 }
             }
             if divisions.len() == 2 {
-                for (side, faces) in joint.into_iter().enumerate() {
+                for (side, faces) in joint.iter().enumerate() {
                     assert_eq!(faces.len(), 2 * divisions[side].pow(2));
-                    model.add_set(if main == side { "Main" } else { "Secondary" }, Set { faces, ..Set::default() })?;
+                }
+                if worker {
+                    joint = resolve_bending_tie(&model, &joint, main)?;
+                } else {
+                    joint.swap(0, main);
+                }
+                for (name, faces) in ["Main", "Secondary"].into_iter().zip(joint) {
+                    model.add_set(name, Set { faces, ..Set::default() })?;
                 }
                 model.add_tie("Bond", Tie { main: "Main".into(), secondary: "Secondary".into(), position_tolerance: None })?;
             }
@@ -444,8 +541,8 @@ mod tests {
             println!(
                 "Pure bending {case}: u={u_err:e}, U={energy_err:e}, integration={gauss:e}, joint={joint_err:e}, off joint={bulk_err:e}, stress {verdict}"
             );
-            // Only the fine-main case must project onto a coarser secondary trace space.
-            if main == 0 {
+            // Only the raw fine-main case projects onto a coarser secondary trace space.
+            if worker || main == 0 {
                 assert!(u_err < 1e-8 && energy_err < 1e-8 && stress < 1e-8, "{case}");
             } else {
                 assert!(u_err < 0.01 && energy_err < 0.01, "{case}");

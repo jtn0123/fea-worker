@@ -416,6 +416,9 @@ pub(crate) struct MortarTieAnalysis {
     pub max_tangential_err_rel: f64,
     pub iface_diag: f64,
     pub is_planar: bool,
+    /// Every secondary Tri6 lies in one main triangle, and the smaller triangles tile
+    /// the same planar patch. The main quadratic trace then restricts exactly to each.
+    pub secondary_refines_main: bool,
     /// For every held 1-based secondary node: its eliminated mortar weights `[(main_label, w)]`
     /// purely in terms of main-side 1-based node labels (quadratic mid-side nodes have their
     /// corner terms substituted).
@@ -598,6 +601,45 @@ fn planar_normal(faces: &[MortarFace]) -> Option<[f64; 3]> {
     first
 }
 
+// Strictly relative to a face's length or area. The regular tie tolerances admit small
+// overhangs and curved midsides, neither of which proves inclusion of the trace spaces.
+const REFINEMENT_TOL: f64 = 1e-10;
+
+fn straight_triangles_in_one_plane(main: &[MortarFace], secondary: &[MortarFace]) -> bool {
+    if secondary.is_empty() {
+        return false;
+    }
+    let Some(origin) = main.first().and_then(|f| f.xyz.first()).copied() else { return false };
+    let Some(normal) = planar_normal(main) else { return false };
+    [(main, 1.0), (secondary, -1.0)].into_iter().all(|(faces, sign)| {
+        let mut seen = BTreeSet::new();
+        faces.iter().all(|f| {
+            let [a, b, c, ab, bc, ca] = f.xyz.as_slice() else { return false };
+            let [i, j, k, ..] = f.nodes.as_slice() else { return false };
+            let mut corners = [*i, *j, *k];
+            corners.sort_unstable();
+            let tol = REFINEMENT_TOL * f.max_edge;
+            seen.insert(corners)
+                && tol.is_finite()
+                && sign * dot3(f.area_vec, normal) > tol * f.max_edge
+                && f.xyz.iter().all(|&p| dot3(sub3(p, origin), normal).abs() <= tol)
+                && [(a, b, ab), (b, c, bc), (c, a, ca)].into_iter().all(|(p, q, mid)| norm3(sub3(sub3(*mid, *p), sub3(*q, *mid))) <= tol)
+        })
+    })
+}
+
+// Area alone can miss a corner crossing a coarse edge by a thin sliver. Check
+// all three signed barycentric coordinates for each fine vertex as well.
+fn contains_corners(parent: &MortarFace, child: &MortarFace) -> bool {
+    let [a, b, c, ..] = parent.xyz.as_slice() else { return false };
+    let area = parent.area_vec;
+    child.xyz.iter().take(3).all(|&p| {
+        [(*a, *b), (*b, *c), (*c, *a)]
+            .into_iter()
+            .all(|(v, w)| fieldcraft_fem::mortar::area_vector(&[v, w, p]).is_some_and(|x| dot3(x, area) >= -REFINEMENT_TOL * dot3(area, area)))
+    })
+}
+
 /// Analyze one candidate orientation (`main_faces -> secondary_faces`) of a mortar tie.
 pub(crate) fn analyze_mortar_tie(
     qmesh: &QualityMesh,
@@ -613,6 +655,13 @@ pub(crate) fn analyze_mortar_tie(
         (Some(nm), Some(ns)) => dot3(nm, ns).abs() > 0.999_99,
         _ => false,
     };
+    let mut nested = is_planar
+        && qmesh.kind == fieldcraft_model::ElementKind::Tet10
+        && secondary.len() > main.len()
+        && main.len() == main_faces.len()
+        && secondary.len() == secondary_faces.len()
+        && straight_triangles_in_one_plane(&main, &secondary);
+    let mut covered = if nested { vec![0.0; main.len()] } else { Vec::new() };
 
     let boxes: Vec<Aabb> = main.iter().map(|f| bounds(&f.xyz, f.reach)).collect();
     let grid = Grid::new(&boxes, 4 * boxes.len() + 64);
@@ -630,6 +679,7 @@ pub(crate) fn analyze_mortar_tie(
 
     for sf in &secondary {
         let Some((coefficients, own_area)) = dual_coefficients(&sf.xyz) else {
+            nested = false;
             continue;
         };
         secondary_area += own_area;
@@ -650,6 +700,7 @@ pub(crate) fn analyze_mortar_tie(
             }
         }
         grid.candidates_in(&bounds(&sf.xyz, 0.0), &mut candidates);
+        let mut has_parent = false;
         for &cand in &candidates {
             let Some(mf) = main.get(cand as usize) else {
                 continue;
@@ -674,6 +725,17 @@ pub(crate) fn analyze_mortar_tie(
                 continue;
             }
             let pair_gap = gap / area;
+            // Reuse the mortar overlaps. Splitting one secondary triangle across two
+            // main triangles fails even if the total coverage of the patch is 100%.
+            if nested && area > REFINEMENT_TOL * own_area {
+                nested = !has_parent && (area / own_area - 1.0).abs() <= REFINEMENT_TOL && contains_corners(mf, sf);
+                has_parent = true;
+                if let Some(total) = covered.get_mut(cand as usize) {
+                    *total += area;
+                } else {
+                    nested = false;
+                }
+            }
             overlap_area += area;
             weighted_gap_sum += gap;
             min_pair_gap = min_pair_gap.min(pair_gap);
@@ -684,6 +746,7 @@ pub(crate) fn analyze_mortar_tie(
                 }
             }
         }
+        nested &= has_parent;
     }
 
     // Normalize raw main-side mortar weights per held secondary node.
@@ -733,6 +796,7 @@ pub(crate) fn analyze_mortar_tie(
     let mut max_tangential_err_rel = 0.0_f64;
     for (&s_label, terms) in &expanded_weights {
         let Some(&p_s) = (s_label as usize).checked_sub(1).and_then(|i| qmesh.points.get(i)) else {
+            nested = false;
             continue;
         };
         for k in 0..3 {
@@ -761,6 +825,9 @@ pub(crate) fn analyze_mortar_tie(
             norm3(err)
         };
         let h_s = node_max_edge.get(&s_label).copied().unwrap_or(1.0).max(1e-9);
+        // Require accurate coordinate transfer for every row, including the normal
+        // component. Test individually because max silently discards NaN.
+        nested &= norm3(err) <= 1e-9 * h_s;
         max_tangential_err_rel = max_tangential_err_rel.max(tan_err / h_s);
     }
 
@@ -781,6 +848,12 @@ pub(crate) fn analyze_mortar_tie(
         max_tangential_err_rel,
         iface_diag,
         is_planar,
+        secondary_refines_main: nested
+            && free_nodes == 0
+            && covered.len() == main.len()
+            && expanded_weights.len() == secondary_nodes.len()
+            && (coverage_ratio - 1.0).abs() <= REFINEMENT_TOL
+            && covered.iter().zip(&main).all(|(a, f)| (a / norm3(f.area_vec) - 1.0).abs() <= REFINEMENT_TOL),
         expanded_weights,
     }
 }
@@ -1046,6 +1119,44 @@ mod tests {
     }
 
     #[test]
+    fn refinement_requires_straight_opposing_faces_on_one_plane() {
+        let mesh = flexure_patch([0.004, 0.004], true);
+        let mut main = build_mortar_faces(&mesh, &face_group(&mesh, 1).0, None);
+        let faces = face_group(&mesh, 6).0;
+        let mut secondary = build_mortar_faces(&mesh, &faces, None);
+        assert!(straight_triangles_in_one_plane(&main, &secondary));
+        assert!(!straight_triangles_in_one_plane(&main, &[]));
+        let repeated = build_mortar_faces(&mesh, &[faces[0], faces[0]], None);
+        assert!(!straight_triangles_in_one_plane(&main, &repeated));
+        assert!(!straight_triangles_in_one_plane(&main, &main));
+        main[0].xyz[3][1] += 1e-7;
+        assert!(!straight_triangles_in_one_plane(&main, &secondary));
+        main[0].xyz[3][1] -= 1e-7;
+        secondary[0].xyz[3][1] += 1e-7; // displaced midside, still planar
+        assert!(!straight_triangles_in_one_plane(&main, &secondary));
+        secondary[0].xyz[3][1] -= 1e-7;
+        for face in &mut secondary {
+            for p in &mut face.xyz {
+                p[0] += 1e-8; // much less than the structural gap tolerance
+            }
+        }
+        assert!(!straight_triangles_in_one_plane(&main, &secondary));
+    }
+
+    #[test]
+    fn an_almost_contained_child_can_cross_a_coarse_edge() {
+        let mesh = flexure_patch([0.004, 0.004], true);
+        let main = build_mortar_faces(&mesh, &face_group(&mesh, 1).0, None);
+        let (parent, mut child) = (&main[0], build_mortar_faces(&mesh, &face_group(&mesh, 6).0, None).remove(0));
+        child.xyz[..3].copy_from_slice(&parent.xyz[3..6]);
+        assert!(contains_corners(parent, &child));
+        // Move one vertex just across its edge. The fraction outside scales as the square of this shift.
+        let [mid, opposite] = [parent.xyz[3], parent.xyz[2]];
+        child.xyz[0] = std::array::from_fn(|i| mid[i] + 1e-7 * (mid[i] - opposite[i]));
+        assert!(!contains_corners(parent, &child));
+    }
+
+    #[test]
     fn mortar_tie_transfers_uniform_and_bending_tractions() {
         // Algebraic checks on the worker's mortar analysis, before solving or recovering stresses.
         // Allow for roundoff and the 1e-12 coefficient cutoff when accumulating many rows.
@@ -1073,6 +1184,7 @@ mod tests {
                 let (mf, mn) = &sides[main];
                 let (sf, sn) = &sides[1 - main];
                 let tie = analyze_mortar_tie(&mesh, mf, sf, sn, None);
+                assert!(!tie.secondary_refines_main, "matching or crossing triangulations are not a strict refinement");
                 assert!(tie.preserves_linear() && !tie.has_structural_gap());
                 assert!(tie.max_tangential_err_rel < TOL && (tie.coverage_ratio - 1.0).abs() < TOL);
                 let point = |label: u32| mesh.points[label as usize - 1];
@@ -1134,6 +1246,7 @@ mod tests {
         let smaller_sec = analyze_mortar_tie(&qmesh, &faces0, &faces1, &nodes1, None);
         assert!(!larger_sec.preserves_linear(), "overhanging secondary must not pass: {larger_sec:?}");
         assert!(smaller_sec.preserves_linear(), "wholly-covered secondary must pass: {smaller_sec:?}");
+        assert!(!larger_sec.secondary_refines_main && !smaller_sec.secondary_refines_main);
 
         // 3. Mutual partial overhang (Body A overhangs in z, Body B overhangs in x): neither passes.
         let (qmesh, f0, f1) = merged_pair([40.0, 10.0, 14.0], [0.0; 3], 0.006, [40.0, 10.0, 10.0], [0.01, 0.01, 0.0], 0.006);

@@ -65,6 +65,20 @@ more. Every gate must pass in CI.
 
 ### Bonded interface checks
 
+**Nested Tet10 meshes.** In a linear static study, the worker can use the coarser
+face as main and the finer face as secondary. Each fine triangle must lie within
+one coarse triangle and the subdivisions must cover the same flat patch. The
+quadratic displacement on each straight-sided coarse triangle is then also
+quadratic on every subdivision. The worker reports a role reversal in the solve
+warnings and keeps the selected faces.
+
+This rule requires one face per side on distinct bodies, opposite normals and
+full coverage in both directions. Neither side may share nodes with a support
+or another tie. Contact or a remote load anywhere in the job disables the rule.
+The existing overhang and thermal checks apply separately. On nonnested meshes,
+check local stress under refinement and, for fully overlapping faces, compare
+both tie directions. A stable tip displacement alone cannot verify joint stress.
+
 Run both tests from the worker root and inspect the diagnostics even when both pass.
 
 ```bash
@@ -83,11 +97,16 @@ meshes, inspect this residual separately. Balanced moments alone cannot verify l
 
 **Pure bending.** The FieldCraft static solve uses a clamped, homogeneous beam with zero
 Poisson ratio and exactly integrated end traction −Eκz. The exact displacement is
-(−κxz, 0, κx²/2) and the only nonzero stress component is σₓₓ = −Eκz. The one-piece,
-matching and nested coarse-main controls require relative errors below 10⁻⁸ in displacement,
-energy and stress. With the fine face as main, displacement and energy errors must stay
-below 1%. A stress error of 1% or more leaves stress `UNQUALIFIED`. Compare integration
-points and extrapolated element nodes against the exact field, scaled by outer-fibre stress.
+(−κxz, 0, κx²/2) and the only nonzero stress component is σₓₓ = −Eκz. Test the
+worker's choice for both requested directions on the same nested mesh pair.
+Both solves and the one-piece, matching and coarse-main controls require relative
+errors below 10⁻⁸ in displacement, energy and stress. Scale displacement errors by
+tip travel and stress errors at integration points and extrapolated element nodes
+by outer-fibre stress.
+
+The direct FieldCraft fine-main control bypasses the worker's choice to expose
+the original error. Displacement and energy errors must stay below 1% in this
+control. Stress error of 1% or more prints `UNQUALIFIED` even if the test passes.
 The worker's surface stress jump measures disagreement between adjacent elements and
 cannot establish the error against that field.
 
