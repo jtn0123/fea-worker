@@ -188,11 +188,6 @@ impl Profile {
         self.radius.is_finite() && 1.0 - self.nominal > NOTCHED[0]
     }
 
-    /// What the allowance grows with, whatever the material.
-    fn allowance(&self) -> f64 {
-        self.trust() * (1.0 - self.nominal) / self.radius.sqrt()
-    }
-
     /// `s_N / s₀` for Neuber's length `ρ′`, given as `√ρ′` in √m: 1 for no allowance.
     pub fn stress_factor(&self, length_root: f64) -> f64 {
         let part = self.trust() * length_root / self.radius.sqrt();
@@ -502,8 +497,8 @@ impl<'a> Mesh<'a> {
         let centre = centre.map(|v| v / volume);
 
         // The line follows the stress down, or goes straight in from one of the outer faces there: the
-        // gradient at a single node can point along the face. The one with the largest allowance is
-        // where the stress falls fastest over an element. Without one, the smallest radius tells why.
+        // gradient at a single node can point along the face. The line along which the stress falls fastest
+        // decides, also when the mesh does not resolve that fall: a gentler line would hide it.
         let steepest = along([0.0; 3], -signed.signum(), gradient);
         let sides = smooth_faces(&walls);
         let straight_in = |i: usize| {
@@ -517,7 +512,7 @@ impl<'a> Mesh<'a> {
         let around = Surroundings { node: p, centre: sub(centre, p), elements: around, walls: &walls, loads: &loads, sigma, t, signed, fold };
         let lines = std::iter::once(steepest).chain((0..sides.len()).map(straight_in));
         let profiles = lines.filter_map(|d| self.profile(&around, inside_walls(across(d, t)?, &walls)?));
-        profiles.max_by(|a, b| a.allowance().total_cmp(&b.allowance()).then(b.radius.total_cmp(&a.radius)))
+        profiles.min_by(|a, b| b.notched().cmp(&a.notched()).then(a.radius.total_cmp(&b.radius)))
     }
 
     /// The stress along the line that leaves a node in the direction `d`.
@@ -704,6 +699,24 @@ mod tests {
         assert!(steps.windows(2).all(|w| w[1].trust() <= w[0].trust()), "{steps:?}");
         assert_eq!((steps[0].trust(), steps[4].trust(), steps[4].stress_factor(1.0)), (1.0, 0.0, 1.0));
         assert!(steps[0].stress_error() < 0.02 && steps[4].stress_error() > 0.1, "{steps:?}");
+    }
+
+    /// At an edge the stress can fall slowly below one face and too fast for the mesh below the other. The
+    /// fast fall decides, or a peak the mesh does not resolve would get the allowance of the slow one.
+    #[test]
+    fn an_unresolved_steepest_line_refuses_whatever_the_other_lines_say() {
+        let edge = |side_radius: f64| {
+            let mut b = block(0.1, 120, |_| 0.0, |_, y| pull(hole(y)));
+            for (s, p) in b.stress.iter_mut().zip(&b.points) {
+                s[0] *= hole(p[2] / side_radius);
+            }
+            let node = b.points.iter().position(|p| p[0].abs() < 1e-9 && p[1].abs() < 1e-9 && p[2].abs() < 1e-9).expect("a node on the edge");
+            Mesh::new(&b.points, &b.elements, &b.stress).expect("a sound mesh").probe(node).expect("a profile")
+        };
+        let slow = edge(1e6);
+        assert!((slow.radius - 1.0).abs() < 0.2 && slow.trust() == 1.0, "{slow:?}");
+        let fast = edge(0.05);
+        assert!(fast.notched() && fast.radius < 0.3 && fast.trust() == 0.0 && fast.stress_factor(1.0) == 1.0, "{fast:?}");
     }
 
     #[test]

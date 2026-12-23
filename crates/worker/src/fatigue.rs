@@ -45,7 +45,7 @@
 //!
 //! A curve through the middle of test results is a median: half of all parts fail before it. With
 //! [`WireFatigueConfig::scatter`] every life, damage and safety factor comes from a design curve
-//! instead ([`life_reduction`]), and the summary gives the median life beside it. With
+//! instead ([`Reduction`]), and the summary gives the median life beside it. With
 //! [`WireFatigueConfig::notch_material`] the summary also estimates the life with Neuber's allowance
 //! for small notches ([`crate::notch`]).
 //!
@@ -218,7 +218,7 @@ fn normal_quantile(p: f64) -> f64 {
 /// The one-sided tolerance factor `k` of `mean − k s` by M. G. Natrella's formula (NIST/SEMATECH
 /// e-Handbook of Statistical Methods, §7.2.6.3), for the normal quantiles of the survival
 /// probability and the confidence. The formula is approximate: worked out against the exact factor, the
-/// 95% confidence it is used for is really 94.3% to 95.5% for 5 tests or more.
+/// 95% confidence it is used for is really 94.3% to 95.5% for 5 tests or more ([`life_reduction`]).
 fn tolerance_factor(survival: f64, confidence: f64, tests: f64, degrees_of_freedom: f64) -> f64 {
     let a = 1.0 - confidence * confidence / (2.0 * degrees_of_freedom);
     let b = survival * survival - confidence * confidence / tests;
@@ -228,15 +228,36 @@ fn tolerance_factor(survival: f64, confidence: f64, tests: f64, degrees_of_freed
 /// How many times shorter than the median life the design life is: `10^(k s)` for the standard
 /// deviation `s` of `log10` of the life. `k` is the normal quantile of the survival probability.
 /// With a number of tests it is the tolerance factor for 95% confidence, with two degrees of
-/// freedom taken by the fitted line.
+/// freedom taken by the fitted line. The factor holds up to the ends of the tested stresses: for `n`
+/// tests at evenly spaced stresses the mean of the line there has the variance
+/// `1/n + 3(n − 1)/(n(n + 1))` of one test, as for the mean of only `n(n + 1)/(4n − 2)` tests.
 pub fn life_reduction(scatter: &WireFatigueScatter) -> f64 {
     const CONFIDENCE: f64 = 1.6449;
     let z = normal_quantile(0.01 * scatter.survival_percent);
     let k = match scatter.tests {
-        Some(n) if n >= MIN_SCATTER_TESTS => tolerance_factor(z, CONFIDENCE, f64::from(n), f64::from(n) - 2.0),
+        Some(n) if n >= MIN_SCATTER_TESTS => {
+            let n = f64::from(n);
+            tolerance_factor(z, CONFIDENCE, n * (n + 1.0) / (4.0 * n - 2.0), n - 2.0)
+        }
         _ => z,
     };
     10f64.powf(k * scatter.log_life_sd)
+}
+
+/// Standard deviation of the endurance limit over its mean: the value S. H. Loewenthal (*Design of
+/// Power-Transmitting Shafts*, NASA RP-1123, 1984, p. 11 and Table III) recommends without test data. Tests of
+/// SAE 4340 and 4350 steel gave 5% to 8%. For other metals it is an assumption.
+const ENDURANCE_SD: f64 = 0.08;
+
+/// How a design curve lies below the median one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Reduction {
+    /// Median life over design life ([`life_reduction`]).
+    life: f64,
+    /// Design strength over median strength at the same life: the reduction in life along the slope of the
+    /// whole curve. On a straight line both say the same. Where a curve flattens out, a scatter in life
+    /// takes next to nothing off the strength, and this one counts.
+    strength: f64,
 }
 
 /// `√ρ′` in √m for a material group of tensile strength `ultimate_pa`, or `None` outside the
@@ -401,8 +422,10 @@ pub struct Curve {
     pub design_cycles: f64,
     /// Positive finite yield strength of this body's material, when available.
     pub yield_pa: Option<f64>,
-    /// Measured points; empty for the assumed line.
+    /// Measured points; empty for the assumed line. A design curve keeps the median ones.
     points: Vec<WireSnPoint>,
+    /// What the design curve takes off; `None` for a median curve.
+    reduction: Option<Reduction>,
 }
 
 /// The straight line on log–log axes through two S–N points: `(ln N − ln N₀) = (ln S − ln S₀) / b`.
@@ -413,6 +436,9 @@ struct Segment {
 }
 
 impl Segment {
+    fn between(from: WireSnPoint, to: WireSnPoint) -> Self {
+        Segment { from, b: (to.amplitude_pa / from.amplitude_pa).ln() / (to.cycles / from.cycles).ln() }
+    }
     fn cycles_at(self, amplitude: f64) -> f64 {
         self.from.cycles * (amplitude / self.from.amplitude_pa).powf(1.0 / self.b)
     }
@@ -426,7 +452,7 @@ impl Curve {
     pub fn new(cfg: &WireFatigueConfig, yield_pa: Option<f64>) -> Self {
         let median = Self::median(cfg, yield_pa);
         match &cfg.scatter {
-            Some(scatter) => median.shortened(life_reduction(scatter)),
+            Some(scatter) => median.reduced(scatter),
             None => median,
         }
     }
@@ -441,20 +467,23 @@ impl Curve {
             design_cycles: cfg.design_cycles,
             yield_pa: positive_finite(yield_pa),
             points: cfg.sn_curve.clone(),
+            reduction: None,
         }
     }
 
-    /// The same curve with every life divided by `factor`. The endurance limit drops along the last
-    /// segment by the same factor, so a stress near it is not cleared by the median limit.
-    fn shortened(mut self, factor: f64) -> Self {
+    /// The design curve below this median one. The endurance limit drops with the rest of the curve, and at
+    /// least by its own usual scatter ([`ENDURANCE_SD`]).
+    fn reduced(mut self, scatter: &WireFatigueScatter) -> Self {
         if self.points.is_empty() {
             let point = |cycles, amplitude_pa| WireSnPoint { cycles, amplitude_pa };
             self.points = vec![point(LOW_CYCLE_N, LOW_CYCLE_FRACTION * self.ultimate_pa), point(self.endurance_cycles, self.endurance_pa)];
         }
-        self.points.iter_mut().for_each(|p| p.cycles /= factor);
-        if let Some(last) = self.segment(|_| false) {
-            self.endurance_pa *= factor.powf(last.b);
-        }
+        let life = life_reduction(scatter);
+        let slope = self.points.first().zip(self.points.last()).map_or(0.0, |(a, b)| Segment::between(*a, *b).b);
+        let strength = life.powf(slope);
+        let usual = 1.0 - ENDURANCE_SD * normal_quantile(0.01 * scatter.survival_percent);
+        self.endurance_pa *= strength.min(usual);
+        self.reduction = Some(Reduction { life, strength });
         self
     }
 
@@ -487,17 +516,17 @@ impl Curve {
     /// else the last one: the end segments continue past the curve. `None` for the assumed line.
     fn segment(&self, inside: impl Fn(&WireSnPoint) -> bool) -> Option<Segment> {
         let pair = self.points.windows(2).find(|w| w.last().is_some_and(&inside)).or_else(|| self.points.windows(2).last())?;
-        let (from, to) = (pair.first().copied()?, pair.last().copied()?);
-        Some(Segment { from, b: (to.amplitude_pa / from.amplitude_pa).ln() / (to.cycles / from.cycles).ln() })
+        Some(Segment::between(*pair.first()?, *pair.last()?))
     }
 
-    /// Fewest cycles the curve resolves: `10³`, or the first measured point when that is lower.
+    /// Fewest cycles the median curve resolves: `10³`, or the first measured point when that is lower.
     fn low_cycles(&self) -> f64 {
         self.points.first().map_or(LOW_CYCLE_N, |p| p.cycles.min(LOW_CYCLE_N))
     }
 
     /// The amplitude at which the curve ends and the life drops to one cycle: `0.9 S_ut`, or a
-    /// measured curve's amplitude at [`Self::low_cycles`], at most `S_ut`.
+    /// measured curve's amplitude at [`Self::low_cycles`], at most `S_ut`. A design curve ends at the
+    /// same amplitude, with a shorter life.
     pub fn cutoff_pa(&self) -> f64 {
         let low = self.low_cycles();
         self.segment(|to| low <= to.cycles).map_or(LOW_CYCLE_FRACTION * self.ultimate_pa, |s| s.amplitude_at(low).min(self.ultimate_pa))
@@ -508,17 +537,16 @@ impl Curve {
     /// `endurance_pa >= 0.9 S_ut`), follows the Basquin line `0.9 S_ut (cycles / 10³)^b` for
     /// `10³ < cycles < endurance_cycles`, and caps cleanly at the low-cycle anchor `0.9 S_ut`
     /// (`<= S_ut`) for `cycles <= 10³`. A measured curve follows its own segments instead, never
-    /// below `endurance_pa`.
+    /// below `endurance_pa`, and a design curve the lower of its two bounds ([`Reduction`]).
     pub fn allowable_stress_at_cycles(&self, cycles: f64) -> f64 {
         let s_low = self.cutoff_pa();
         if !cycles.is_finite() || self.endurance_pa >= s_low {
             return self.endurance_pa;
         }
-        if cycles <= self.low_cycles() {
-            return s_low;
-        }
-        let s = match self.segment(|to| cycles <= to.cycles) {
-            Some(segment) => segment.amplitude_at(cycles),
+        let reduction = self.reduction.unwrap_or(Reduction { life: 1.0, strength: 1.0 });
+        let median = |cycles: f64| self.segment(|to| cycles <= to.cycles).map(|s| s.amplitude_at(cycles));
+        let s = match median(cycles * reduction.life).zip(median(cycles)) {
+            Some((shorter, weaker)) => shorter.min(weaker * reduction.strength),
             None if cycles >= self.endurance_cycles => self.endurance_pa,
             None => s_low * (cycles / LOW_CYCLE_N).powf(self.basquin_b()),
         };
@@ -562,9 +590,11 @@ impl Curve {
         if sigma_eq >= s_low {
             return 1.0;
         }
-        match self.segment(|to| to.amplitude_pa <= sigma_eq) {
+        let reduction = self.reduction.unwrap_or(Reduction { life: 1.0, strength: 1.0 });
+        let median = |sigma: f64| self.segment(|to| to.amplitude_pa <= sigma).map(|s| s.cycles_at(sigma));
+        match median(sigma_eq).zip(median(sigma_eq / reduction.strength)) {
             // A shallow last segment can run past the largest number long before `S_e`.
-            Some(segment) => segment.cycles_at(sigma_eq).clamp(1.0, f64::MAX),
+            Some((life, weaker)) => (life / reduction.life).min(weaker).clamp(1.0, f64::MAX),
             // Above S_e the line gives less than N_e cycles; the clamp only guards rounding.
             None => {
                 let life = LOW_CYCLE_N * (sigma_eq / s_low).powf(1.0 / self.basquin_b());
@@ -1026,6 +1056,25 @@ fn governing_warnings(
     if cycle.amplitude <= 0.0 {
         return warnings;
     }
+    if let Some(scatter) = &cfg.scatter {
+        if cfg.sn_curve.is_empty() {
+            warnings.push(
+                "Fatigue: the design curve lowers an assumed S–N curve, not a measured one. The chosen share of surviving parts does not hold, because the assumed curve itself can be wrong by more than the scatter. Enter a measured curve and its number of tests"
+                    .into(),
+            );
+        } else if scatter.tests.is_none() {
+            warnings.push(
+                "Fatigue: the design curve was given no number of tests, so it treats the curve and its scatter as exactly known. This is its least safe setting: with a curve from nine tests, 12% of smooth aluminium specimens failed before such a design life. Give the number of failed specimens behind the curve"
+                    .into(),
+            );
+        }
+        if point.infinite && !cfg.sn_curve.is_empty() {
+            warnings.push(
+                "Fatigue: the infinite design life rests on the usual scatter of the endurance limit of steels (8% standard deviation), or on that of the finite lives if it is larger, not on tests at this stress. Many aluminium alloys have no endurance limit"
+                    .into(),
+            );
+        }
+    }
     if !point.infinite {
         if let (Some(first), Some(last)) = (cfg.sn_curve.first(), cfg.sn_curve.last()) {
             warnings.push(if cfg.scatter.is_none() {
@@ -1050,9 +1099,10 @@ mean-stress correction. A 10% higher stress would cut it from {} to {}",
                 } else {
                     ""
                 };
+                let scatter = if cfg.scatter.is_some() { ". The share of surviving parts and its confidence do not hold out there" } else { "" };
                 warnings.push(format!(
                     "Fatigue: the shortest life is read outside the measured S–N curve: the equivalent amplitude is {:.1} MPa and the points span \
-{:.1} to {:.1} MPa. The curve's end segment was continued past them{risk}",
+{:.1} to {:.1} MPa. The curve's end segment was continued past them{risk}{scatter}",
                     point.sigma_eq * 1e-6,
                     last.amplitude_pa * 1e-6,
                     first.amplitude_pa * 1e-6,
@@ -1928,21 +1978,150 @@ mod tests {
         }
         // More tests bring the factor down towards the plain quantile.
         let factor = |tests| life_reduction(&WireFatigueScatter { log_life_sd: 0.359, survival_percent: 97.7, tests });
-        assert!((factor(None) - 5.2).abs() < 0.05 && (factor(Some(9)) - 21.7).abs() < 0.1, "{} {}", factor(None), factor(Some(9)));
+        assert!((factor(None) - 5.2).abs() < 0.05, "{}", factor(None));
+        assert!((factor(Some(9)) - 28.17).abs() < 0.05, "{}", factor(Some(9)));
         assert!(factor(Some(100_000)) < 1.02 * factor(None) && factor(Some(50)) < factor(Some(9)));
         assert!((life_reduction(&WireFatigueScatter { log_life_sd: 2.0, survival_percent: 50.0, tests: None }) - 1.0).abs() < 2e-3);
     }
 
-    /// The design curve is the median curve with every life divided by one factor. A stress just under
-    /// the median endurance limit is no longer cleared, and the summary shows both lives.
+    /// The chance that `mean − k s` of a line through evenly spaced tests lies below the stress that a
+    /// share `Φ(z)` of parts survives, at an end of the tested stresses: `s²` follows `χ²/ν` with
+    /// `ν = n − 2`, and the mean of the line there has the variance `1/n + 3(n − 1)/(n(n + 1))`.
+    fn confidence_at_the_ends(k: f64, z: f64, tests: f64) -> f64 {
+        let (dof, spread) = (tests - 2.0, 1.0 / tests + 3.0 * (tests - 1.0) / (tests * (tests + 1.0)));
+        // The normal distribution function, by Simpson's rule.
+        let normal = |x: f64| {
+            let h = x.clamp(-8.0, 8.0) / 200.0;
+            let f = |i: usize| (-0.5 * (h * i as f64).powi(2)).exp() * [1.0, 4.0, 2.0][if i.is_multiple_of(200) { 0 } else { 2 - i % 2 }];
+            0.5 + (0..=200).map(f).sum::<f64>() * h / 3.0 / std::f64::consts::TAU.sqrt()
+        };
+        let (mut total, mut norm) = (0.0, 0.0);
+        let steps = 1000;
+        let h = (1.0 + 12.0 / (2.0 * dof).sqrt()) / f64::from(steps);
+        for i in 1..=steps {
+            let s = h * f64::from(i);
+            let weight = ((dof - 1.0) * s.ln() - 0.5 * dof * (s * s - 1.0)).exp();
+            norm += weight;
+            total += weight * normal((k * s - z) / spread.sqrt());
+        }
+        total / norm
+    }
+
+    /// The 95% confidence of the design curve holds at the ends of the tested stresses, where the line
+    /// through the tests is least certain, and not only in the middle.
+    #[test]
+    fn a_design_curve_keeps_its_confidence_at_the_ends_of_the_tests() {
+        // For 10 tests at one stress the exact factor for 95% survival is 2.911. At the ends of a line, which
+        // also takes a degree of freedom, it has to be more.
+        let k = |survival_percent, tests| life_reduction(&WireFatigueScatter { log_life_sd: 1.0, survival_percent, tests: Some(tests) }).log10();
+        assert!(k(95.0, 10) > 2.911, "{}", k(95.0, 10));
+        for tests in [5, 6, 7, 9, 12, 20, 50, 200] {
+            for (percent, z) in [(50.0, 0.0), (90.0, 1.281552), (97.725, 2.0), (99.0, 2.326348), (99.99, 3.719016)] {
+                let confidence = confidence_at_the_ends(k(percent, tests), z, f64::from(tests));
+                assert!((0.94..0.96).contains(&confidence), "{tests} tests, {percent}%: {confidence}");
+            }
+        }
+    }
+
+    /// A curve that flattens out: a scatter in life alone would leave 98% of the median endurance limit
+    /// as an infinite design life for 97.7% of parts. Loewenthal (NASA RP-1123, Table III) recommends
+    /// `1 − 0.08 z` of the limit, and between the points the strength drops as along the whole line.
+    #[test]
+    fn a_design_curve_with_a_flat_end_loses_strength_there_too() {
+        let cfg = WireFatigueConfig {
+            ultimate_pa: 560e6,
+            endurance_pa: 205e6,
+            endurance_cycles: 1e8,
+            sn_curve: measured(&[(1e4, 300e6), (1e6, 210e6), (1e8, 205e6)]),
+            ..scattered(0.359, 97.725, Some(9))
+        };
+        let (design, median) = (Curve::new(&cfg, None), Curve::median(&cfg, None));
+        assert!(design.endurance_pa <= 0.8401 * 205e6 && design.endurance_pa > 0.6 * 205e6, "{}", design.endurance_pa);
+        let factor = life_reduction(cfg.scatter.as_ref().expect("scatter"));
+        let strength = factor.powf((205.0f64 / 300.0).ln() / 1e4f64.ln());
+        for cycles in [1e4, 1e5, 1e6, 1e7, 1e8] {
+            let ratio = design.allowable_stress_at_cycles(cycles) / median.allowable_stress_at_cycles(cycles);
+            assert!(ratio <= strength * (1.0 + 1e-9), "{cycles}: {ratio} of the median strength, at most {strength}");
+        }
+        assert!(design.life(201e6) < 1e7, "{}", design.life(201e6));
+        // The allowed stress and the life stay inverse to each other, and the life falls with stress.
+        for cycles in [2e3, 1e4, 3e5, 1e6, 2e7] {
+            let s = design.allowable_stress_at_cycles(cycles);
+            assert!((design.life(s) / cycles - 1.0).abs() < 1e-6 || s == design.endurance_pa, "{cycles}: {}", design.life(s));
+        }
+        let lives: Vec<f64> = (0..200).map(|i| design.life(170e6 + 1e6 * f64::from(i))).collect();
+        assert!(lives.windows(2).all(|w| w[1] <= w[0]), "{lives:?}");
+        // A curve that starts flat, near the ultimate strength, stays inverse up to its cutoff.
+        let round = Curve::new(&WireFatigueConfig { sn_curve: measured(&[(1e3, 400e6), (1e4, 390e6), (1e6, 220e6)]), ..cfg.clone() }, None);
+        for cycles in [1.0, 5.0, 20.0, 45.0, 60.0, 300.0, 5e3] {
+            let s = round.allowable_stress_at_cycles(cycles) * (1.0 - 1e-9);
+            assert!(round.life(s) > cycles * (1.0 - 1e-6), "{cycles}: {} MPa lasts {}", s * 1e-6, round.life(s));
+        }
+        // On a steep curve the usual scatter of the limit is the larger reduction.
+        let steep = WireFatigueConfig { sn_curve: measured(&[(1e3, 250e6), (1e8, 205e6)]), ..cfg };
+        assert!((Curve::new(&steep, None).endurance_pa / 205e6 - 0.84).abs() < 1e-3);
+    }
+
+    /// The line through nine tests of 75S-T6 sheet starts at 13,000 cycles and 47.6 ksi. Above that, a
+    /// design life is the median one over the factor, and not one cycle.
+    #[test]
+    fn a_design_life_above_the_first_point_is_the_median_over_the_factor() {
+        let ksi = 6.894757293168e6;
+        let cfg = WireFatigueConfig {
+            ultimate_pa: 82.5 * ksi,
+            endurance_pa: 24.0 * ksi,
+            endurance_cycles: 1e8,
+            sn_curve: measured(&[(13_000.0, 47.619 * ksi), (5_886_800.0, 24.0 * ksi)]),
+            ..scattered(0.359, 97.7, Some(9))
+        };
+        let (design, median) = (Curve::new(&cfg, None), Curve::median(&cfg, None));
+        let factor = life_reduction(cfg.scatter.as_ref().expect("scatter"));
+        for s in [40.0, 47.0, 48.0, 55.0, 62.0] {
+            let (got, want) = (design.life(s * ksi), median.life(s * ksi) / factor);
+            assert!(want > 1.0 && (got / want - 1.0).abs() < 1e-9, "{s} ksi: {got}, median over factor {want}");
+        }
+        assert_eq!((design.life(64.0 * ksi), median.life(64.0 * ksi)), (1.0, 1.0));
+    }
+
+    /// The share of surviving parts needs a measured curve and a number of tests: the summary says so
+    /// when either is missing, and what an infinite design life rests on.
+    #[test]
+    fn a_design_curve_without_its_evidence_carries_a_warning() {
+        let points = measured(&[(1e4, 380e6), (1e6, 210e6)]);
+        let run = |stress: f64, points: &[WireSnPoint], tests| {
+            let cfg = WireFatigueConfig { sn_curve: points.to_vec(), ..scattered(0.2, 97.7, tests) };
+            solve(&oracle_bar_job("evidence", stress, cfg)).summary.warnings
+        };
+        let has = |warnings: &[String], text: &str| warnings.iter().any(|w| w.contains(text));
+        let (untested, assumed, infinite) = ("no number of tests", "lowers an assumed S–N curve", "usual scatter of the endurance limit");
+        let out = run(240e6, &points, None);
+        assert!(has(&out, untested) && !has(&out, assumed) && !has(&out, infinite), "{out:?}");
+        let out = run(240e6, &points, Some(12));
+        assert!(!has(&out, untested) && !has(&out, assumed), "{out:?}");
+        for tests in [None, Some(12)] {
+            let out = run(240e6, &[], tests);
+            assert!(has(&out, assumed) && !has(&out, "% confidence"), "{out:?}");
+        }
+        let out = run(50e6, &points, Some(12));
+        assert!(has(&out, infinite), "{out:?}");
+        let out = run(400e6, &points, Some(12));
+        assert!(has(&out, "do not hold out there"), "{out:?}");
+    }
+
+    /// The design curve is the median curve with every life divided by one factor on a straight line, and
+    /// with less where the curve flattens out. A stress just under the median endurance limit is no
+    /// longer cleared, and the summary shows both lives.
     #[test]
     fn a_design_curve_shortens_every_life_and_lowers_the_limit() {
-        for points in [Vec::new(), measured(&[(1e4, 380e6), (1e5, 280e6), (2e6, 210e6)])] {
+        for (straight, points) in
+            [(true, Vec::new()), (true, measured(&[(1e4, 380e6), (2e6, 210e6)])), (false, measured(&[(1e4, 380e6), (1e5, 280e6), (2e6, 210e6)]))]
+        {
             let cfg = WireFatigueConfig { sn_curve: points, ..scattered(0.2, 97.7, Some(20)) };
             let (design, median) = (Curve::new(&cfg, None), Curve::median(&cfg, None));
             let factor = life_reduction(cfg.scatter.as_ref().expect("scatter"));
             for s in [215e6, 260e6, 330e6, 370e6] {
-                assert!((median.life(s) / design.life(s) / factor - 1.0).abs() < 1e-9, "{s}: {} {}", median.life(s), design.life(s));
+                let shorter = median.life(s) / design.life(s) / factor;
+                assert!(shorter > 1.0 - 1e-9 && (!straight || shorter < 1.0 + 1e-9), "{s}: {} {}", median.life(s), design.life(s));
             }
             assert!(design.endurance_pa < median.endurance_pa);
             assert_eq!(median.life(199e6), f64::INFINITY);
