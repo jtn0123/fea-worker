@@ -147,6 +147,8 @@ const NEWER_JOB_HINT: &str =
     "This fea-worker is older than the SolidCraft that wrote the study: update fea-worker to the matching release (or rebuild it from source).";
 const MESH_HINT: &str = "The mesher could not build valid elements; simplify tiny features or slivers, or try a different element size.";
 const LIMIT_HINT: &str = "The model is too large for the solver's size limit; use a larger element size or switch to linear elements.";
+/// What to try when a drop test would take too long or too much memory.
+const DROP_LIMIT_HINT: &str = "Shorten the simulated duration to the impact itself, or use a larger element size.";
 const FACTOR_HINT: &str = "The solver needs more memory than allowed; use a larger element size or switch to linear elements to reduce mesh density.";
 /// What to try when a nonlinear static step does not converge.
 pub const NOT_CONVERGED_HINT: &str =
@@ -223,7 +225,13 @@ fn solver_code_for(
         ),
         Error::Singular(msg) => (WireErrorCode::SingularMatrix, node_owner(msg), Some(singular_hint)),
         Error::Limit(msg) => {
-            let hint = if msg.contains("factor") { FACTOR_HINT } else { LIMIT_HINT };
+            let hint = if msg.starts_with("the drop test") {
+                DROP_LIMIT_HINT
+            } else if msg.contains("factor") {
+                FACTOR_HINT
+            } else {
+                LIMIT_HINT
+            };
             (WireErrorCode::LimitExceeded, None, Some(hint))
         }
         Error::NotConverged(_) | Error::Internal(_) => (WireErrorCode::Internal, None, None),

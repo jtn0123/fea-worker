@@ -3,7 +3,10 @@ mod buckle;
 mod cfd;
 mod consistent;
 mod diagnostics;
+mod drop_contact;
+mod drop_elements;
 mod drop_test;
+mod drop_window;
 mod errors;
 mod face_area;
 mod fatigue;
@@ -745,12 +748,6 @@ impl SimBackend for FieldCraftBackend {
 impl FieldCraftBackend {
     /// Solve a solid (volume mesh) study.
     fn solve_solid(&self, job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-        // FieldCraft's explicit solver integrates linear (nodal-pressure) tetrahedra only.
-        if let WireAnalysisType::DropTest { .. } = job.analysis {
-            let (linear, warning) = drop_test::linear_job(job);
-            let prepared = prepare_model(&linear, progress)?;
-            return drop_test::solve_drop_test_job(&linear, prepared, warning, progress);
-        }
         let prepared = prepare_model(job, progress)?;
         match job.analysis {
             WireAnalysisType::Static => solve_static_job(job, prepared, progress),
@@ -789,7 +786,7 @@ impl FieldCraftBackend {
                 };
                 topology::solve_topology_job(job, prepared, &settings, progress)
             }
-            WireAnalysisType::DropTest { .. } => drop_test::solve_drop_test_job(job, prepared, None, progress),
+            WireAnalysisType::DropTest { .. } => drop_test::solve_drop_test_job(job, prepared, progress),
             WireAnalysisType::RandomVibration { .. } => psd::solve_psd_job(job, prepared, progress),
             WireAnalysisType::CfdFlow { .. } => cfd::solve_cfd_job(job, progress),
         }
@@ -1020,6 +1017,9 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         if !any {
             return Err(WorkerError::invalid(Some(&local.name), "the local mesh size's faces have no triangles"));
         }
+    }
+    if matches!(job.analysis, WireAnalysisType::DropTest { .. }) {
+        drop_test::refine_contacts(job, &asm, &mut locals_by_body)?;
     }
     // The bodies mesh in parallel on the job's thread cap, each exactly as it would alone; the
     // meshes keep body order and the first failing body's error is the one reported.

@@ -20,20 +20,20 @@ permission, modification, and attribution notices are provided below.
 ### Description of adaptation
 
 `crates/worker/src/drop_test.rs` adapts portions of FieldCraft's explicit central-difference time
-integration from `crates/explicit/src/integrate.rs` — including the fixed-interval output schedule
-(`Schedule`), kinematic velocity constraints and rigid-wall Coulomb friction (`constrain`,
-`wall_friction`), explicit acceleration, contact-force evaluation, constraint-reaction impulses
-(`accelerate`, `contact_forces`, `impulses`), and the central-difference stepping, energy
-accounting, and stability/warning checks in `integrate_drop_streaming`.
+integration from `crates/explicit/src/integrate.rs`: the fixed-interval output schedule
+(`Schedule`), the acceleration step (`accelerate`), and the central-difference stepping, rigid-wall
+contact with Coulomb friction, energy accounting, and stability checks in
+`integrate_drop_streaming`.
 
-The worker changes the drop integration in three ways.
+The worker changes the drop integration in these ways.
 
 - Replacing buffered full-history frame storage with a single-pass streaming integration loop over
-  `[0, duration_s]` using bounded `O(N + E)` memory.
-- Adding per-step floor-contact tracking (`ContactTracker`), windowed peak floor-normal reaction
-  tracking (`WindowedPeakTracker`), per-body rigid-wall contact marking (`body_contacted`), global
-  peak-stress frame capture, and per-body peak von Mises stress and displacement tracking
-  (`PeakTracker`).
+  `[0, duration_s]` using bounded memory.
+- Integrating quadratic tetrahedra of its own (`crates/worker/src/drop_elements.rs`), and calling
+  FieldCraft's linear ones where a study asks for them.
+- Adding floor-contact tracking (`ContactTracker`), peaks of floor force and stress averaged over a
+  time that belongs to the part (`WindowedPeakTracker`, `crates/worker/src/drop_window.rs`),
+  per-body contact and peaks, and a finer mesh at the contact (`crates/worker/src/drop_contact.rs`).
 - Tracking the minimum stable time increment while excluding the final truncated time sliver
   (`record_stable_increment`), and mapping errors and results into `fea-worker` wire and summary
   types (`WorkerError`, `DropRun`, `DropFrame`).
