@@ -43,6 +43,12 @@
 //! elements/nodes and its own material strengths (`WireFatigueSummary::body_results`) before
 //! aggregating the assembly summary.
 //!
+//! A curve through the middle of test results is a median: half of all parts fail before it. With
+//! [`WireFatigueConfig::scatter`] every life, damage and safety factor comes from a design curve
+//! instead ([`life_reduction`]), and the summary gives the median life beside it. With
+//! [`WireFatigueConfig::notch_material`] the summary also estimates the life with Neuber's allowance
+//! for small notches ([`crate::notch`]).
+//!
 //! An infinite life is shown as [`INFINITE_LIFE`] cycles (`log10 N = 9`) in the summary and the
 //! life field only: that cap is for display and never enters the damage, so a finite life is never
 //! mistaken for an infinite one, nor an infinite one for a failure.
@@ -59,10 +65,12 @@ use std::fmt::Write as _;
 
 use fx_sim_wire::{
     FIELD_FATIGUE_DAMAGE, FIELD_FATIGUE_LOG_LIFE, FIELD_FATIGUE_SF, FieldLocation, SurfaceFrame, WireAnalysisType, WireFatigueBodySummary,
-    WireFatigueConfig, WireFatigueGoverning, WireFatigueSummary, WireJob, WireMeanStressCorrection, WireResultSummary, WireSnPoint,
+    WireFatigueConfig, WireFatigueGoverning, WireFatigueNotchEstimate, WireFatigueScatter, WireFatigueSummary, WireJob, WireMeanStressCorrection,
+    WireNotchMaterial, WireResultSummary, WireSnPoint,
 };
 
 use crate::errors::WorkerError;
+use crate::notch;
 use crate::{SolveOutput, scalar_field};
 
 /// Cycles of the low-cycle anchor of the S–N line.
@@ -168,7 +176,120 @@ to its peak. For a ratio outside the range, solve the end of the cycle with the 
             "Lower the endurance limit to a stress below the curve at which the material never fails.",
         );
     }
+    if let Some(s) = &cfg.scatter {
+        if !(s.log_life_sd.is_finite() && s.log_life_sd > 0.0 && s.log_life_sd <= 2.0) {
+            return bad(
+                format!("the standard deviation of log10(life) must be above 0 and at most 2, got {}", s.log_life_sd),
+                "Take the base-10 logarithm of each measured life over the curve's life, and give the standard deviation of those numbers. The \
+three sheet alloys of NACA TN 2324 give 0.04 to 0.36.",
+            );
+        }
+        if !(50.0..=99.99).contains(&s.survival_percent) {
+            return bad(
+                format!("the share of surviving parts must be between 50% and 99.99%, got {}%", s.survival_percent),
+                "A common choice is 97.7%, which is two standard deviations below the median.",
+            );
+        }
+        if s.tests.is_some_and(|n| n < MIN_SCATTER_TESTS) {
+            return bad(
+                format!("a scatter needs at least {MIN_SCATTER_TESTS} failed specimens, got {}", s.tests.unwrap_or_default()),
+                "Test more specimens, or leave the number out and choose a larger standard deviation.",
+            );
+        }
+        if cfg.sn_curve.is_empty() && cfg.endurance_pa >= LOW_CYCLE_FRACTION * cfg.ultimate_pa {
+            return bad(
+                "a scatter needs a falling S–N curve, but the endurance limit is not below 0.9 of the ultimate strength".into(),
+                "Lower the endurance limit or enter a measured curve.",
+            );
+        }
+    }
     Ok(())
+}
+
+/// The standard normal quantile of `p` in `[0.5, 1)`: M. Abramowitz, I. A. Stegun, *Handbook of
+/// Mathematical Functions* (NBS, 1964), 26.2.23, within 4.5e-4.
+fn normal_quantile(p: f64) -> f64 {
+    let t = (-2.0 * (1.0 - p).ln()).sqrt();
+    let below = 2.515517 + t * (0.802853 + t * 0.010328);
+    let above = 1.0 + t * (1.432788 + t * (0.189269 + t * 0.001308));
+    (t - below / above).max(0.0)
+}
+
+/// The one-sided tolerance factor `k` of `mean − k s` by M. G. Natrella's formula (NIST/SEMATECH
+/// e-Handbook of Statistical Methods, §7.2.6.3), for the normal quantiles of the survival
+/// probability and the confidence. The formula is approximate: worked out against the exact factor, the
+/// 95% confidence it is used for is really 94.3% to 95.5% for 5 tests or more.
+fn tolerance_factor(survival: f64, confidence: f64, tests: f64, degrees_of_freedom: f64) -> f64 {
+    let a = 1.0 - confidence * confidence / (2.0 * degrees_of_freedom);
+    let b = survival * survival - confidence * confidence / tests;
+    (survival + (survival * survival - a * b).max(0.0).sqrt()) / a
+}
+
+/// How many times shorter than the median life the design life is: `10^(k s)` for the standard
+/// deviation `s` of `log10` of the life. `k` is the normal quantile of the survival probability.
+/// With a number of tests it is the tolerance factor for 95% confidence, with two degrees of
+/// freedom taken by the fitted line.
+pub fn life_reduction(scatter: &WireFatigueScatter) -> f64 {
+    const CONFIDENCE: f64 = 1.6449;
+    let z = normal_quantile(0.01 * scatter.survival_percent);
+    let k = match scatter.tests {
+        Some(n) if n >= MIN_SCATTER_TESTS => tolerance_factor(z, CONFIDENCE, f64::from(n), f64::from(n) - 2.0),
+        _ => z,
+    };
+    10f64.powf(k * scatter.log_life_sd)
+}
+
+/// `√ρ′` in √m for a material group of tensile strength `ultimate_pa`, or `None` outside the
+/// strengths it was published for. Read from NASA TM X-54535 (P. Kuhn, 1964): Fig. 2(a) for steel,
+/// which repeats Fig. 3 of NACA TN 2805 (the lower of the two readings is used), and Fig. 2(b) for
+/// wrought aluminium. The figures give `√ρ′` in √in over the strength in ksi.
+pub fn neuber_length_root(material: WireNotchMaterial, ultimate_pa: f64) -> Option<f64> {
+    const STEEL: [(f64, f64); 16] = [
+        (50.0, 0.128),
+        (60.0, 0.108),
+        (70.0, 0.092),
+        (80.0, 0.080),
+        (90.0, 0.071),
+        (100.0, 0.0625),
+        (110.0, 0.055),
+        (120.0, 0.049),
+        (130.0, 0.0435),
+        (140.0, 0.0385),
+        (150.0, 0.034),
+        (170.0, 0.0265),
+        (190.0, 0.0195),
+        (210.0, 0.0135),
+        (230.0, 0.009),
+        (250.0, 0.005),
+    ];
+    const HEAT_TREATED: [(f64, f64); 14] = [
+        (14.0, 0.498),
+        (16.0, 0.445),
+        (18.0, 0.404),
+        (20.0, 0.373),
+        (25.0, 0.314),
+        (30.0, 0.272),
+        (35.0, 0.240),
+        (40.0, 0.2155),
+        (45.0, 0.197),
+        (50.0, 0.181),
+        (60.0, 0.1585),
+        (70.0, 0.143),
+        (80.0, 0.129),
+        (90.0, 0.1195),
+    ];
+    const STRAIN_HARDENED: [(f64, f64); 9] =
+        [(12.0, 0.451), (14.0, 0.376), (16.0, 0.325), (18.0, 0.285), (20.0, 0.255), (25.0, 0.204), (30.0, 0.168), (35.0, 0.142), (45.0, 0.107)];
+    const KSI: f64 = 6.894_757_293_168e6;
+    let table: &[(f64, f64)] = match material {
+        WireNotchMaterial::Steel => &STEEL,
+        WireNotchMaterial::AluminiumHeatTreated => &HEAT_TREATED,
+        WireNotchMaterial::AluminiumStrainHardened => &STRAIN_HARDENED,
+    };
+    let strength = ultimate_pa / KSI;
+    let pair = table.windows(2).find(|w| w.first().is_some_and(|a| a.0 <= strength) && w.last().is_some_and(|b| strength <= b.0))?;
+    let ((s0, r0), (s1, r1)) = (*pair.first()?, *pair.last()?);
+    Some((r0 + (r1 - r0) * (strength - s0) / (s1 - s0)) * 0.0254f64.sqrt())
 }
 
 /// One load cycle at a point, reduced from the stress tensor `S` at the solved load. The other end
@@ -301,7 +422,17 @@ impl Segment {
 }
 
 impl Curve {
+    /// The curve the results are read from: the design curve when the settings ask for one.
     pub fn new(cfg: &WireFatigueConfig, yield_pa: Option<f64>) -> Self {
+        let median = Self::median(cfg, yield_pa);
+        match &cfg.scatter {
+            Some(scatter) => median.shortened(life_reduction(scatter)),
+            None => median,
+        }
+    }
+
+    /// The curve as entered, through the middle of the test results.
+    pub fn median(cfg: &WireFatigueConfig, yield_pa: Option<f64>) -> Self {
         Curve {
             mean_stress: cfg.mean_stress,
             ultimate_pa: cfg.ultimate_pa,
@@ -311,6 +442,20 @@ impl Curve {
             yield_pa: positive_finite(yield_pa),
             points: cfg.sn_curve.clone(),
         }
+    }
+
+    /// The same curve with every life divided by `factor`. The endurance limit drops along the last
+    /// segment by the same factor, so a stress near it is not cleared by the median limit.
+    fn shortened(mut self, factor: f64) -> Self {
+        if self.points.is_empty() {
+            let point = |cycles, amplitude_pa| WireSnPoint { cycles, amplitude_pa };
+            self.points = vec![point(LOW_CYCLE_N, LOW_CYCLE_FRACTION * self.ultimate_pa), point(self.endurance_cycles, self.endurance_pa)];
+        }
+        self.points.iter_mut().for_each(|p| p.cycles /= factor);
+        if let Some(last) = self.segment(|_| false) {
+            self.endurance_pa *= factor.powf(last.b);
+        }
+        self
     }
 
     /// Reference strength for Soderberg's mean-stress term: the material's own yield strength, or
@@ -781,8 +926,101 @@ fn life_text(life: f64) -> String {
     if life == f64::INFINITY { "infinite life".into() } else { format!("{life:.2e} cycles") }
 }
 
+/// Fewest failed specimens a scatter is taken from.
+const MIN_SCATTER_TESTS: u32 = 5;
+/// Relative error of the solved peak stress above which the mesh is reported as too coarse.
+const PEAK_STRESS_ERROR: f64 = 0.10;
+/// Most surface nodes an allowance for small notches is worked out for. The search stops there and
+/// takes the next node's stress as it is.
+const MAX_NOTCH_NODES: usize = 20_000;
+
+/// The shortest life with Neuber's allowance for small notches, or why there is none. The nodes are
+/// taken from the most damaged down. The allowance only lowers a stress, so the search ends once
+/// the remaining nodes are below the worst one found. It is made for nodes on the surface. A peak
+/// inside the part counts in full, and the other nodes inside only follow a nearby peak. The second
+/// value is the life itself, which can be infinite.
+fn notch_estimate(
+    cfg: &WireFatigueConfig,
+    material: WireNotchMaterial,
+    field: &StressField<'_>,
+    mesh: Option<&notch::Mesh<'_>>,
+    curves: &[Curve],
+    peaks: &[BodyPeak],
+) -> Result<(WireFatigueNotchEstimate, f64), String> {
+    let length_root = neuber_length_root(material, cfg.ultimate_pa).ok_or_else(|| {
+        format!("no notch length is published for an ultimate strength of {:.0} MPa in this material group", cfg.ultimate_pa * 1e-6)
+    })?;
+    let mesh = mesh.ok_or("it needs a solid mesh of quadratic elements")?;
+    let mut nodes: Vec<(f64, usize, &Curve, Cycle)> = Vec::new();
+    let mut stresses = vec![0.0f64; field.points.len()];
+    for (curve, peak) in curves.iter().zip(peaks) {
+        for node in peak.range.0..peak.range.1 {
+            let Some(stress) = field.states.node(node).first() else { continue };
+            let cycle = Cycle::new(cfg.load_ratio, stress);
+            let equivalent = curve.sigma_eq(&cycle);
+            if let Some(s) = stresses.get_mut(node) {
+                *s = equivalent;
+            }
+            nodes.push((equivalent, node, curve, cycle));
+        }
+    }
+    nodes.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let &(_, first, ..) = nodes.first().ok_or("there is no stress")?;
+    let probe = |node: usize| mesh.on_surface(node).then(|| mesh.probe(node)).flatten();
+    let profile = probe(first);
+    if let Some(p) = profile.filter(|p| p.notched() && p.trust() <= 0.0) {
+        return Err(if p.fold > 0.1 {
+            format!(
+                "the surface turns by {:.0}° at the most damaged point or within one element of it. That is a sharp corner, or a curved face in too \
+few flat pieces. Model the real radius and mesh it finer",
+                p.fold.to_degrees()
+            )
+        } else if p.turn > 0.1 {
+            "the stress at the most damaged point does not run along a free surface, as beside a load, a support or a sharp corner".into()
+        } else if p.surface_load > 0.1 {
+            "the most damaged point carries a load on its surface, or the mesh there is too coarse to leave the surface free of one".into()
+        } else {
+            format!(
+                "the stress there falls like at a {:.3} mm radius, too fast for elements of {:.3} mm. Refine the mesh. At a sharp inside corner that \
+never helps: model the real radius",
+                p.radius * 1e3,
+                p.element_size * 1e3
+            )
+        });
+    }
+    let mut worst: Option<(f64, usize, Point)> = None;
+    let counts =
+        |n: &&(f64, usize, &Curve, Cycle)| mesh.on_surface(n.1) || mesh.neighbours(n.1).all(|other| stresses.get(other).is_none_or(|s| *s <= n.0));
+    for (tried, (equivalent, node, curve, cycle)) in nodes.iter().filter(counts).enumerate() {
+        if worst.as_ref().is_some_and(|w| *equivalent <= w.0) {
+            break;
+        }
+        let factor = if tried < MAX_NOTCH_NODES { probe(*node).map_or(1.0, |p| p.stress_factor(length_root)) } else { 1.0 };
+        let point = curve.evaluate(&cycle.scaled(factor));
+        if worst.as_ref().is_none_or(|w| point.sigma_eq > w.0) {
+            worst = Some((point.sigma_eq, *node, point));
+        }
+    }
+    let (_, node, point) = worst.ok_or("there is no stress")?;
+    let estimate = WireFatigueNotchEstimate {
+        life_cycles: shown(point.life),
+        safety_factor: point.sf,
+        position_m: field.points.get(node).copied().unwrap_or_default(),
+        stress_factor: profile.map_or(1.0, |p| p.stress_factor(length_root)),
+        notch_radius_m: profile.filter(notch::Profile::notched).map(|p| p.radius),
+    };
+    Ok((estimate, point.life))
+}
+
 /// Model limits at the most damaged point of the whole part.
-fn governing_warnings(cfg: &WireFatigueConfig, curve: &Curve, peak: &BodyPeak, unaveraged_life: Option<f64>, higher_life: f64) -> Vec<String> {
+fn governing_warnings(
+    cfg: &WireFatigueConfig,
+    curve: &Curve,
+    peak: &BodyPeak,
+    profile: Option<notch::Profile>,
+    unaveraged_life: Option<f64>,
+    higher_life: f64,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     let (cycle, point) = (&peak.cycle, &peak.point);
     if cycle.amplitude <= 0.0 {
@@ -790,13 +1028,22 @@ fn governing_warnings(cfg: &WireFatigueConfig, curve: &Curve, peak: &BodyPeak, u
     }
     if !point.infinite {
         if let (Some(first), Some(last)) = (cfg.sn_curve.first(), cfg.sn_curve.last()) {
-            warnings.push(format!(
-                "Fatigue: the shortest life is a typical one, not a safe one. About half of all parts fail before a curve drawn through the middle of \
-test results, and in published tests a few smooth aluminium specimens with a tensile mean stress failed at a tenth to a twentieth of the life predicted this way. \
-Leave a margin on stress. A 10% higher stress would cut the shortest life from {} to {}",
-                life_text(point.life),
-                life_text(higher_life)
-            ));
+            warnings.push(if cfg.scatter.is_none() {
+                format!(
+                    "Fatigue: the shortest life is a typical one, not a safe one. About half of all parts fail before a curve drawn through the \
+middle of test results, and in published tests some smooth aluminium specimens with a tensile mean stress failed at a tenth to a twentieth of the \
+life predicted this way. Leave a margin on stress, or enter the scatter of the tests. A 10% higher stress would cut the shortest life from {} to {}",
+                    life_text(point.life),
+                    life_text(higher_life)
+                )
+            } else {
+                format!(
+                    "Fatigue: the design life allows for the scatter between specimens only, not for errors in the load, the solved stress or the \
+mean-stress correction. A 10% higher stress would cut it from {} to {}",
+                    life_text(point.life),
+                    life_text(higher_life)
+                )
+            });
             if point.sigma_eq > first.amplitude_pa || point.sigma_eq < last.amplitude_pa {
                 let risk = if point.sigma_eq > first.amplitude_pa {
                     ". Real curves flatten towards the ultimate strength, so this life can be far too long: measure at this stress"
@@ -847,6 +1094,23 @@ Goodman or Smith–Watson–Topper unless tests of this material support your ch
 highest single element gives {}. Refine the mesh there until the life settles. At a sharp inside corner it never settles: model the real radius",
             life_text(point.life),
             life_text(life),
+        ));
+    } else if let Some(profile) = profile.filter(|p| p.stress_error() > PEAK_STRESS_ERROR) {
+        warnings.push(format!(
+            "Fatigue: the mesh is too coarse for the shortest life. The stress there falls like at a notch of {:.3} mm radius, and elements of {:.3} \
+mm can miss its peak by more than 10%. Refine the mesh there to elements of {:.3} mm or less. At a sharp inside corner the life never settles: \
+model the real radius",
+            profile.radius * 1e3,
+            profile.element_size * 1e3,
+            profile.element_size * (PEAK_STRESS_ERROR / profile.stress_error()).sqrt() * 1e3,
+        ));
+    } else if let Some(profile) = profile.filter(|p| p.corner_error() > PEAK_STRESS_ERROR) {
+        warnings.push(format!(
+            "Fatigue: the mesh is too coarse for the shortest life. The meshed surface has an inside corner of {:.0}° within one element of it, \
+which can raise the stress by {:.0}%. If the face is curved, refine the mesh on it. If the model has a sharp corner, the life never settles: \
+model the real radius",
+            profile.fold.to_degrees(),
+            profile.corner_error() * 100.0,
         ));
     }
     if cycle.principal_amplitude > PRINCIPAL_ABOVE_VON_MISES * cycle.amplitude {
@@ -1060,13 +1324,40 @@ strength or use Goodman, Gerber or None"
 
     // The most damaged point of the whole part, and how far its life can be trusted.
     let worst = peaks.iter().zip(&curves).max_by(|(a, _), (b, _)| a.point.sigma_eq.total_cmp(&b.point.sigma_eq));
-    let mut governing = None;
+    let quadratic = field.elements.iter().all(|nodes| nodes.len() == 10);
+    let mesh = quadratic.then(|| notch::Mesh::new(field.points, field.elements, &field.states.stress)).flatten();
+    let (mut governing, mut median_life_cycles, mut notch_result) = (None, None, None);
     let mut cautions = Vec::new();
     if let Some((peak, curve)) = worst.filter(|(p, _)| p.point.sigma_eq > 0.0) {
         let amplitudes = field.unaveraged(peak.range.0..peak.range.1).map(|s| curve.sigma_eq(&Cycle::new(cfg.load_ratio, s)));
         let unaveraged = amplitudes.reduce(f64::max).map(|s| curve.life(s));
         let higher = curve.evaluate(&peak.cycle.scaled(1.1)).life;
-        cautions = governing_warnings(cfg, curve, peak, unaveraged, higher);
+        let profile = mesh.as_ref().and_then(|m| m.probe(peak.node));
+        cautions = governing_warnings(cfg, curve, peak, profile, unaveraged, higher);
+        median_life_cycles = cfg.scatter.map(|_| shown(Curve::median(cfg, curve.yield_pa).evaluate(&peak.cycle).life));
+        if let Some(material) = cfg.notch_material {
+            match notch_estimate(cfg, material, field, mesh.as_ref(), &curves, &peaks) {
+                Ok((estimate, _)) if estimate.stress_factor >= 1.0 => {
+                    cautions.push(
+                        "Fatigue: the stress at the most damaged point does not fall like at a notch, so Neuber's allowance for small notches \
+changes nothing there"
+                            .into(),
+                    );
+                    notch_result = Some(estimate);
+                }
+                Ok((estimate, life)) => {
+                    cautions.push(format!(
+                        "Fatigue: with Neuber's allowance for small notches the shortest life is {}, against {} without it. This is an \
+estimate, not a safe life: of 157 notched specimens in published tests, one in seven failed before a third of the life with the allowance. The \
+verdict, damage and safety factor do not use it",
+                        life_text(life),
+                        life_text(peak.point.life)
+                    ));
+                    notch_result = Some(estimate);
+                }
+                Err(reason) => cautions.push(format!("Fatigue: no allowance for small notches was made: {reason}")),
+            }
+        }
         if field.elements.first().is_some_and(|nodes| nodes.len() == 4) {
             cautions.push(
                 "Fatigue: this mesh uses linear elements, which understate the stress at notches and corners, so the life there can be many times \
@@ -1097,6 +1388,8 @@ too long. Use quadratic elements"
         endurance_safety_factor: Some(min_endurance_sf),
         body_results,
         governing,
+        median_life_cycles,
+        notch_estimate: notch_result,
     });
     if max_damage > 1.0 {
         summary.warnings.push(format!(
@@ -1132,6 +1425,8 @@ pub fn oracle_config(r: f64, mean_stress: WireMeanStressCorrection) -> WireFatig
         design_cycles: 1e6,
         mean_stress,
         sn_curve: Vec::new(),
+        scatter: None,
+        notch_material: None,
     }
 }
 
@@ -1216,6 +1511,11 @@ mod tests {
 
     fn measured(points: &[(f64, f64)]) -> Vec<WireSnPoint> {
         points.iter().map(|&(cycles, amplitude_pa)| WireSnPoint { cycles, amplitude_pa }).collect()
+    }
+
+    fn scattered(log_life_sd: f64, survival_percent: f64, tests: Option<u32>) -> WireFatigueConfig {
+        let scatter = Some(WireFatigueScatter { log_life_sd, survival_percent, tests });
+        WireFatigueConfig { scatter, ..oracle_config(-1.0, WireMeanStressCorrection::Goodman) }
     }
 
     fn close(got: f64, want: f64) -> bool {
@@ -1600,7 +1900,7 @@ mod tests {
                 min_endurance_sf: point.endurance_sf,
                 yielded_life: None,
             };
-            governing_warnings(&cfg, &c, &peak, None, point.life).iter().any(|w| w.contains("cast iron"))
+            governing_warnings(&cfg, &c, &peak, None, None, point.life).iter().any(|w| w.contains("cast iron"))
         };
         assert!(warn([3.0, 3.0, 1.0, 0.0, 0.0, 0.0]));
         assert!(!warn([3.0, 0.0, 0.0, 0.0, 0.0, 0.0]) && !warn([2.0, 1.0, 0.0, 0.0, 0.0, 0.0]));
@@ -1616,6 +1916,125 @@ mod tests {
         assert_eq!(evaluate_mesh(&job, &mut summary, &field).expect("no error"), None);
         assert!(summary.fatigue.is_none());
         assert!(summary.warnings.iter().any(|w| w.contains("Fatigue results withheld")), "{:?}", summary.warnings);
+    }
+
+    /// The handbook's worked example (§7.2.6.3): 43 tests, 90% of the population, 99% confidence and
+    /// one degree of freedom for the mean give k = 1.8752.
+    #[test]
+    fn the_tolerance_factor_matches_the_nist_example() {
+        assert!((tolerance_factor(1.28155, 2.32635, 43.0, 42.0) - 1.8752).abs() < 1e-4);
+        for (p, z) in [(0.5, 0.0), (0.9, 1.281552), (0.97725, 2.0), (0.99, 2.326348), (0.9999, 3.719016)] {
+            assert!((normal_quantile(p) - z).abs() < 4.5e-4, "{p}: {}", normal_quantile(p));
+        }
+        // More tests bring the factor down towards the plain quantile.
+        let factor = |tests| life_reduction(&WireFatigueScatter { log_life_sd: 0.359, survival_percent: 97.7, tests });
+        assert!((factor(None) - 5.2).abs() < 0.05 && (factor(Some(9)) - 21.7).abs() < 0.1, "{} {}", factor(None), factor(Some(9)));
+        assert!(factor(Some(100_000)) < 1.02 * factor(None) && factor(Some(50)) < factor(Some(9)));
+        assert!((life_reduction(&WireFatigueScatter { log_life_sd: 2.0, survival_percent: 50.0, tests: None }) - 1.0).abs() < 2e-3);
+    }
+
+    /// The design curve is the median curve with every life divided by one factor. A stress just under
+    /// the median endurance limit is no longer cleared, and the summary shows both lives.
+    #[test]
+    fn a_design_curve_shortens_every_life_and_lowers_the_limit() {
+        for points in [Vec::new(), measured(&[(1e4, 380e6), (1e5, 280e6), (2e6, 210e6)])] {
+            let cfg = WireFatigueConfig { sn_curve: points, ..scattered(0.2, 97.7, Some(20)) };
+            let (design, median) = (Curve::new(&cfg, None), Curve::median(&cfg, None));
+            let factor = life_reduction(cfg.scatter.as_ref().expect("scatter"));
+            for s in [215e6, 260e6, 330e6, 370e6] {
+                assert!((median.life(s) / design.life(s) / factor - 1.0).abs() < 1e-9, "{s}: {} {}", median.life(s), design.life(s));
+            }
+            assert!(design.endurance_pa < median.endurance_pa);
+            assert_eq!(median.life(199e6), f64::INFINITY);
+            let near = design.life(199e6);
+            assert!(near.is_finite() && near > design.life(201e6), "{near}");
+            assert_eq!(design.life(0.999 * design.endurance_pa), f64::INFINITY);
+            // The safety factor for the design life and the damage read the design curve.
+            let point = design.evaluate(&axial(-1.0, 240e6));
+            let at_limit = design.evaluate(&axial(-1.0, 240e6 * point.sf));
+            assert!((at_limit.life / cfg.design_cycles - 1.0).abs() < 1e-6 || at_limit.life == f64::INFINITY, "{at_limit:?}");
+        }
+        let run = |cfg: WireFatigueConfig| solve(&oracle_bar_job("design", 240e6, cfg)).summary;
+        let median = run(oracle_config(-1.0, WireMeanStressCorrection::Goodman)).fatigue.expect("fatigue");
+        let summary = run(scattered(0.2, 97.7, None));
+        let f = summary.fatigue.expect("fatigue");
+        assert!((f.median_life_cycles.expect("median") / median.min_life_cycles - 1.0).abs() < 1e-6 && median.median_life_cycles.is_none());
+        let factor = life_reduction(&WireFatigueScatter { log_life_sd: 0.2, survival_percent: 97.7, tests: None });
+        assert!((median.min_life_cycles / f.min_life_cycles / factor - 1.0).abs() < 1e-6, "{f:?}");
+        assert!((f.max_damage / median.max_damage / factor - 1.0).abs() < 1e-6, "{f:?}");
+    }
+
+    /// Published lengths, read off the figures at round strengths; none outside the published range.
+    #[test]
+    fn notch_lengths_follow_the_published_curves() {
+        let ksi = 6.894757293168e6;
+        let root = |m, s: f64| neuber_length_root(m, s * ksi).map(|v| v / 0.0254f64.sqrt());
+        let close = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-9);
+        assert!(close(root(WireNotchMaterial::Steel, 100.0), 0.0625) && close(root(WireNotchMaterial::Steel, 105.0), 0.05875));
+        assert!(close(root(WireNotchMaterial::AluminiumHeatTreated, 80.0), 0.129));
+        assert!(close(root(WireNotchMaterial::AluminiumStrainHardened, 20.0), 0.255));
+        for (m, low, high) in [
+            (WireNotchMaterial::Steel, 49.0, 251.0),
+            (WireNotchMaterial::AluminiumHeatTreated, 13.9, 91.0),
+            (WireNotchMaterial::AluminiumStrainHardened, 11.0, 46.0),
+        ] {
+            assert!(root(m, low).is_none() && root(m, high).is_none(), "{m:?}");
+            let steps: Vec<f64> = (0..=100).filter_map(|i| root(m, low + 1.1 + (high - low - 2.2) * f64::from(i) / 100.0)).collect();
+            assert!(steps.len() == 101 && steps.windows(2).all(|w| w[1] < w[0]), "{m:?}: stronger means shorter");
+        }
+    }
+
+    /// The allowance for small notches never touches the verdict. It changes nothing on a uniform bar
+    /// or a bent one, and is refused where the surface carries the load or no length is published.
+    #[test]
+    fn a_part_without_a_notch_gets_no_notch_allowance() {
+        let with = |cfg: WireFatigueConfig, m| WireFatigueConfig { notch_material: Some(m), ..cfg };
+        let base = oracle_config(-1.0, WireMeanStressCorrection::Goodman);
+        let plain = solve(&oracle_bar_job("pull", 240e6, base.clone())).summary.fatigue.expect("fatigue");
+        let out = solve(&oracle_bar_job("pull", 240e6, with(base.clone(), WireNotchMaterial::Steel))).summary;
+        let f = out.fatigue.expect("fatigue");
+        let n = f.notch_estimate.as_ref().expect("estimate");
+        assert!((n.stress_factor - 1.0).abs() < 2e-3 && (n.life_cycles / f.min_life_cycles - 1.0).abs() < 0.03, "{n:?} {f:?}");
+        assert_eq!((f.min_life_cycles, f.max_damage, f.min_fatigue_sf), (plain.min_life_cycles, plain.max_damage, plain.min_fatigue_sf));
+        assert!(plain.notch_estimate.is_none());
+
+        let mut bent = oracle_bar_job("bent", 0.0, with(base.clone(), WireNotchMaterial::Steel));
+        bent.mesh.target_size_m = Some(0.004);
+        bent.loads = vec![fx_sim_wire::WireLoad::RemoteLoad {
+            name: "Turn".into(),
+            face_names: vec!["X_MAX".into()],
+            face_refs: Vec::new(),
+            point_m: Some([0.1, 0.005, 0.005]),
+            force_n: [0.0; 3],
+            moment_n_m: [0.0, 40.0, 0.0],
+        }];
+        let stress_factor = |job: &WireJob| solve(job).summary.fatigue.and_then(|f| f.notch_estimate).map(|n| n.stress_factor);
+        assert!(stress_factor(&bent).is_none_or(|f| f > 0.98), "{:?}", stress_factor(&bent));
+
+        let pressure = |face: &str, pressure_pa: f64, base: &WireFatigueConfig| {
+            let load = fx_sim_wire::WireLoad::Pressure { name: "Pressure".into(), face_names: vec![face.into()], face_refs: Vec::new(), pressure_pa };
+            let mut job = crate::quarter_cylinder_job("pressed", vec![load]);
+            job.fatigue = Some(with(base.clone(), WireNotchMaterial::Steel));
+            solve(&job).summary
+        };
+        let inside = pressure("INNER_CYL", 60e6, &base);
+        assert!(inside.fatigue.expect("fatigue").notch_estimate.is_none());
+        assert!(inside.warnings.iter().any(|w| w.contains("carries a load on its surface")), "{:?}", inside.warnings);
+        // Pressed from outside the bore is free, and its stress falls inwards like at a mild notch.
+        let n = pressure("OUTER_CYL", 60e6, &base).fatigue.and_then(|f| f.notch_estimate).expect("estimate");
+        assert!((0.9..0.999).contains(&n.stress_factor) && n.position_m[0].hypot(n.position_m[1]) < 0.0201, "{n:?}");
+
+        // A long life is not an infinite one: the warning gives its number.
+        let long = WireFatigueConfig { endurance_pa: 1e6, endurance_cycles: 1e14, ..base.clone() };
+        let out = pressure("OUTER_CYL", 1e6, &long);
+        let n = out.fatigue.and_then(|f| f.notch_estimate).expect("estimate");
+        let told = out.warnings.iter().find(|w| w.contains("Neuber's allowance")).expect("a warning");
+        assert!(n.life_cycles > INFINITE_LIFE && !told.contains("infinite"), "{n:?} {told}");
+
+        let weak = WireFatigueConfig { ultimate_pa: 300e6, endurance_pa: 100e6, ..base };
+        let out = solve(&oracle_bar_job("weak", 150e6, with(weak, WireNotchMaterial::Steel))).summary;
+        assert!(out.fatigue.expect("fatigue").notch_estimate.is_none());
+        assert!(out.warnings.iter().any(|w| w.contains("no notch length is published")), "{:?}", out.warnings);
     }
 
     #[test]
@@ -1700,6 +2119,14 @@ mod tests {
             ("point below one cycle", WireFatigueConfig { sn_curve: measured(&[(0.5, 400e6), (1e5, 250e6)]), ..ok.clone() }),
             ("point above Sut", WireFatigueConfig { sn_curve: measured(&[(1e3, 501e6), (1e5, 250e6)]), ..ok.clone() }),
             ("point below Se", WireFatigueConfig { sn_curve: measured(&[(1e4, 400e6), (1e7, 199e6)]), ..ok.clone() }),
+            ("sd NaN", scattered(f64::NAN, 97.7, None)),
+            ("sd 0", scattered(0.0, 97.7, None)),
+            ("sd 3", scattered(3.0, 97.7, None)),
+            ("survival below half", scattered(0.2, 49.0, None)),
+            ("survival 100", scattered(0.2, 100.0, None)),
+            ("survival NaN", scattered(0.2, f64::NAN, None)),
+            ("4 tests", scattered(0.2, 97.7, Some(4))),
+            ("scatter on a flat curve", WireFatigueConfig { endurance_pa: 480e6, ..scattered(0.2, 97.7, None) }),
         ];
         for (what, cfg) in cases {
             let err = validate(&cfg).expect_err(what);

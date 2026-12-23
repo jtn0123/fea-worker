@@ -943,6 +943,8 @@ fn phase_5c_fatigue_and_shell_round_trip() {
         design_cycles: 2e5,
         mean_stress: WireMeanStressCorrection::Gerber,
         sn_curve: vec![WireSnPoint { cycles: 1e4, amplitude_pa: 400e6 }, WireSnPoint { cycles: 1e6, amplitude_pa: 220e6 }],
+        scatter: Some(WireFatigueScatter { log_life_sd: 0.2, survival_percent: 97.7, tests: Some(12) }),
+        notch_material: Some(WireNotchMaterial::AluminiumHeatTreated),
     });
     job.shell = Some(WireShellSection { face_names: vec!["F1:+z".into()], thickness_m: 0.001, offset: 0.25 });
     let text = serde_json::to_string_pretty(&job).expect("job");
@@ -965,10 +967,22 @@ fn phase_5c_fatigue_and_shell_round_trip() {
             design_cycles: 1e6,
             mean_stress: WireMeanStressCorrection::Goodman,
             sn_curve: Vec::new(),
+            scatter: None,
+            notch_material: None,
         }
     );
-    // Settings without a measured curve are written as an older worker expects them.
-    assert!(!serde_json::to_value(&bare).expect("fatigue").as_object().expect("object").contains_key("sn_curve"));
+    // Settings without a measured curve, scatter or notch material are written as an older worker expects them.
+    let written = serde_json::to_value(&bare).expect("fatigue");
+    for key in ["sn_curve", "scatter", "notch_material"] {
+        assert!(!written.as_object().expect("object").contains_key(key), "{key}");
+    }
+    for (m, tag) in [
+        (WireNotchMaterial::Steel, "steel"),
+        (WireNotchMaterial::AluminiumHeatTreated, "aluminium_heat_treated"),
+        (WireNotchMaterial::AluminiumStrainHardened, "aluminium_strain_hardened"),
+    ] {
+        assert_eq!(serde_json::to_value(m).expect("tag"), serde_json::json!(tag));
+    }
     assert!(serde_json::from_value::<WireFatigueConfig>(serde_json::json!({ "ultimate_pa": 1.0 })).is_err());
     let bare: WireShellSection = serde_json::from_value(serde_json::json!({ "thickness_m": 0.002 })).expect("bare shell");
     assert_eq!(bare, WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
@@ -1018,6 +1032,14 @@ fn phase_5c_fatigue_and_shell_round_trip() {
             life_at_110_percent_cycles: 41_000.0,
             unaveraged_life_cycles: Some(70_000.0),
             yield_relaxed_life_cycles: None,
+        }),
+        median_life_cycles: Some(200_000.0),
+        notch_estimate: Some(WireFatigueNotchEstimate {
+            life_cycles: 150_000.0,
+            safety_factor: 0.8,
+            position_m: [0.01, 0.0, 0.002],
+            stress_factor: 0.9,
+            notch_radius_m: Some(0.5e-3),
         }),
     });
     summary.volume_field_file = Some("volume_field.bin".into());
@@ -1537,7 +1559,9 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
             "drop_velocity_mode",
             "fatigue_design_life_sf",
             "fatigue_measured_curve",
+            "fatigue_notch_support",
             "fatigue_per_body",
+            "fatigue_scatter",
             "fatigue_signed_stress",
             "shell_offset_end_load",
             "thermal_boundary_heat",
@@ -1670,6 +1694,8 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
             },
         ],
         governing: None,
+        median_life_cycles: None,
+        notch_estimate: None,
     };
     let text = serde_json::to_string_pretty(&fatigue).expect("fatigue");
     assert_eq!(serde_json::from_str::<WireFatigueSummary>(&text).expect("fatigue parses"), fatigue);

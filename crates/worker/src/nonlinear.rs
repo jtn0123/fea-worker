@@ -231,14 +231,15 @@ pub fn validate_control(job: &WireJob, arc: Option<&WireArcLength>, preload_load
     }
     // A pressure that turns with the deforming face cannot be given a load path of its own.
     let large_deformation = matches!(job.analysis, WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, .. });
-    if large_deformation && !preload_loads.is_empty() {
-        if let Some(pressure) = crate::active_loads(job).into_iter().find(|l| matches!(l, WireLoad::Pressure { .. })) {
-            return Err(WorkerError::invalid_hint(
-                Some(pressure.name()),
-                format!("the pressure '{}' cannot be used in a study with preloads while large deformation is on", pressure.name()),
-                "Turn large deformation off if the part hardly moves, or apply the pressure as a force on the face.",
-            ));
-        }
+    if large_deformation
+        && !preload_loads.is_empty()
+        && let Some(pressure) = crate::active_loads(job).into_iter().find(|l| matches!(l, WireLoad::Pressure { .. }))
+    {
+        return Err(WorkerError::invalid_hint(
+            Some(pressure.name()),
+            format!("the pressure '{}' cannot be used in a study with preloads while large deformation is on", pressure.name()),
+            "Turn large deformation off if the part hardly moves, or apply the pressure as a force on the face.",
+        ));
     }
     let mut seen = BTreeSet::new();
     for name in preload_loads {

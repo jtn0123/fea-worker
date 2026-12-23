@@ -11,6 +11,7 @@ mod harmonic;
 mod joint_check;
 mod modal;
 mod nonlinear;
+mod notch;
 mod oracles;
 mod progress;
 mod psd;
@@ -4937,6 +4938,8 @@ mod tests {
                 design_cycles: CYCLES,
                 mean_stress: WireMeanStressCorrection::Goodman,
                 sn_curve: Vec::new(),
+                scatter: None,
+                notch_material: None,
             };
             let infinite = peak <= limit;
             let life = if infinite { fatigue::INFINITE_LIFE } else { fatigue::basquin_life_exact(peak, cfg.ultimate_pa, limit, CYCLES) };
