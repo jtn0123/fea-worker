@@ -229,6 +229,17 @@ pub fn validate_control(job: &WireJob, arc: Option<&WireArcLength>, preload_load
             ));
         }
     }
+    // A pressure that turns with the deforming face cannot be given a load path of its own.
+    let large_deformation = matches!(job.analysis, WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, .. });
+    if large_deformation && !preload_loads.is_empty() {
+        if let Some(pressure) = crate::active_loads(job).into_iter().find(|l| matches!(l, WireLoad::Pressure { .. })) {
+            return Err(WorkerError::invalid_hint(
+                Some(pressure.name()),
+                format!("the pressure '{}' cannot be used in a study with preloads while large deformation is on", pressure.name()),
+                "Turn large deformation off if the part hardly moves, or apply the pressure as a force on the face.",
+            ));
+        }
+    }
     let mut seen = BTreeSet::new();
     for name in preload_loads {
         if !seen.insert(name.as_str()) {
@@ -1498,6 +1509,26 @@ mod tests {
             assert_eq!(wire.code, WireErrorCode::InvalidInput, "{want}: {}", wire.message);
             assert!(wire.message.contains(want), "{want}: {}", wire.message);
         }
+    }
+
+    /// With large deformation on, a pressure next to a preload is refused before meshing, by name
+    /// and with a way out; with it off the same study solves.
+    #[test]
+    fn a_pressure_in_a_preloaded_study_needs_small_deformation() {
+        let mut job = preload_blocks_job();
+        job.loads.push(WireLoad::Pressure { name: "Air".into(), face_refs: Vec::new(), face_names: vec!["A:X_MIN".into()], pressure_pa: 0.0 });
+        let mut set = |on: bool| {
+            if let WireAnalysisType::NonlinearStatic { nonlinear_geometry, preload_loads, .. } = &mut job.analysis {
+                *nonlinear_geometry = on;
+                let preloads = preload_loads.clone();
+                return validate_control(&job, None, &preloads).map_err(|e| e.to_wire());
+            }
+            unreachable!("a nonlinear study")
+        };
+        let refused = set(true).unwrap_err();
+        assert_eq!(refused.owner.as_deref(), Some("Air"));
+        assert!(refused.message.contains("large deformation") && refused.hint.is_some(), "{refused:?}");
+        assert!(set(false).is_ok());
     }
 
     #[test]

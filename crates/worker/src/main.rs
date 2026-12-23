@@ -2388,6 +2388,20 @@ fn static_results(
         body_safety_factor(job.material.yield_pa, max_von_mises_pa)
     };
 
+    if !matches!(job.analysis, WireAnalysisType::NonlinearStatic { nonlinear_geometry: true, .. }) {
+        let solver_idx = label_index(&res.nodes);
+        let moved = |n: usize| res.displacement.get(*solver_idx.get(&u32::try_from(n + 1).ok()?)?).copied();
+        let remedy = "Use a Nonlinear Static study with large deformation on.";
+        if layout.is_multi() {
+            let bodies = layout.ids.iter().zip(&layout.node_ranges);
+            warnings.extend(
+                bodies.filter_map(|(id, nodes)| large_shape_change_warning(shape_change(&qmesh.points, moved, nodes.clone()), Some(id), remedy)),
+            );
+        } else {
+            warnings.extend(large_shape_change_warning(shape_change(&qmesh.points, moved, 0..qmesh.points.len()), None, remedy));
+        }
+    }
+
     let applied = res.applied_total;
     let reaction = res.reaction_total;
     let force_residual_n = vec3_norm([applied[0] + reaction[0], applied[1] + reaction[1], applied[2] + reaction[2]]);
@@ -2508,6 +2522,39 @@ fn complete_safety_factor<'a>(bodies: impl IntoIterator<Item = (&'a str, f64, Op
         }
     }
     minimum.filter(|_| complete)
+}
+
+/// A body that changes shape or turns by more than this share of its own size is outside what a
+/// small-displacement study can predict: an end-loaded cantilever at 0.1 is about 1% off, and the
+/// error grows with the square.
+const LARGE_SHAPE_CHANGE: f64 = 0.10;
+
+/// The largest change of shape or turn of the nodes in `nodes` against their size: the range of
+/// their displacements over the diagonal of their bounding box. A shift as a whole does not count.
+pub(crate) fn shape_change(points: &[[f64; 3]], displacement: impl Fn(usize) -> Option<[f64; 3]>, nodes: std::ops::Range<usize>) -> f64 {
+    let empty = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let (mut at, mut moved) = (empty, empty);
+    for n in nodes {
+        let (Some(p), Some(u)) = (points.get(n), displacement(n)) else { continue };
+        for (range, v) in [(&mut at, p), (&mut moved, &u)] {
+            range.0 = std::array::from_fn(|c| range.0[c].min(v[c]));
+            range.1 = std::array::from_fn(|c| range.1[c].max(v[c]));
+        }
+    }
+    let span = |(lo, hi): ([f64; 3], [f64; 3])| vec3_norm([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]);
+    let (size, change) = (span(at), span(moved));
+    if size.is_finite() && size > 0.0 && change.is_finite() { change / size } else { 0.0 }
+}
+
+/// The warning for a small-displacement result whose shape changed too much, if it did.
+pub(crate) fn large_shape_change_warning(change: f64, body: Option<&str>, remedy: &str) -> Option<String> {
+    let what = body.map_or_else(|| "The part".to_string(), |b| format!("'{b}'"));
+    (change > LARGE_SHAPE_CHANGE).then(|| {
+        format!(
+            "{what} bends or turns by {:.0}% of its size, too far for this study, which assumes small movement. Displacement and stress may be well off. {remedy}",
+            100.0 * change
+        )
+    })
 }
 
 /// Per-body results of a solved multi-body static study (nothing for one body): each body's
@@ -4151,6 +4198,41 @@ mod tests {
         let (summary, _) = run(&job).0.expect("two loads solve");
         assert!((summary.applied_force_n[0] - 1000.0).abs() < 1e-9, "{:?}", summary.applied_force_n);
         assert!((summary.max_displacement_m - 5e-6).abs() < 5e-9, "{}", summary.max_displacement_m);
+    }
+
+    /// A cantilever's tip moving 0.06 and 0.16 of its length: only the second is said. Moving as a
+    /// whole is no change of shape.
+    #[test]
+    fn a_shape_change_too_large_for_a_linear_study_is_said() {
+        let warned = |force_n: f64| {
+            let mut job = oracles::job(
+                "large-bending",
+                build_box_geometry_mm(200.0, 10.0, 10.0),
+                oracles::mesh(0.008),
+                vec![oracles::fixed("Clamp", &["X_MIN"])],
+                Vec::new(),
+            );
+            job.loads = vec![WireLoad::ForceOnFaces {
+                name: "Tip".into(),
+                face_refs: Vec::new(),
+                face_names: vec!["X_MAX".into()],
+                force_n: [0.0, force_n, 0.0],
+            }];
+            let (summary, _) = run(&job).0.expect("the cantilever solves");
+            println!("{} of the length: {:?}", summary.max_displacement_m / 0.2, summary.warnings);
+            (summary.max_displacement_m / 0.2, summary.warnings.iter().any(|w| w.contains("bends or turns by")))
+        };
+        // F = 3 E I (w / L) / L².
+        let per_share = 3.0
+            * oracles::job("e", build_box_geometry_mm(1.0, 1.0, 1.0), oracles::mesh(1.0), Vec::new(), Vec::new()).material.young_pa
+            * 0.01_f64.powi(4)
+            / 12.0
+            / 0.04;
+        let (small, large) = (warned(0.06 * per_share), warned(0.16 * per_share));
+        assert!((small.0 - 0.06).abs() < 0.003 && !small.1, "{small:?}");
+        assert!((large.0 - 0.16).abs() < 0.008 && large.1, "{large:?}");
+        let points = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        assert_eq!(shape_change(&points, |_| Some([5.0, 0.0, 0.0]), 0..3), 0.0);
     }
 
     fn code_and_hint(job: &WireJob) -> (WireErrorCode, Option<String>, Option<String>) {

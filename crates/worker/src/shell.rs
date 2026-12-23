@@ -2483,6 +2483,8 @@ fn solve_static_shell(job: &WireJob, sh: &WireShellSection, built: ShellModel, p
     let at = |i: usize| u32::try_from(i + 1).ok().and_then(|l| index.get(&l)).copied();
     let u: Vec<[f64; 3]> = (0..n).map(|i| at(i).and_then(|k| res.displacement.get(k)).copied().unwrap_or_default()).collect();
     let skins = skin_stress(&mesh, &res);
+    let change = crate::shape_change(&mesh.points, |i| u.get(i).copied(), 0..n);
+    warnings.extend(crate::large_shape_change_warning(change, None, "Model it as a solid in a Nonlinear Static study with large deformation on."));
 
     let max_displacement_m = u.iter().map(|d| vec3_norm(*d)).filter(|v| v.is_finite()).fold(0.0, f64::max);
     let max_von_mises_pa = skins.node_vm.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);

@@ -272,6 +272,63 @@ fn mode_parts<'a>(settings: &PsdSettings, freq: &'a FrequencyResult, res: &PsdRe
     superposed.skip(rigid).zip(&res.modal_rms).map(part).collect()
 }
 
+/// Share of the counted modes' inertia force above which the force of the mass no counted mode
+/// carries is reported. That force follows the base and hardly keeps step with the resonances, so
+/// the two add as squares: at 0.3 the total grows by 4%.
+const LEFT_OUT_WARN_REL: f64 = 0.30;
+
+/// The highest frequency (Hz) at which the table still shakes the base.
+fn highest_shaken_hz(table: &[[f64; 2]]) -> f64 {
+    let last = table.iter().rposition(|p| p[1] > 0.0);
+    last.and_then(|i| table.get(i + 1).or_else(|| table.get(i))).map_or(0.0, |p| p[0])
+}
+
+/// What the response leaves out: resonances between the highest counted mode and the top of the
+/// PSD, and the force of the mass that no counted mode carries, `(M − Σ Γᵢ²) a_rms`, against the
+/// counted modes' own, `√Σ (Γᵢ ωᵢ² q_rms,i)²`.
+fn left_out_warnings(settings: &PsdSettings, freq: &FrequencyResult, res: &PsdResult, parts: &[joint_check::ModePart<'_>]) -> Vec<String> {
+    let along = |v: &[f64; 3]| v.iter().zip(res.direction).map(|(x, d)| x * d).sum::<f64>();
+    let counted = settings.max_modes as usize;
+    let highest = freq.modes.iter().take(counted).map(|m| m.frequency).filter(|f| f.is_finite()).fold(0.0, f64::max);
+    let top = highest_shaken_hz(&settings.psd_table);
+    let more = if settings.max_modes < MAX_PSD_MODES {
+        format!("Raise the number of modes (up to {MAX_PSD_MODES})")
+    } else {
+        "This is the most modes a study can combine, so limit the input to the frequencies that matter or check the part another way".to_string()
+    };
+    let mut out = Vec::new();
+    if freq.modes.len() >= counted && highest < top {
+        out.push(format!(
+            "The {counted} modes combined reach only {highest:.0} Hz, but the shaking goes up to {top:.0} Hz. Resonances above {highest:.0} Hz are left out, so displacement and stress may be too low. {more}."
+        ));
+    }
+    let mass: f64 = freq.total_mass_axis.iter().zip(res.direction).map(|(m, d)| m * d * d).sum();
+    let carried: f64 = freq.modes.iter().take(counted).map(|m| along(&m.participation).powi(2)).sum();
+    let missing = (mass - carried).max(0.0);
+    let resonant = freq
+        .modes
+        .iter()
+        .take(counted)
+        .skip(counted.min(freq.modes.len()).saturating_sub(parts.len()))
+        .zip(&res.modal_rms)
+        .map(|(m, rms)| (along(&m.participation) * m.eigenvalue * rms).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let rigid = missing * res.input_rms_acceleration;
+    if mass > 0.0 && rigid > LEFT_OUT_WARN_REL * resonant {
+        let force = if rigid > resonant {
+            "more force than was counted".to_string()
+        } else {
+            format!("a force of about {:.0}% of the one counted", 100.0 * rigid / resonant)
+        };
+        out.push(format!(
+            "{:.0}% of the mass moves with modes that were not combined. It would add {force}, so displacement and stress may be too low. {more}.",
+            100.0 * missing / mass
+        ));
+    }
+    out
+}
+
 /// Solve a prepared random vibration study: the modes, their PSD superposition, the 1σ / 3σ
 /// fields and the summary.
 pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
@@ -290,6 +347,7 @@ pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
     warnings.extend(res.warnings.iter().cloned());
     let modes = mode_parts(&settings, &freq, &res);
+    warnings.extend(left_out_warnings(&settings, &freq, &res, &modes));
     let dual = joint_check::DualTies { ties: &dual_ties, names: &tie_names, weights: &tie_mortar_weights };
     warnings.extend(fieldcraft_parallel::with_threads(threads, || {
         joint_check::mode_warnings(&dual, &model, PSD_STEP, &qmesh, &modes, &settings.shaking(), &limits)
@@ -452,6 +510,35 @@ pub fn psd_cantilever_oracle() -> OracleResult<Vec<Check>> {
     psd_cantilever_checks(&out)
 }
 
+/// The largest relative error of the 1σ von Mises stress on the shaken faces, between 15% and 60%
+/// of the length, against the first mode's bending stress `E (h/2) |ψ''(x)| Γ₁ q₁`, where
+/// `ψ'' = β² (cosh βx + cos βx − σ (sinh βx + sin βx))` and `q₁` is Miles' response. The second
+/// mode lies above the band and adds under 0.2% there.
+fn bending_stress_error(surface: &WireSurfaceField, young_pa: f64, miles_m: f64) -> OracleResult<f64> {
+    let frame = surface.frames.first().ok_or("no 1σ frame")?;
+    let vm = frame.fields.iter().find(|f| f.name == volume_field::VON_MISES).ok_or("no 1σ stress")?;
+    let low = |axis: usize| surface.positions_m.iter().map(|p| f64::from(p[axis])).fold(f64::INFINITY, f64::min);
+    let (x0, y0) = (low(0), low(1));
+    let bl = modal::BETA1_CLAMPED_FREE;
+    let beta = bl / modal::BAR_L_M;
+    let sigma = (bl.cosh() + bl.cos()) / (bl.sinh() + bl.sin());
+    let gamma = 2.0 * sigma / bl;
+    let (mut worst, mut seen) = (0.0_f64, 0_usize);
+    for (p, &got) in surface.positions_m.iter().zip(&vm.values) {
+        let (x, y) = (f64::from(p[0]) - x0, f64::from(p[1]) - y0);
+        let on_face = y.abs() < 1e-6 || (y - modal::BAR_H_M).abs() < 1e-6;
+        if !on_face || !(0.15..=0.6).contains(&(x / modal::BAR_L_M)) {
+            continue;
+        }
+        let bx = beta * x;
+        let curvature = beta * beta * (bx.cosh() + bx.cos() - sigma * (bx.sinh() + bx.sin())) * gamma * miles_m;
+        let expected = young_pa * 0.5 * modal::BAR_H_M * curvature;
+        worst = worst.max((f64::from(got) / expected - 1.0).abs());
+        seen += 1;
+    }
+    if seen < 20 { Err("too few surface points on the shaken faces".into()) } else { Ok(worst) }
+}
+
 pub fn psd_cantilever_checks(out: &SolveOutput) -> OracleResult<Vec<Check>> {
     let p = out.summary.psd.as_ref().ok_or("the random vibration study wrote no PSD summary")?;
     let f1 = p.modal_frequencies_hz.first().copied().ok_or("no elastic mode was extracted")?;
@@ -460,6 +547,7 @@ pub fn psd_cantilever_checks(out: &SolveOutput) -> OracleResult<Vec<Check>> {
     let s0_si = ORACLE_S0_G2_HZ * G0 * G0;
     let miles_tip = CANTILEVER_TIP_PARTICIPATION * miles_rms_m(f1, s0_si, ORACLE_ZETA);
     let surface = WireSurfaceField::from_bytes(&out.surface_field.to_bytes()?)?;
+    let stress_error = bending_stress_error(&surface, psd_cantilever_job().material.young_pa, miles_rms_m(f1, s0_si, ORACLE_ZETA))?;
     let frames_ok = surface.frames.len() == 2
         && surface.frames.first().is_some_and(|f| f.label == FRAME_1SIGMA)
         && surface.frames.get(1).is_some_and(|f| f.label == FRAME_3SIGMA)
@@ -471,9 +559,9 @@ pub fn psd_cantilever_checks(out: &SolveOutput) -> OracleResult<Vec<Check>> {
         Check::new("input RMS acceleration (g) vs √(S₀ Δf) = 3.1305", p.input_rms_g, input_rms_g, 0.005),
         Check::at_most("|max disp 3σ / (3 × 1σ) − 1|", rel(p.max_disp_3sigma_m, 3.0 * p.max_disp_1sigma_m), 1e-6),
         Check::at_most("|max σ_vm 3σ / (3 × 1σ) − 1|", rel(p.max_von_mises_3sigma_pa, 3.0 * p.max_von_mises_1sigma_pa), 1e-6),
-        Check::new("1σ tip displacement (m) vs Miles 1.566·√(π f₁ S₀ / 4ζω₁⁴)", p.max_disp_1sigma_m, miles_tip, 0.10),
+        Check::new("1σ tip displacement (m) vs Miles 1.566·√(π f₁ S₀ / 4ζω₁⁴)", p.max_disp_1sigma_m, miles_tip, 0.02),
         Check::at_least("modes superposed", p.modes_used as f64, 2.0),
-        Check::at_least("1σ peak von Mises (Pa) > 0", p.max_von_mises_1sigma_pa, 1.0),
+        Check::at_most("largest |1σ bending stress / first mode's exact − 1| on the shaken faces", stress_error, 0.05),
         Check::new("FXSF v2 frames '1σ RMS' and '3σ Peak' decode", f64::from(u8::from(frames_ok)), 1.0, 0.0),
         Check::new("FXVF v1 3σ field decodes", f64::from(u8::from(volume_ok)), 1.0, 0.0),
     ])
@@ -518,6 +606,31 @@ mod tests {
         let sf = out.summary.min_safety_factor.expect("steel has a yield stress");
         assert!((sf - 250e6 / p.max_von_mises_3sigma_pa).abs() < 1e-9 * sf);
         assert!(out.summary.modal.is_some());
+        let left_out = |w: &String| w.contains("left out") || w.contains("not combined");
+        assert!(!out.summary.warnings.iter().any(left_out), "{:?}", out.summary.warnings);
+    }
+
+    /// Too few modes for the band is said, and so is mass that no counted mode moves.
+    #[test]
+    fn what_the_modes_leave_out_is_said() {
+        let said = |modes: u32, top: f64, direction: [f64; 3]| {
+            let job = with(psd_cantilever_job(), |a| {
+                if let WireAnalysisType::RandomVibration { max_modes, psd_table, direction: d, .. } = a {
+                    (*max_modes, *d) = (modes, direction);
+                    *psd_table = vec![[20.0, 0.01], [top, 0.01]];
+                }
+            });
+            let warnings = FieldCraftBackend.solve(&job, &mut no_progress()).unwrap().summary.warnings;
+            println!("{modes} modes to {top} Hz along {direction:?}: {warnings:?}");
+            (warnings.iter().any(|w| w.contains("are left out")), warnings.iter().any(|w| w.contains("were not combined")))
+        };
+        // The second pair of bending modes is near 1280 Hz.
+        assert!(said(2, 1000.0, [0.0, 1.0, 0.0]).0);
+        assert_eq!(said(4, 1000.0, [0.0, 1.0, 0.0]), (false, false));
+        assert!(said(4, 3000.0, [0.0, 1.0, 0.0]).0);
+        // Along the bar the first four modes only bend: nothing counted moves its mass.
+        assert_eq!(said(4, 1000.0, [1.0, 0.0, 0.0]), (false, true));
+        assert_eq!(highest_shaken_hz(&[[20.0, 0.1], [50.0, 0.1], [80.0, 0.0], [90.0, 0.0]]), 80.0);
     }
 
     /// The modes' parts, combined as the check of bonded joints combines them, are the solver's
