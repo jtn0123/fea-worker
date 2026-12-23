@@ -40,15 +40,42 @@ jobs:
   # The slow tests in parts, side by side. "Other tests" runs whatever the named parts leave out,
   # by the same names, so every test runs in exactly one part.
   tests:
-    name: ${{ matrix.part.name }} (${{ matrix.os.name }})
-    runs-on: ${{ matrix.os.runner }}
+    name: ${{ matrix.part.name }} (Linux)
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - { name: Linux, runner: ubuntu-latest }
-          - { name: macOS Apple Silicon, runner: macos-latest }
+        part:
+          - { name: Airflow tests, run: "cargo test --locked --release -- cfd::" }
+          - { name: Contact tests, run: "cargo test --locked --release -- seating:: nonlinear::" }
+          - { name: Other tests, run: "cargo test --locked --release -- --skip cfd:: --skip seating:: --skip nonlinear::" }
+          - { name: Self-test, run: "cargo run --locked --release -- self-test" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # One cache per system: the parts build the same crates.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: ${{ matrix.part.name == 'Other tests' }}
+
+      - name: ${{ matrix.part.name }}
+        run: ${{ matrix.part.run }}
+
+  # The same parts one after another: asked for several Macs at once, GitHub gave this
+  # repository one, and failed the jobs that had waited 15 minutes for theirs.
+  tests-macos:
+    name: ${{ matrix.part.name }} (macOS Apple Silicon)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
         part:
           - { name: Airflow tests, run: "cargo test --locked --release -- cfd::" }
           - { name: Contact tests, run: "cargo test --locked --release -- seating:: nonlinear::" }
@@ -70,7 +97,7 @@ jobs:
         run: ${{ matrix.part.run }}
 
       - name: Verify worker version JSON
-        if: matrix.part.name == 'Self-test' && runner.os == 'macOS'
+        if: matrix.part.name == 'Self-test'
         run: |
           out="$(./target/release/fea-worker version --json)"
           printf '%s\n' "$out"
