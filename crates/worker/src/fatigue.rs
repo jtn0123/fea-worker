@@ -255,7 +255,7 @@ struct Reduction {
     /// Median life over design life ([`life_reduction`]).
     life: f64,
     /// Design strength over median strength at the same life: the reduction in life along the slope of the
-    /// whole curve. On a straight line both say the same. Where a curve flattens out, a scatter in life
+    /// whole curve, or the usual scatter of an endurance limit if that takes off more. On a straight steep line both say the same. Where a curve flattens out, a scatter in life
     /// takes next to nothing off the strength, and this one counts.
     strength: f64,
 }
@@ -471,8 +471,8 @@ impl Curve {
         }
     }
 
-    /// The design curve below this median one. The endurance limit drops with the rest of the curve, and at
-    /// least by its own usual scatter ([`ENDURANCE_SD`]).
+    /// The design curve below this median one. At every life the strength drops at least by the usual
+    /// scatter of an endurance limit ([`ENDURANCE_SD`]).
     fn reduced(mut self, scatter: &WireFatigueScatter) -> Self {
         if self.points.is_empty() {
             let point = |cycles, amplitude_pa| WireSnPoint { cycles, amplitude_pa };
@@ -480,9 +480,10 @@ impl Curve {
         }
         let life = life_reduction(scatter);
         let slope = self.points.first().zip(self.points.last()).map_or(0.0, |(a, b)| Segment::between(*a, *b).b);
-        let strength = life.powf(slope);
+        // A curve that is flat throughout says nothing about strength through its lives either.
         let usual = 1.0 - ENDURANCE_SD * normal_quantile(0.01 * scatter.survival_percent);
-        self.endurance_pa *= strength.min(usual);
+        let strength = life.powf(slope).min(usual);
+        self.endurance_pa *= strength;
         self.reduction = Some(Reduction { life, strength });
         self
     }
@@ -1213,11 +1214,12 @@ fn qualification_warnings(cfg: &WireFatigueConfig, specs: &[BodySpec], curves: &
     let s_low = curves.first().map_or(LOW_CYCLE_FRACTION * cfg.ultimate_pa, Curve::cutoff_pa);
     let cutoff = if cfg.sn_curve.is_empty() { "0.9 S_ut low-cycle cutoff" } else { "low-cycle cutoff" };
     if cfg.design_cycles < LOW_CYCLE_N {
+        let allowable = curves.first().map_or(s_low, |c| c.allowable_stress_at_cycles(cfg.design_cycles));
         warnings.push(format!(
             "Fatigue: design life ({:.3e} cycles) is below the 1e3-cycle low-cycle limit of the high-cycle Basquin S–N model; allowable alternating \
-stress is capped at {:.1} MPa, and low-cycle life (< 1e3 cycles) requires a strain-life analysis",
+stress is taken as {:.1} MPa, and low-cycle life (< 1e3 cycles) requires a strain-life analysis",
             cfg.design_cycles,
-            s_low * 1e-6,
+            allowable * 1e-6,
         ));
     }
     for (spec, peak) in specs.iter().zip(peaks) {
@@ -2062,6 +2064,26 @@ mod tests {
         assert!((Curve::new(&steep, None).endurance_pa / 205e6 - 0.84).abs() < 1e-3);
     }
 
+    /// Curves that are flat throughout lose strength at every life too, not only at the endurance limit.
+    #[test]
+    fn a_design_curve_on_flat_points_loses_strength_at_every_life() {
+        for points in [&[(1e6, 210e6), (1e8, 205e6)][..], &[(1e5, 215e6), (1e6, 210e6), (1e8, 205e6)]] {
+            let cfg = WireFatigueConfig {
+                ultimate_pa: 560e6,
+                endurance_pa: 205e6,
+                endurance_cycles: 1e8,
+                sn_curve: measured(points),
+                ..scattered(0.359, 97.725, Some(9))
+            };
+            let (design, median) = (Curve::new(&cfg, None), Curve::median(&cfg, None));
+            for cycles in [1e5, 1e6, 1e7, 9e7, 1e9] {
+                let ratio = design.allowable_stress_at_cycles(cycles) / median.allowable_stress_at_cycles(cycles);
+                assert!(ratio <= 0.8401, "{points:?}, {cycles}: {ratio}");
+            }
+            assert!(design.life(201e6) < 1e6, "{points:?}: {}", design.life(201e6));
+        }
+    }
+
     /// The line through nine tests of 75S-T6 sheet starts at 13,000 cycles and 47.6 ksi. Above that, a
     /// design life is the median one over the factor, and not one cycle.
     #[test]
@@ -2108,20 +2130,20 @@ mod tests {
         assert!(has(&out, "do not hold out there"), "{out:?}");
     }
 
-    /// The design curve is the median curve with every life divided by one factor on a straight line, and
-    /// with less where the curve flattens out. A stress just under the median endurance limit is no
+    /// The design curve is the median curve with every life divided by one factor on a steep straight line, and
+    /// with less on a flat one or where the curve flattens out. A stress just under the median endurance limit is no
     /// longer cleared, and the summary shows both lives.
     #[test]
     fn a_design_curve_shortens_every_life_and_lowers_the_limit() {
-        for (straight, points) in
-            [(true, Vec::new()), (true, measured(&[(1e4, 380e6), (2e6, 210e6)])), (false, measured(&[(1e4, 380e6), (1e5, 280e6), (2e6, 210e6)]))]
+        for (steep, points) in
+            [(false, Vec::new()), (true, measured(&[(1e4, 380e6), (2e5, 210e6)])), (false, measured(&[(1e4, 380e6), (1e5, 280e6), (2e6, 210e6)]))]
         {
             let cfg = WireFatigueConfig { sn_curve: points, ..scattered(0.2, 97.7, Some(20)) };
             let (design, median) = (Curve::new(&cfg, None), Curve::median(&cfg, None));
             let factor = life_reduction(cfg.scatter.as_ref().expect("scatter"));
             for s in [215e6, 260e6, 330e6, 370e6] {
                 let shorter = median.life(s) / design.life(s) / factor;
-                assert!(shorter > 1.0 - 1e-9 && (!straight || shorter < 1.0 + 1e-9), "{s}: {} {}", median.life(s), design.life(s));
+                assert!(shorter > 1.0 - 1e-9 && (!steep || shorter < 1.0 + 1e-9), "{s}: {} {}", median.life(s), design.life(s));
             }
             assert!(design.endurance_pa < median.endurance_pa);
             assert_eq!(median.life(199e6), f64::INFINITY);
@@ -2139,8 +2161,9 @@ mod tests {
         let f = summary.fatigue.expect("fatigue");
         assert!((f.median_life_cycles.expect("median") / median.min_life_cycles - 1.0).abs() < 1e-6 && median.median_life_cycles.is_none());
         let factor = life_reduction(&WireFatigueScatter { log_life_sd: 0.2, survival_percent: 97.7, tests: None });
-        assert!((median.min_life_cycles / f.min_life_cycles / factor - 1.0).abs() < 1e-6, "{f:?}");
-        assert!((f.max_damage / median.max_damage / factor - 1.0).abs() < 1e-6, "{f:?}");
+        let shorter = median.min_life_cycles / f.min_life_cycles;
+        assert!(shorter >= factor * (1.0 - 1e-6), "{f:?}");
+        assert!((f.max_damage / median.max_damage / shorter - 1.0).abs() < 1e-6, "{f:?}");
     }
 
     /// Published lengths, read off the figures at round strengths; none outside the published range.

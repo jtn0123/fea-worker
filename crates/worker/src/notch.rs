@@ -511,7 +511,9 @@ impl<'a> Mesh<'a> {
         let fold = near.iter().map(|&n| self.fold(n, t)).fold(0.0, f64::max);
         let around = Surroundings { node: p, centre: sub(centre, p), elements: around, walls: &walls, loads: &loads, sigma, t, signed, fold };
         let lines = std::iter::once(steepest).chain((0..sides.len()).map(straight_in));
-        let profiles = lines.filter_map(|d| self.profile(&around, inside_walls(across(d, t)?, &walls)?));
+        // A direction can vanish (no gradient across the stress), but a line that cannot be followed refuses.
+        let directions = lines.filter_map(|d| inside_walls(across(d, t)?, &walls));
+        let profiles = directions.map(|d| self.profile(&around, d)).collect::<Option<Vec<_>>>()?.into_iter();
         profiles.min_by(|a, b| b.notched().cmp(&a.notched()).then(a.radius.total_cmp(&b.radius)))
     }
 
