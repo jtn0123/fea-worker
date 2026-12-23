@@ -43,7 +43,7 @@
 //! - No state with one body inside another is accepted, in any study. The load is tried again in
 //!   smaller increments ([`SHORTER`]) and refused if that does not help. After that every other
 //!   way to solve the study is tried once at most, so one that is refused has at most five solves
-//!   behind it that lost the contact. [`crate::passthrough`] says what this check cannot see.
+//!   of its load behind it that lost the contact, besides short checks as the springs are released. [`crate::passthrough`] says what this check cannot see.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -199,7 +199,7 @@ impl Loss {
     fn error(&self) -> Error {
         Error::NotConverged(match self {
             Loss::Passed(name) => format!(
-                "a load increment pushed the surfaces of the contact `{name}` through each other, and shorter increments did not avoid it; use a smaller initial increment and more increments, or larger elements at the contact. If the parts touch on faces that are not in the contact, add them"
+                "a load increment pushed the surfaces of the contact `{name}` through each other; use a smaller initial increment and more increments, or larger elements at the contact. If the parts touch on faces that are not in the contact, add them"
             ),
             Loss::Left(bodies) => format!("a load increment opened the contact that held {bodies}"),
         })
@@ -1190,6 +1190,21 @@ fn in_shorter(lost: Option<&Loss>, e: Error) -> Error {
     }
 }
 
+/// The error of the last way to solve a study when it stopped for its own reason: an earlier way
+/// had lost a contact as `lost` says.
+fn after_a_loss(lost: Option<&Loss>, e: Error) -> Error {
+    let Some(loss) = lost.filter(|_| may_retry(&e)) else { return e };
+    let because = |why: String| {
+        let Error::NotConverged(earlier) = loss.error() else { return why };
+        format!("{why}. (Before that, {earlier})")
+    };
+    match e {
+        Error::NotConverged(why) => Error::NotConverged(because(why)),
+        Error::Limit(why) => Error::Limit(because(why)),
+        e => e,
+    }
+}
+
 /// Whether the solver gave up on a residual that grew at the level of round-off. Only its message
 /// tells; one that reads otherwise counts as another failure.
 fn at_round_off(e: &Error) -> bool {
@@ -1379,6 +1394,8 @@ pub fn solve(model: &Model, limits: &Limits, contacts: &ContactModel, span: &Spa
             "The parts of the contact `{name}` overlap before the load where the solver finds no contact: deeper than about a sixth of the height of a mesh element, or on faces that are not in the contact. Contact force and pressure are missing there. Draw the parts so that they touch. An overlap does not model a press fit: the solver takes a small one out without any pressure"
         )).chain(watch.unwatched().iter().map(|name| format!(
             "Could not check whether the surfaces of the contact `{name}` pass through each other. Look at the deformed shape"
+        ))).chain(watch.unsupported(&seated.result)?.into_iter().map(|name| format!(
+            "A surface of the contact `{name}` presses into a face that is not in the contact. No contact force acts there, so the contact pressure beside it is too high. Add that face to the contact"
         ))).collect();
     }
     Ok(seated)
@@ -1432,7 +1449,7 @@ fn solve_watched(
     // The full springs to the full load, released there if the contact may hold the bodies. If a
     // contact was lost before, that is what keeps the study from its end, whatever stops this.
     let lost = tally.lost().filter(|_| matches!(staged, Staged::Failed));
-    let full = whole().map_err(|(e, _)| match (lost.filter(|_| may_retry(&e)).map_or(e, |loss| loss.error()), &staged) {
+    let full = whole().map_err(|(e, own)| match (after_a_loss(lost.filter(|_| own.is_none()).as_ref(), e), &staged) {
         (Error::NotConverged(why), Staged::HeldBySprings(hold)) => {
             let loose: Vec<&str> = springs.iter().zip(hold).filter(|(_, h)| **h != Hold::Contact).map(|(g, _)| g.label.as_str()).collect();
             if loose.is_empty() {
@@ -2093,6 +2110,10 @@ mod tests {
         assert!(why.contains("the residual grows. (") && why.contains("`Pin`"), "{why}");
         assert_eq!(in_shorter(Some(&left), later()).to_string(), later().to_string());
         assert_eq!(in_shorter(None, later()).to_string(), later().to_string());
+        // Nor does a loss on the way hide why the last solve stopped.
+        let why = after_a_loss(Some(&passed), later()).to_string();
+        assert!(why.contains("the residual grows. (Before that, a load increment pushed") && why.contains("`Pin`"), "{why}");
+        assert_eq!(after_a_loss(None, later()).to_string(), later().to_string());
     }
 
     #[test]

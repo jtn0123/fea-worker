@@ -16,7 +16,8 @@
 //! Elements are taken by their corners. A curved face lies off its corners' triangle by up to the
 //! offset of its mid-side nodes, so a node that close to one does not count as inside. Bodies may
 //! also touch on faces that are not in the contact, where round-off puts a node on either side:
-//! one no deeper than [`TOUCH`] under any face on the body's outside only touches it.
+//! one no deeper than [`TOUCH`] under any face on the body's outside only touches it. The load may
+//! press it in that far with no force against it, which [`Watch::unsupported`] tells.
 //!
 //! **Not seen:** a node that is this deep before the load ([`Watch::overlapping`] names such
 //! contacts), a thin body passed by part of a contact while the rest of it holds, and bodies
@@ -41,6 +42,9 @@ type Vec3 = [f64; 3];
 const TOUCH: f64 = 0.05;
 /// The same over the face's longest edge, for an element that is all but flat.
 const LEAST_TOUCH: f64 = 1e-6;
+/// The part of the depth that still counts as touching up to which nothing is said of a node
+/// pressed into a face that is not in its contact: a thousandth of V/A.
+const UNSAID: f64 = 0.02;
 
 /// The contact pairs of a study with large deformation, ready to be checked. Nodes are indices
 /// into `labels` throughout.
@@ -209,7 +213,7 @@ impl Watch {
             #[cfg(test)]
             lost_above: f64::INFINITY,
         };
-        let before = watch.deep(&watch.start, &vec![BTreeSet::new(); watch.pairs.len()]);
+        let before = watch.deep(&watch.start, &vec![BTreeSet::new(); watch.pairs.len()], 1.0);
         for (side, deep) in watch.pairs.iter_mut().flat_map(|p| &mut p.sides).zip(before) {
             side.deep_before = deep;
         }
@@ -220,6 +224,19 @@ impl Watch {
     /// (too deep, or under a face that is not in it), so those nodes carry none and are not watched.
     pub fn overlapping(&self) -> impl Iterator<Item = &str> {
         self.pairs.iter().filter(|p| p.sides.iter().any(|s| !s.deep_before.is_empty())).map(|p| p.shown.as_str())
+    }
+
+    /// The contacts one of whose surfaces the load has pressed into a face that is not in the
+    /// contact, by less than counts as inside: no force resists it there.
+    pub fn unsupported(&self, res: &StaticResult) -> Result<Vec<&str>, Error> {
+        let x = self.moved(&res.nodes, &res.displacement)?;
+        let closed: Vec<BTreeSet<usize>> = self.pairs.iter().map(|p| self.closed(p, &res.contacts)).collect();
+        let deep = self.deep(&x, &closed, UNSAID);
+        let mut sides = deep.iter();
+        let pressed = |p: &&Pair| {
+            p.sides.iter().zip(sides.by_ref()).fold(false, |any, (s, deep)| any | deep.iter().any(|n| s.deep_before.binary_search(n).is_err()))
+        };
+        Ok(self.pairs.iter().filter(pressed).map(|p| p.shown.as_str()).collect())
     }
 
     /// The contacts that cannot be checked.
@@ -269,7 +286,7 @@ impl Watch {
     /// A contact with a node deep inside the other body at positions `x`.
     fn inside(&self, x: &[Vec3], contacts: &[ContactResult]) -> Option<&str> {
         let closed: Vec<BTreeSet<usize>> = self.pairs.iter().map(|p| self.closed(p, contacts)).collect();
-        let deep = self.deep(x, &closed);
+        let deep = self.deep(x, &closed, 1.0);
         let sides = self.pairs.iter().flat_map(|p| p.sides.iter().map(move |s| (p, s)));
         sides.zip(deep).find(|((_, side), deep)| deep.iter().any(|n| side.deep_before.binary_search(n).is_err())).map(|((p, _), _)| p.shown.as_str())
     }
@@ -282,8 +299,9 @@ impl Watch {
     }
 
     /// Per side of every pair: its nodes inside the other body and out of reach of its contact
-    /// faces, at positions `x`. `closed` has the closed secondary nodes of every pair.
-    fn deep(&self, x: &[Vec3], closed: &[BTreeSet<usize>]) -> Vec<Vec<usize>> {
+    /// faces, at positions `x`. `closed` has the closed secondary nodes of every pair. A node under
+    /// another face touches the body up to `part` of that face's depth.
+    fn deep(&self, x: &[Vec3], closed: &[BTreeSet<usize>], part: f64) -> Vec<Vec<usize>> {
         let mut far: Vec<(Vec<usize>, &Side)> = Vec::new();
         for (pair, closed) in self.pairs.iter().zip(closed) {
             let [secondary, main] = &pair.sides;
@@ -299,7 +317,7 @@ impl Watch {
                 asked[b].extend(nodes);
             }
         }
-        let inside: Vec<BTreeSet<usize>> = self.bodies.iter().zip(asked).map(|(body, nodes)| body.inside(nodes, x)).collect();
+        let inside: Vec<BTreeSet<usize>> = self.bodies.iter().zip(asked).map(|(body, nodes)| body.inside(nodes, x, part)).collect();
         far.into_iter()
             .map(|(mut nodes, side)| {
                 nodes.retain(|n| side.bodies.iter().filter_map(|&b| inside.get(b)).any(|found| found.contains(n)));
@@ -317,14 +335,18 @@ impl Watch {
 }
 
 impl Body {
-    /// Those of `nodes` inside it at positions `x` that do not only touch it.
-    fn inside(&self, nodes: Vec<usize>, x: &[Vec3]) -> BTreeSet<usize> {
-        let found = nodes_inside(&self.elements, nodes, x);
+    /// Those of `nodes` inside it at positions `x` that do not only touch it, which they do up to
+    /// `part` of the depth of its faces. In a contact of a body with itself the nodes are its own:
+    /// their own faces are no others they could touch.
+    fn inside(&self, nodes: Vec<usize>, x: &[Vec3], part: f64) -> BTreeSet<usize> {
+        let mut found = nodes_inside(&self.elements, nodes, x);
         if found.is_empty() {
             return found;
         }
-        let outside = Side { nodes: Vec::new(), faces: self.outside.clone(), bodies: Vec::new(), deep_before: Vec::new() };
-        outside.out_of_reach(found.into_iter().collect(), x, &BTreeSet::new()).into_iter().collect()
+        let reach: Vec<f64> = self.outside.iter().map(|f| Face { depth: part * f.depth, ..*f }.reach(x)).collect();
+        let grid = FaceGrid::new(&self.outside, reach, x);
+        found.retain(|&n| !grid.near(n, x, |f| !f.corners.contains(&n)));
+        found
     }
 }
 
@@ -363,19 +385,34 @@ impl Face {
     }
 }
 
+/// Faces with how far each reaches, sorted by place.
+struct FaceGrid<'a> {
+    faces: &'a [Face],
+    reach: Vec<f64>,
+    grid: Grid,
+}
+
+impl FaceGrid<'_> {
+    fn new<'a>(faces: &'a [Face], reach: Vec<f64>, x: &[Vec3]) -> FaceGrid<'a> {
+        let boxes: Vec<Aabb> = faces.iter().zip(&reach).map(|(f, r)| bounds(&f.at(x), *r)).collect();
+        FaceGrid { faces, reach, grid: Grid::new(&boxes, 4 * boxes.len() + 64) }
+    }
+
+    /// Whether node `n` is in reach of one of the faces that `counts`.
+    fn near(&self, n: usize, x: &[Vec3], counts: impl Fn(&Face) -> bool) -> bool {
+        let faces = self.grid.candidates(x[n]).iter().filter_map(|&i| self.faces.get(i as usize).zip(self.reach.get(i as usize)));
+        faces.filter(|(f, _)| counts(f)).any(|(f, r)| distance(x[n], f.at(x)) <= *r)
+    }
+}
+
 impl Side {
     /// Those of `nodes` that no face reaches. A face with a node in `closed` works, so nodes
     /// within its size of it are not lost: a mesh finer than the face's own may dent it locally.
     fn out_of_reach(&self, mut nodes: Vec<usize>, x: &[Vec3], closed: &BTreeSet<usize>) -> Vec<usize> {
         let works = |f: &Face| f.corners.iter().any(|n| closed.contains(n));
         let reach: Vec<f64> = self.faces.iter().map(|f| if works(f) { f.reach(x).max(f.size(x)) } else { f.reach(x) }).collect();
-        let boxes: Vec<Aabb> = self.faces.iter().zip(&reach).map(|(f, r)| bounds(&f.at(x), *r)).collect();
-        let grid = Grid::new(&boxes, 4 * boxes.len() + 64);
-        let near = |p: Vec3, i: u32| {
-            let i = i as usize;
-            self.faces.get(i).zip(reach.get(i)).is_some_and(|(f, r)| distance(p, f.at(x)) <= *r)
-        };
-        nodes.retain(|&n| !grid.candidates(x[n]).iter().any(|&i| near(x[n], i)));
+        let grid = FaceGrid::new(&self.faces, reach, x);
+        nodes.retain(|&n| !grid.near(n, x, |_| true));
         nodes
     }
 
@@ -760,9 +797,32 @@ mod tests {
             let pressed = nodes_inside(&watch.bodies[secondary.bodies[0]].elements, secondary.nodes.clone(), &x);
             assert!(pressed.iter().any(|&n| x[n][0] < 0.02 - 5e-6), "{off}");
             assert_eq!(watch.passed(&res).expect("passed"), None, "{off}");
+            // No force resists it there, which is told once there is a load.
+            assert_eq!(watch.unsupported(&res).expect("unsupported"), [watch.pairs[0].shown.as_str()], "{off}");
+            let mut unloaded = res.clone();
+            unloaded.displacement.iter_mut().for_each(|u| *u = [0.0; 3]);
+            assert!(watch.unsupported(&unloaded).expect("unsupported").is_empty(), "{off}");
             // Deep in it, they count. A's elements are some 5 mm: the tolerance is below 0.1 mm.
             x.iter_mut().zip(on_b(&watch)).filter(|(_, b)| *b).for_each(|(x, _)| x[0] -= 2e-4);
             assert!(watch.inside(&x, &res.contacts).is_some(), "{off}");
+        }
+    }
+
+    #[test]
+    fn a_body_pushed_into_itself_is_found() {
+        // The two blocks as parts of one body, as the arms of a clip are.
+        let mut watch = Watch::new(&boxes([[0.0; 3], [20.0; 3]], [[20.0, 4.0, 4.0], [12.0; 3]], [0.005; 2]), &[]).expect("watch");
+        let b = on_b(&watch);
+        let all = Body {
+            elements: watch.bodies.iter().flat_map(|b| b.elements.clone()).collect(),
+            outside: watch.bodies.iter().flat_map(|b| b.outside.clone()).collect(),
+        };
+        watch.bodies = vec![all];
+        watch.pairs[0].sides.iter_mut().for_each(|s| s.bodies = vec![0]);
+        for (depth, found) in [(0.0, false), (1e-4, false), (3e-3, true)] {
+            let mut x = watch.start.clone();
+            x.iter_mut().zip(&b).filter(|(_, b)| **b).for_each(|(x, _)| x[0] -= depth);
+            assert_eq!(watch.inside(&x, &[]).is_some(), found, "{depth} m");
         }
     }
 
