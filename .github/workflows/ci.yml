@@ -16,9 +16,9 @@ env:
 
 jobs:
   checks:
-    name: Format, clippy, tests and self-test
+    name: Format, clippy and wasm32
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -32,37 +32,45 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Wire protocol builds for wasm32
-        run: cargo build -p fx-sim-wire --target wasm32-unknown-unknown
+        run: cargo build --locked -p fx-sim-wire --target wasm32-unknown-unknown
 
-      - name: Tests (release)
-        run: cargo test --release
-
-      - name: Self-test oracle gates
-        run: cargo run --release -- self-test
-
-  macos:
-    name: Tests and self-test (macOS Apple Silicon)
-    runs-on: macos-latest
+  # The slow tests in parts, side by side. "Other tests" runs whatever the named parts leave out,
+  # by the same names, so every test runs in exactly one part.
+  tests:
+    name: ${{ matrix.part.name }} (${{ matrix.os.name }})
+    runs-on: ${{ matrix.os.runner }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - { name: Linux, runner: ubuntu-latest }
+          - { name: macOS Apple Silicon, runner: macos-latest }
+        part:
+          - { name: Airflow tests, run: "cargo test --locked --release -- cfd::" }
+          - { name: Contact tests, run: "cargo test --locked --release -- seating:: nonlinear::" }
+          - { name: Other tests, run: "cargo test --locked --release -- --skip cfd:: --skip seating:: --skip nonlinear::" }
+          - { name: Self-test, run: "cargo run --locked --release -- self-test" }
     steps:
       - uses: actions/checkout@v4
 
-      # rust-toolchain.toml pins the channel, components and the wasm32 target.
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
+      # One cache per system: the parts build the same crates.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: ${{ matrix.part.name == 'Other tests' }}
 
-      - name: Tests (release)
-        run: cargo test --locked --release
-
-      - name: Self-test oracle gates
-        run: cargo run --locked --release -- self-test
+      - name: ${{ matrix.part.name }}
+        run: ${{ matrix.part.run }}
 
       - name: Verify worker version JSON
+        if: matrix.part.name == 'Self-test' && runner.os == 'macOS'
         run: |
           out="$(./target/release/fea-worker version --json)"
           printf '%s\n' "$out"

@@ -805,12 +805,14 @@ pub fn phase5b_drop_psd_preload_riks_gates() -> Vec<(&'static str, Oracle)> {
     ]
 }
 
-/// Gate 15 (Phase 5A): internal duct flow (pressure drop, developing peak speed) and external
-/// flow past a heated aluminium cube (drag, conjugate heat transfer).
+/// Gate 15 (Phase 5A): internal duct flow (pressure drop, developing peak speed), external flow past
+/// a heated aluminium cube (conjugate heat transfer) and the drag of a sphere and a cube against
+/// published values.
 pub fn phase5a_cfd_poiseuille_drag_and_cht_gates() -> Vec<(&'static str, Oracle)> {
     vec![
         ("CFD internal duct: 100×20×20 mm, air at 0.1 m/s (pressure drop, peak speed)", crate::cfd::cfd_duct_oracle),
-        ("CFD external heated cube: 20 mm aluminium, air at 2 m/s, 5 W (drag, CHT)", crate::cfd::cfd_heated_block_oracle),
+        ("CFD external heated cube: 20 mm aluminium, air at 2 m/s, 5 W (CHT, drag guard)", crate::cfd::cfd_heated_block_oracle),
+        ("CFD wind tunnel accuracy: sphere at Re 100, cube at Re 300 (published drag)", crate::cfd::drag_accuracy_oracle),
     ]
 }
 

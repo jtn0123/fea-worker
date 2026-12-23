@@ -29,6 +29,12 @@ pub const CAP_DROP_VELOCITY_MODE: &str = "drop_velocity_mode";
 pub const CAP_FATIGUE_DESIGN_LIFE_SF: &str = "fatigue_design_life_sf";
 /// Capability: fatigue evaluates per-body material limits and populates `body_results`.
 pub const CAP_FATIGUE_PER_BODY: &str = "fatigue_per_body";
+/// Capability: fatigue takes amplitude and mean from the stress tensor, so compression is not read
+/// as tension, and reports the most damaged point ([`WireFatigueSummary::governing`]).
+pub const CAP_FATIGUE_SIGNED_STRESS: &str = "fatigue_signed_stress";
+/// Capability: fatigue accepts a measured S–N curve ([`WireFatigueConfig::sn_curve`]) and the
+/// Smith–Watson–Topper correction.
+pub const CAP_FATIGUE_MEASURED_CURVE: &str = "fatigue_measured_curve";
 /// Capability: offset shell end loads preserve the physical line of action via balancing moments.
 pub const CAP_SHELL_OFFSET_END_LOAD: &str = "shell_offset_end_load";
 /// Capability: thermal summary reports net per-boundary heat transfers and negligible-flow balance.
@@ -41,7 +47,9 @@ pub const WORKER_CAPABILITIES: &[&str] = &[
     CAP_CFD_BODY_PORTS,
     CAP_DROP_VELOCITY_MODE,
     CAP_FATIGUE_DESIGN_LIFE_SF,
+    CAP_FATIGUE_MEASURED_CURVE,
     CAP_FATIGUE_PER_BODY,
+    CAP_FATIGUE_SIGNED_STRESS,
     CAP_SHELL_OFFSET_END_LOAD,
     CAP_THERMAL_BOUNDARY_HEAT,
     CAP_VOLUME_ALIGNED_FIELDS,
@@ -316,6 +324,7 @@ pub enum WireAnalysisType {
         #[serde(default = "default_cfd_specific_heat")]
         fluid_specific_heat_j_kg_k: f64,
         /// Lattice cell size in metres (`<= 0.0` picks one automatically; default `0.0`).
+        /// Results and heat use this grid; a wind tunnel solves its air at the bodies on finer cells.
         #[serde(default)]
         cell_size_m: f64,
         /// Most lattice time steps in `50..=50_000`; a steady flow stops sooner (default `10_000`).
@@ -1440,7 +1449,8 @@ pub struct WireCfdSummary {
     pub lift_force_n: f64,
     /// Total force the fluid exerts on the part (or the duct walls), in N.
     pub total_force_n: [f64; 3],
-    /// `ρ U L / μ` with the inlet speed and the characteristic length.
+    /// `ρ U L / μ` with the inlet speed and the characteristic length: a duct's hydraulic diameter,
+    /// or the widest extent across the flow of the largest body or group of bodies close together.
     pub reynolds_number: f64,
     /// Lowest fluid or solid temperature in °C (heat transfer only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1614,6 +1624,17 @@ pub enum WireMeanStressCorrection {
     Goodman,
     Gerber,
     Soderberg,
+    /// Smith–Watson–Topper: `σ_eq = √(σ_a (σ_a + σ_m))`. Needs no strength value.
+    SmithWatsonTopper,
+}
+
+/// One point of a measured S–N curve: the fully reversed (`R = −1`) stress amplitude that breaks
+/// a smooth specimen after `cycles` cycles.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireSnPoint {
+    pub cycles: f64,
+    pub amplitude_pa: f64,
 }
 
 /// Default load ratio `R = σ_min / σ_max` of a fatigue evaluation (fully reversed).
@@ -1635,7 +1656,8 @@ pub fn default_design_cycles() -> f64 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireFatigueConfig {
-    /// Load ratio `R = σ_min / σ_max` (`-1` fully reversed, `0` pulsating).
+    /// Load ratio `R`: the cycle runs between the solved load and `R` times it (`-1` fully
+    /// reversed, `0` pulsating).
     #[serde(default = "default_load_ratio")]
     pub load_ratio: f64,
     /// Ultimate tensile strength `S_ut` in pascals.
@@ -1651,6 +1673,12 @@ pub struct WireFatigueConfig {
     /// Mean-stress correction.
     #[serde(default)]
     pub mean_stress: WireMeanStressCorrection,
+    /// A measured fully reversed S–N curve, cycles ascending and amplitude descending. When not
+    /// empty it replaces the assumed line through `(10³, 0.9 S_ut)` and `(N_e, S_e)`: lives are
+    /// read between the points on log–log axes, the end segments continue past them, and only an
+    /// amplitude at or below `endurance_pa` lives for ever (`endurance_cycles` is not used).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sn_curve: Vec<WireSnPoint>,
 }
 
 /// Per-body fatigue (S–N) result summary for multi-body assemblies (evaluated using each body's
@@ -1672,6 +1700,32 @@ pub struct WireFatigueBodySummary {
     pub yield_pa: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uts_pa: Option<f64>,
+}
+
+/// The most damaged point of a fatigue evaluation. Lives use the display cap `1e9` for an infinite
+/// life, like [`WireFatigueSummary::min_life_cycles`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireFatigueGoverning {
+    /// Where it is, in metres.
+    pub position_m: [f64; 3],
+    /// Von Mises stress of the cycle's amplitude tensor.
+    pub amplitude_pa: f64,
+    /// Tensile mean stress the correction used: the larger of the mean tensor's trace and its
+    /// largest principal stress, `0` when both are compressive.
+    pub mean_pa: f64,
+    /// Trace of the mean stress tensor (negative = compressive on balance, which earns no credit).
+    pub mean_trace_pa: f64,
+    /// Equivalent fully reversed amplitude read on the S–N curve.
+    pub equivalent_pa: f64,
+    /// Life if every stress were 10% higher.
+    pub life_at_110_percent_cycles: f64,
+    /// Shortest life from the unaveraged stresses of any element of this body (solids).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unaveraged_life_cycles: Option<f64>,
+    /// Life with the mean stress lowered by local yielding, when the cycle's elastic peak exceeds
+    /// the yield strength. An estimate beside the elastic life, never used for the verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_relaxed_life_cycles: Option<f64>,
 }
 
 /// Fatigue results block of [`WireResultSummary`] (Phase 5C).
@@ -1700,6 +1754,9 @@ pub struct WireFatigueSummary {
     /// Per-body fatigue results evaluated with each body's own material properties (protocol v4+).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_results: Vec<WireFatigueBodySummary>,
+    /// The most damaged point; absent from workers without [`CAP_FATIGUE_SIGNED_STRESS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governing: Option<WireFatigueGoverning>,
 }
 
 /// Thin-wall shell idealization (Phase 5C): the named faces (one skin or the mid-surface of each

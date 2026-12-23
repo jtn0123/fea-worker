@@ -8,7 +8,9 @@
       "cfd_body_ports",
       "drop_velocity_mode",
       "fatigue_design_life_sf",
+      "fatigue_measured_curve",
       "fatigue_per_body",
+      "fatigue_signed_stress",
       "shell_offset_end_load",
       "thermal_boundary_heat",
       "volume_aligned_fields"

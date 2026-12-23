@@ -2119,6 +2119,23 @@ mod tests {
     }
 
     #[test]
+    fn a_drop_test_of_bonded_bodies_is_refused() {
+        // The checks of the stress at bonded joints do not cover drop tests.
+        use crate::tied::{assembly_job, box_body, face, tie};
+        let mut job = assembly_job(
+            "bonded",
+            vec![box_body("Lower", [20.0; 3], [0.0; 3], crate::steel(), None), box_body("Upper", [20.0; 3], [0.0, 0.0, 20.0], crate::steel(), None)],
+            vec![tie("Glue", face(0, "Z_MAX"), face(1, "Z_MIN"))],
+            0.01,
+            Vec::new(),
+            Vec::new(),
+        );
+        job.analysis = drop_block_job().analysis;
+        let err = FieldCraftBackend.solve(&job, &mut no_progress()).err().map(|e| e.to_wire());
+        assert!(err.as_ref().is_some_and(|e| e.message.contains("cannot bond bodies with ties")), "{err:?}");
+    }
+
+    #[test]
     fn time_labels_read_in_micro_or_milliseconds() {
         assert_eq!(time_label(2.5e-4), "t=250.00 µs");
         assert_eq!(time_label(1.5e-3), "t=1.500 ms");

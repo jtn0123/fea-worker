@@ -87,11 +87,13 @@ pub fn build(qmesh: &QualityMesh, displacements: &[[f64; 3]], fields: &[(&str, &
     Ok(WireVolumeField { positions_m, displacements_m, tet_corners: layout.tet_corners, fields })
 }
 
-/// Displacements and von Mises stress of a static result per mesh node (mesh node `i` is solver
+/// Displacements and stresses of a static result per mesh node (mesh node `i` is solver
 /// label `i + 1`; nodes the solve does not report get zero).
 pub struct NodalStatic {
     pub displacement: Vec<[f64; 3]>,
     pub von_mises: Vec<f64>,
+    /// Averaged stress tensor `[xx, yy, zz, xy, xz, yz]` (Pa).
+    pub stress: Vec<[f64; 6]>,
     pub disp_mag: Vec<f64>,
 }
 
@@ -101,8 +103,9 @@ impl NodalStatic {
         let at = |i: usize| u32::try_from(i + 1).ok().and_then(|label| index.get(&label)).copied();
         let displacement: Vec<[f64; 3]> = (0..nodes).map(|i| at(i).and_then(|k| res.displacement.get(k)).copied().unwrap_or_default()).collect();
         let von_mises = (0..nodes).map(|i| at(i).and_then(|k| res.von_mises.get(k)).copied().unwrap_or(0.0)).collect();
+        let stress = (0..nodes).map(|i| at(i).and_then(|k| res.stress.get(k)).copied().unwrap_or_default()).collect();
         let disp_mag = displacement.iter().map(|u| vec3_norm(*u)).collect();
-        NodalStatic { displacement, von_mises, disp_mag }
+        NodalStatic { displacement, von_mises, stress, disp_mag }
     }
 }
 

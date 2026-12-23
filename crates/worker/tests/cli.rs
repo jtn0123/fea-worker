@@ -162,6 +162,7 @@ fn fatigue_run_writes_fatigue_summary_and_fields() {
         endurance_cycles: 1e6,
         design_cycles: 1e6,
         mean_stress: WireMeanStressCorrection::Goodman,
+        sn_curve: Vec::new(),
     });
     let out = run_job(&dir, &serde_json::to_value(&job).expect("job"));
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));

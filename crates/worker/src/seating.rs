@@ -903,7 +903,16 @@ pub fn solve(model: &Model, limits: &Limits, springs: &[Stabilized]) -> Result<S
         return Ok(*seated);
     }
     // The full springs to the full load, released there if the contact may hold the bodies.
-    let full = whole()?;
+    let full = whole().map_err(|e| match (e, &staged) {
+        (Error::NotConverged(why), Staged::HeldBySprings(hold)) => {
+            let loose: Vec<&str> = springs.iter().zip(hold).filter(|(_, h)| **h != Hold::Contact).map(|(g, _)| g.label.as_str()).collect();
+            if loose.is_empty() {
+                return Error::NotConverged(why);
+            }
+            Error::NotConverged(format!("{why}; contact alone does not hold {}, which needs a support or friction that holds it", loose.join(", ")))
+        }
+        (e, _) => e,
+    })?;
     let mut chain = Chain::new(model, settings, limits, springs);
     chain.adopt(step, full)?;
     match staged {

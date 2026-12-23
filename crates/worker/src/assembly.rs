@@ -398,7 +398,7 @@ pub(crate) struct MortarFace {
     /// Outward face area vector.
     pub area_vec: [f64; 3],
     /// Maximum corner-to-corner edge length (m).
-    max_edge: f64,
+    pub max_edge: f64,
     /// Position reach (m): explicit tolerance or half the adjacent element thickness.
     pub reach: f64,
 }

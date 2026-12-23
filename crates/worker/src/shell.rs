@@ -2286,6 +2286,8 @@ struct SkinStress {
     node_p_min: Vec<f64>,
     /// Per element corner (3 per triangle): that element's own skin envelope.
     corner_vm: Vec<f64>,
+    /// Per node: the top and bottom skin stress tensors of every element around it.
+    states: crate::fatigue::NodalStates,
 }
 
 fn skin_stress(mesh: &ShellMesh, res: &fieldcraft_solver::StaticResult) -> SkinStress {
@@ -2294,6 +2296,7 @@ fn skin_stress(mesh: &ShellMesh, res: &fieldcraft_solver::StaticResult) -> SkinS
     let mut node_p_max = vec![f64::NEG_INFINITY; n];
     let mut node_p_min = vec![f64::INFINITY; n];
     let mut corner_vm = vec![0.0f64; mesh.tris.len() * 3];
+    let mut skins: Vec<Vec<[f64; 6]>> = vec![Vec::new(); n];
     for shell in &res.shells {
         let Some(e) = (shell.label as usize).checked_sub(1) else { continue };
         let Some(t) = mesh.tris.get(e) else { continue };
@@ -2309,6 +2312,9 @@ fn skin_stress(mesh: &ShellMesh, res: &fieldcraft_solver::StaticResult) -> SkinS
             if let Some(v) = node_vm.get_mut(i) {
                 *v = v.max(vm);
             }
+            if let Some(v) = skins.get_mut(i) {
+                v.extend([*top, *bottom]);
+            }
             if let Some(v) = node_p_max.get_mut(i) {
                 *v = v.max(t1.max(b1));
             }
@@ -2318,7 +2324,9 @@ fn skin_stress(mesh: &ShellMesh, res: &fieldcraft_solver::StaticResult) -> SkinS
         }
     }
     let finite_or_zero = |v: Vec<f64>| v.into_iter().map(|x| if x.is_finite() { x } else { 0.0 }).collect();
-    SkinStress { node_vm, node_p_max: finite_or_zero(node_p_max), node_p_min: finite_or_zero(node_p_min), corner_vm }
+    let mut states = crate::fatigue::NodalStates::default();
+    skins.into_iter().for_each(|s| states.push(s));
+    SkinStress { node_vm, node_p_max: finite_or_zero(node_p_max), node_p_min: finite_or_zero(node_p_min), corner_vm, states }
 }
 
 /// The shell's strain energy `U = ½ Σₑ uₑᵀ Kₑ uₑ` (J) from each element's stiffness and its
@@ -2518,7 +2526,8 @@ fn solve_static_shell(job: &WireJob, sh: &WireShellSection, built: ShellModel, p
     summary.moment_equilibrium_error_rel = Some(eq.moment_error_rel);
     summary.moment_equilibrium_residual_n_m = Some(eq.moment_residual_n_m);
     summary.strain_energy_j = strain_energy_j;
-    if let Some(arrays) = crate::fatigue::evaluate_mesh(job, &mut summary, &skins.node_vm)? {
+    let field = crate::fatigue::StressField { states: skins.states, points: &mesh.points, elements: &[], element_stress: &[] };
+    if let Some(arrays) = crate::fatigue::evaluate_mesh(job, &mut summary, &field)? {
         arrays.add_to_frame(&mut frame, 0..n)?;
     }
     let surface_field = surface_field(job, &mesh, vec![frame]);
@@ -3115,6 +3124,21 @@ mod tests {
         // 30 MPa ≪ S_e = 200 MPa.
         assert!(f.infinite_life);
         assert!(out.surface_field.field(0, fx_sim_wire::FIELD_FATIGUE_SF).is_some());
+        // Bending pulls one skin and pushes the other. The pulled one governs whichever way the
+        // plate bends, so a cycle from zero needs its mean stress in the life: σ_a = σ_m = 15 MPa.
+        for sign in [1.0, -1.0] {
+            let mut job = cantilever_shell_job();
+            job.fatigue = Some(crate::fatigue::oracle_config(0.0, fx_sim_wire::WireMeanStressCorrection::Goodman));
+            for load in &mut job.loads {
+                if let WireLoad::ForceOnFaces { force_n, .. } = load {
+                    *force_n = force_n.map(|f| sign * f);
+                }
+            }
+            let out = solve(&job).expect("solves");
+            let g = out.summary.fatigue.and_then(|f| f.governing).expect("governing point");
+            assert!((g.amplitude_pa - 0.5 * out.summary.max_von_mises_pa).abs() < 0.01 * g.amplitude_pa, "{g:?}");
+            assert!((g.mean_pa - g.amplitude_pa).abs() < 0.01 * g.amplitude_pa, "the pulled skin: {g:?}");
+        }
     }
 
     /// Gate 12 plate oracle: two-way bending with Poisson coupling against Kirchhoff.

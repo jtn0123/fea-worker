@@ -8,6 +8,7 @@ mod errors;
 mod face_area;
 mod fatigue;
 mod harmonic;
+mod joint_check;
 mod modal;
 mod nonlinear;
 mod oracles;
@@ -709,8 +710,10 @@ struct Prepared {
     /// For every held 1-based secondary tie node: its eliminated mortar weights `[(main_label, w)]`
     /// purely in terms of main-side 1-based node labels (for transient theta heat accounting).
     tie_mortar_weights: BTreeMap<u32, Vec<(u32, f64)>>,
-    /// The ties of a linear static study solved with consistent instead of the dual weights above.
+    /// The ties of a linear static study that may take the standard instead of the dual condition.
     joints: consistent::Joints,
+    /// The other ties whose meshes are not nested, by FieldCraft name, and why they keep the dual one.
+    dual_ties: consistent::Left,
     /// The contact pairs and stabilization springs of a nonlinear static study (empty otherwise).
     contacts: nonlinear::ContactModel,
 }
@@ -1260,7 +1263,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
     } else {
         BTreeMap::new()
     };
-    let mut consistent = consistent_ties(&qmesh, job, &collected_constraints, &collected_ties, &mut warnings);
+    let mut formulations = tie_formulations(&qmesh, job, &collected_ties);
 
     // Apply constraints.
     for (idx, c, group) in collected_constraints {
@@ -1313,7 +1316,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
     // Bond tied faces: FieldCraft's dual mortar tie makes every secondary node follow the main
     // surface under it (static, modal, buckling and thermal steps alike).
     let mut tie_names = Vec::with_capacity(collected_ties.len());
-    let mut joints = consistent::Joints::new();
+    let (mut joints, mut dual_ties) = (consistent::Joints::new(), consistent::Left::new());
     for (idx, tie, main, secondary) in collected_ties {
         let name = tie.name.as_str();
         let (main_set, secondary_set) = (format!("TIE_MAIN_{idx}"), format!("TIE_SEC_{idx}"));
@@ -1322,7 +1325,15 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         let tie_name = format!("TIE_{idx}_{}", sanitize_fc_name("T", name));
         let tie_name = tie_name[..tie_name.len().min(64)].to_string();
         model.add_tie(&tie_name, fieldcraft_model::Tie { main: main_set, secondary: secondary_set, position_tolerance: tie.position_tolerance_m })?;
-        joints.extend(consistent.remove(&idx).map(|weights| (tie_name.clone(), weights)));
+        match formulations.remove(&idx) {
+            Some(consistent::Formulation::Standard(joint)) => {
+                joints.insert(tie_name.clone(), joint);
+            }
+            Some(consistent::Formulation::Dual(why)) => {
+                dual_ties.insert(tie_name.clone(), why);
+            }
+            None => {}
+        }
         tie_names.push((tie_name, tie.name.clone()));
     }
 
@@ -1367,6 +1378,7 @@ fn prepare_model(job: &WireJob, progress: ProgressSink<'_>) -> Result<Prepared, 
         tie_names,
         tie_mortar_weights,
         joints,
+        dual_ties,
         contacts: nonlinear::ContactModel { names: contact_names, stabilization },
     })
 }
@@ -1609,34 +1621,46 @@ fn isolated_static_tie(job: &WireJob, constraints: &[(usize, &WireConstraint, Bo
         && ties.iter().enumerate().all(|(j, (_, _, m, s))| j == index || (separate(m) && separate(s)))
 }
 
-/// The weights of the isolated static ties that take the consistent mortar formulation, by tie
-/// index. The other ties, and every tie of another study, keep FieldCraft's.
-fn consistent_ties(
-    qmesh: &QualityMesh,
-    job: &WireJob,
-    constraints: &[(usize, &WireConstraint, BoundGroup)],
-    ties: &[BoundTie<'_>],
-    warnings: &mut Vec<String>,
-) -> BTreeMap<usize, consistent::Weights> {
-    let mut out = BTreeMap::new();
-    let mut left = consistent::MAX_NODES;
-    for (i, (idx, tie, main, secondary)) in ties.iter().enumerate() {
-        if !isolated_static_tie(job, constraints, ties, i) {
-            continue;
+/// Whether a flat tie's main side is much softer than a secondary side of larger elements: the
+/// standard condition's equations then converge slowly or not at all, but quickly with the roles
+/// reversed, and are as exact.
+fn converges_faster_reversed(qmesh: &QualityMesh, job: &WireJob, (_, tie, main, secondary): &BoundTie<'_>) -> bool {
+    const MUCH: f64 = 10.0;
+    let young = |refs: &[fx_sim_wire::WireFaceRef]| refs.first().and_then(|f| job.bodies.get(f.body as usize)).map(|b| b.material.young_pa);
+    let size = |group: &BoundGroup| {
+        let faces = assembly::build_mortar_faces(qmesh, &group.faces, None);
+        faces.iter().map(|f| f.max_edge).sum::<f64>() / faces.len() as f64
+    };
+    let standard =
+        |a: &BoundGroup, b: &BoundGroup| matches!(consistent::Joint::choose(qmesh, &a.faces, &b.faces), consistent::Formulation::Standard(_));
+    matches!((young(&tie.main), young(&tie.secondary)), (Some(m), Some(s)) if s > MUCH * m)
+        && size(secondary) > size(main)
+        && standard(main, secondary)
+        && standard(secondary, main)
+}
+
+/// How each tie whose meshes are not nested is held, by tie index: by the standard condition where
+/// a linear static study and flat faces allow it, else by FieldCraft's dual one. That is exact on
+/// nested meshes, whose ties are left out unless another joint is not nested: then all that can
+/// take the standard condition do, as it wants no dual tie on its nodes.
+fn tie_formulations(qmesh: &QualityMesh, job: &WireJob, ties: &[BoundTie<'_>]) -> BTreeMap<usize, consistent::Formulation> {
+    use consistent::Formulation::{Dual, Standard};
+    if !job.analysis.uses_structural() {
+        return BTreeMap::new();
+    }
+    let linear = job.analysis.is_static() && job.contacts.is_empty();
+    let mut out: BTreeMap<usize, consistent::Formulation> = ties
+        .iter()
+        .filter(|(_, _, main, secondary)| !main.faces.is_empty() && !secondary.faces.is_empty())
+        .map(|(idx, _, main, secondary)| (*idx, consistent::Joint::choose(qmesh, &main.faces, &secondary.faces)))
+        .collect();
+    if !linear {
+        out.retain(|_, f| !matches!(f, Standard(joint) if joint.nested));
+        for f in out.values_mut().filter(|f| matches!(f, Standard(_))) {
+            *f = Dual("it is available in linear static studies only");
         }
-        match consistent::joint(qmesh, &main.faces, &secondary.faces, left) {
-            consistent::Joint::Weights(weights, nodes) => {
-                left = left.saturating_sub(nodes);
-                out.insert(*idx, weights);
-            }
-            consistent::Joint::TooLarge(nodes) => warnings.push(format!(
-                "Bonded interface '{}' has {nodes} nodes on one side, too many for the most accurate stress transfer (limit {} for all \
-                 bonded interfaces together). Stress next to this joint is less accurate; a coarser mesh on its faces avoids this",
-                tie.name,
-                consistent::MAX_NODES,
-            )),
-            consistent::Joint::NotApplicable => {}
-        }
+    } else if out.values().all(|f| !matches!(f, Standard(joint) if !joint.nested)) {
+        out.retain(|_, f| matches!(f, Dual(_)));
     }
     out
 }
@@ -1741,6 +1765,16 @@ fn resolve_ties_and_thermal_bcs(
             {
                 warnings.push(format!(
                     "Tie '{tie_name}' uses the finer mesh as secondary to preserve displacement across the joint. The solver reversed the roles of the two bonded faces without changing their selection."
+                ));
+                (true, rev)
+            }
+            (true, true)
+                if [&fwd, &rev].iter().all(|m| (m.coverage_ratio - 1.0).abs() <= 1e-9 && !m.has_structural_gap())
+                    && isolated_static_tie(job, constraints, ties, i)
+                    && converges_faster_reversed(qmesh, job, &ties[i]) =>
+            {
+                warnings.push(format!(
+                    "Tie '{tie_name}' uses the stiffer body as main so that the solution converges. The solver reversed the roles of the two bonded faces without changing their selection."
                 ));
                 (true, rev)
             }
@@ -1909,7 +1943,19 @@ fn resolve_thermal_tie_bcs(
 
 /// Solve a prepared static study and recover its stresses, surface field and summary.
 fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, joints, .. } = prepared;
+    let Prepared {
+        qmesh,
+        model,
+        mut warnings,
+        mesh_elapsed_ms,
+        cad_volume_error_rel,
+        layout,
+        tie_names,
+        tie_mortar_weights,
+        joints,
+        mut dual_ties,
+        ..
+    } = prepared;
     // 3. Solve static step (respecting thread cap).
     progress(WireStage::Solving, "Solving", 0.55);
     let solve_start = Instant::now();
@@ -1917,11 +1963,21 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
     let res = fieldcraft_parallel::with_threads(threads, || {
         if !joints.is_empty() {
             match consistent::solve(&model, STATIC_STEP, &joints, &limits) {
-                Err(e) if !matches!(e, fieldcraft_solver::Error::Model(fieldcraft_model::Error::Cancelled)) => warnings.push(format!(
-                    "The most accurate stress transfer across the bonded interfaces did not solve ({e}); the standard one was used, and stress \
-                     next to those joints is less accurate"
-                )),
-                done => return done,
+                Ok((res, left)) => {
+                    dual_ties.extend(left);
+                    return Ok(res);
+                }
+                Err(e @ fieldcraft_solver::Error::Model(fieldcraft_model::Error::Cancelled)) => return Err(e),
+                Err(e) => {
+                    warnings.push(format!(
+                        "The most accurate stress transfer across the bonded interfaces did not solve ({e}); a less accurate one was used"
+                    ));
+                    let why = match e {
+                        fieldcraft_solver::Error::Limit(_) => consistent::TOO_LARGE,
+                        _ => "it did not solve",
+                    };
+                    dual_ties.extend(joints.iter().filter(|(_, j)| !j.nested).map(|(name, _)| (name.clone(), why)));
+                }
             }
         }
         solve_static(&model, Some(STATIC_STEP), &limits)
@@ -1932,6 +1988,9 @@ fn solve_static_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_
     let timing = Timing { mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel };
     let mut results = static_results(job, &qmesh, &layout, &res, warnings, &tie_names, timing);
     apply_equilibrium_diagnostics(&mut results.summary, &model, STATIC_STEP, &qmesh, &layout, &res, 0.0);
+    let dual = joint_check::DualTies { ties: &dual_ties, names: &tie_names, weights: &tie_mortar_weights };
+    let (solved, part) = (joint_check::Solved::step(&model, STATIC_STEP, &qmesh, &res), joint_check::Part::of(&res, &|_| 1.0));
+    results.summary.warnings.extend(fieldcraft_parallel::with_threads(threads, || joint_check::warnings(&dual, &solved, &part, &limits))?);
     let volume_vtu = if job.export_volume_vtu { Some(vtu::volume_vtu(&qmesh, &res, &layout.cell_body_ids())?) } else { None };
     results.finish(job, &qmesh, &res, volume_vtu, &[])
 }
@@ -2282,7 +2341,13 @@ impl StaticResults {
     ) -> Result<SolveOutput, WorkerError> {
         let Self { mut summary, mut surface_field, surface_nodes } = self;
         let nodal = volume_field::NodalStatic::new(qmesh.points.len(), res);
-        let fatigue = fatigue::evaluate_mesh(job, &mut summary, &nodal.von_mises)?;
+        let field = fatigue::StressField {
+            states: fatigue::NodalStates::averaged(&nodal.stress),
+            points: &qmesh.points,
+            elements: &qmesh.elements,
+            element_stress: &res.elements,
+        };
+        let fatigue = fatigue::evaluate_mesh(job, &mut summary, &field)?;
         let mut fields = extra.to_vec();
         if let Some(arrays) = &fatigue {
             // For nonlinear statics only the last frame is the solved final state.
@@ -4789,6 +4854,7 @@ mod tests {
                 endurance_cycles: CYCLES,
                 design_cycles: CYCLES,
                 mean_stress: WireMeanStressCorrection::Goodman,
+                sn_curve: Vec::new(),
             };
             let infinite = peak <= limit;
             let life = if infinite { fatigue::INFINITE_LIFE } else { fatigue::basquin_life_exact(peak, cfg.ultimate_pa, limit, CYCLES) };

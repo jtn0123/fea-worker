@@ -4,11 +4,15 @@
 //! A CFD study needs no volume mesh: the CAD bodies are voxelised on a uniform grid of cubic
 //! cells.
 //!
-//! - **External flow** (`WireFlowMode::External`): a wind-tunnel box around the bodies, padded
-//!   3 D upstream, 3 D downstream and 2 D on every side (D the bodies' frontal size, the square
-//!   root of the area their bounding box shows the flow), snapped to whole cells. The upstream
-//!   face is a uniform velocity inlet, the downstream face a
-//!   convective pressure outlet, the four side faces slip walls; every body is an obstacle.
+//! - **External flow** (`WireFlowMode::External`): a wind tunnel around the bodies, every body an
+//!   obstacle. It has its own solver on nested grids ([`tunnel`]), fine at the bodies and reaching
+//!   far enough to stand for open air. The study's cell size (`cell_size_m`) is not that solver's:
+//!   it is the size of the one uniform grid the results are given on and the heat is solved on,
+//!   and the solver's own cells at the bodies are 8/3 times finer (32 across a compact body that
+//!   an automatic size gives 12, and an automatic size may give thin sections finer ones still).
+//!   The results' box reaches 3 D upstream, 3 D downstream and 2 D to every side of the bodies,
+//!   snapped to whole cells; D is the frontal size of the largest body, or of the largest group
+//!   standing close together (the square root of the area their bounding box shows the flow).
 //! - **Internal flow** (`WireFlowMode::Internal`): the box is the bodies' bounding box. A body
 //!   whose bore runs through it (a hollow part: fluid cells outside the body, not connected to
 //!   the walls, forming a path from the inlet layer to the outlet layer) is an obstacle and the
@@ -39,7 +43,7 @@
 //! ([`balance_inlet`]) makes up what the walls lose: the flow through the middle of the passage
 //! is the study's `U A`.
 //!
-//! The time step keeps the inlet's lattice Mach number at 0.069 for external flow and 0.038 for
+//! The time step keeps the inlet's lattice Mach number at 0.069 at most for external flow and 0.038 for
 //! internal flow, whose centreline and bend corners run at up to about 2.4× the inlet speed (at
 //! most 0.139 when the grid's viscosity needs it, with a warning above 0.069), and the
 //! relaxation times above their stability floors (the regularised collision close to ½): a
@@ -56,6 +60,10 @@
 //! - Steady (or second-half time-averaged, for LES) cell-centered fluid velocities are projected
 //!   onto staggered MAC faces via a D-ILU(0)-preconditioned CG Poisson solve so every fluid cell
 //!   satisfies discrete mass conservation `Σ F_f = 0` to `< 1e-10`.
+//!   Out of a wind tunnel the projection takes the tunnel's own flow through every side of the
+//!   results' box, not closed sides and an even inlet; what those faces together let in more than
+//!   out leaves evenly through the outlet. Air that comes in through a side is at the inlet's
+//!   temperature.
 //! - Solid and fluid energy equations are assembled monolithically over `fluid ∪ conducting_solid`
 //!   using real fluid conductivity `k_f` (plus Smagorinsky eddy conductivity `k_t` when LES is
 //!   active), harmonic-mean face conductances across solid–fluid interfaces, and the Patankar
@@ -66,17 +74,18 @@
 //! whole velocity field (and, with heat, the temperature of the fluid and the conducting solids)
 //! and the reported force (the bodies' drag, or the duct walls' force) each changed by less than
 //! 10⁻³ of their size over a window of a quarter flow-through, two windows running, after the
-//! inlet ramp; an external flow and a flow with the subgrid model are judged on running means
-//! instead (a wind tunnel's inlet and outlet reflect sound, which keeps the drag ringing by about
-//! 0.5 % long after its mean has settled). The summary
+//! inlet ramp; a duct flow with the subgrid model is judged on running means instead, and a wind
+//! tunnel's by its own rule on window means ([`tunnel`]): also a wake that keeps shedding settles
+//! once its mean forces do, and a warning says that they are time means and over how long. The summary
 //! records why the run stopped and each quantity's last change, and a run stopped by its limit
 //! says so in a "Not converged" warning.
 //!
 //! Results:
 //! - [`WireCfdSummary`]: the peak speed, the mean inlet and outlet pressures and their drop,
 //!   the drag and lift on the bodies (the force the fluid exerts, along and across the flow),
-//!   the Reynolds number ρ U L / μ, the temperatures (°C) and up to 16 streamlines. The forces
-//!   and the inlet and outlet pressures are means over the run's second half: the weakly
+//!   the Reynolds number ρ U L / μ, the temperatures (°C) and up to 16 streamlines. A wind
+//!   tunnel's forces and flow are means over the same last windows of its run; a duct's forces
+//!   and inlet and outlet pressures are means over the run's second half: the weakly
 //!   compressible scheme's start-up pressure waves, and eddies, make single readings swing
 //!   several times the mean drag. The inlet and outlet pressures are those at the centres
 //!   of the first and the last layer of cells (a duct's inlet from the line through the layers
@@ -106,6 +115,9 @@
 #![forbid(unsafe_code)]
 
 mod cht;
+mod tunnel;
+
+pub use tunnel::drag_accuracy_oracle;
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -154,9 +166,8 @@ const INTERNAL_CELLS_ACROSS: f64 = 10.0;
 /// diverged on the 2.3 mm cells that ten across the duct would give (Re_cell 30, τ − ½ = 0.006).
 const INTERNAL_AUTO_TAU_EXCESS: f64 = 0.01;
 const INTERNAL_AUTO_CELL_RE: f64 = 3.0 * INTERNAL_LATTICE_SPEED / INTERNAL_AUTO_TAU_EXCESS;
-/// The wind tunnel's padding in frontal sizes ([`frontal_size`]). A sphere at Re 100 on 8 cells
-/// reads 11 % more drag between walls 1.5 diameters away with the inlet at 1.5 than in a tunnel
-/// 17 diameters wide, and 5 % more with these.
+/// The padding of the grid a wind tunnel's results are given on, in frontal sizes
+/// ([`frontal_size`]). The tunnel itself reaches further ([`tunnel::Nest`]).
 const PAD_UPSTREAM: f64 = 3.0;
 const PAD_DOWNSTREAM: f64 = 3.0;
 const PAD_SIDE: f64 = 2.0;
@@ -226,6 +237,9 @@ const BALANCE_TOLERANCE: f64 = 0.01;
 const BALANCE_LIMIT: f64 = 0.2;
 /// A flow that changes by more than this between the inlet and the outlet is reported.
 const LEAK_WARNING: f64 = 0.03;
+/// Openings with less than this share of the largest one's area do not size the grid, and are
+/// not reported as narrow ([`openings`]).
+const MINOR_OPENING: f64 = 0.1;
 /// The cells between a box face and the plane its flow is measured on ([`flow_through`]).
 const FLOW_DEPTH: usize = 2;
 /// A duct's inlet pressure is read off the line through this many layers of cells after the
@@ -239,6 +253,10 @@ const INLET_FIT_SAME_PASSAGE: usize = 10;
 /// thin layers after a uniform inlet ring and can diverge (Re 400: +13 to +16 % at 15 to 17, +6 %
 /// at 12.5, before the inlet line).
 const COARSE_CELL_RE: f64 = 13.0;
+/// A passage with fewer cells than this across its narrowest place is reported. A round bore at
+/// Re 20 and 50 loses 4 % of its flow to its walls on 8 cells, but 12 to 29 % on 4 to 6, where
+/// some runs diverge.
+const NARROW_CELLS: usize = 7;
 /// The share of wall links left halfway from which FieldCraft's note reaches the user.
 const HALFWAY_SHARE: f64 = 0.1;
 /// The Reynolds number above which duct flow is turbulent (Reynolds' classical value).
@@ -1106,9 +1124,146 @@ fn pad_walls(p: &CfdParams, plan: &Plan, lo: [f64; 3], hi: [f64; 3]) -> Plan {
     out
 }
 
-/// Whether an internal study's flow runs through a bore of the parts, and that bore's equivalent
-/// diameter at the inlet; `None` when there is no bore (the part is the fluid itself).
-fn find_bore(p: &CfdParams, plan: &Plan, lo: [f64; 3], hi: [f64; 3], bodies: &[Body<'_>]) -> Result<Option<f64>, WorkerError> {
+/// An opening of a passage in one layer of cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Opening {
+    cells: usize,
+    /// The cells across its widest place, by the shorter of the runs along the layer's two axes.
+    width: usize,
+}
+
+impl Opening {
+    /// The size (m) its flow's cells are measured by: the diameter of the circle of its area, or
+    /// its width when that is less (a slot). The width may be a cell short of the true one.
+    fn size(self, spacing: f64) -> f64 {
+        let round = 2.0 * (self.cells as f64 / std::f64::consts::PI).sqrt();
+        spacing * round.min(self.width as f64 + 1.0)
+    }
+}
+
+/// The separate openings of the cells `open` in layer `index` across `axis`, without the minor
+/// ones ([`MINOR_OPENING`]).
+fn openings(grid: &Grid, axis: usize, index: usize, open: &[bool]) -> Vec<Opening> {
+    let [u, v] = transverse(axis);
+    let (nu, nv) = (grid.cells[u], grid.cells[v]);
+    let layer: Vec<bool> = (0..nu * nv)
+        .map(|i| {
+            let mut ijk = [0usize; 3];
+            (ijk[axis], ijk[u], ijk[v]) = (index, i % nu, i / nu);
+            open.get(grid.index(ijk)).copied().unwrap_or(false)
+        })
+        .collect();
+    // The length of the run of open cells through each cell, along `u` and along `v`.
+    let runs = |lines: usize, along: usize, at: &dyn Fn(usize, usize) -> usize| {
+        let mut out = vec![0usize; nu * nv];
+        for line in 0..lines {
+            let mut start = 0;
+            for k in 0..=along {
+                if k < along && layer[at(line, k)] {
+                    continue;
+                }
+                for j in start..k {
+                    out[at(line, j)] = k - start;
+                }
+                start = k + 1;
+            }
+        }
+        out
+    };
+    let along_u = runs(nv, nu, &|iv, iu| iu + nu * iv);
+    let along_v = runs(nu, nv, &|iu, iv| iu + nu * iv);
+    let mut seen = vec![false; nu * nv];
+    let mut found = Vec::new();
+    for start in 0..nu * nv {
+        if !layer[start] || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut queue = vec![start];
+        let mut opening = Opening { cells: 0, width: 0 };
+        while let Some(at) = queue.pop() {
+            opening.cells += 1;
+            opening.width = opening.width.max(along_u[at].min(along_v[at]));
+            let (iu, iv) = (at % nu, at / nu);
+            let near = [(iu > 0).then(|| at - 1), (iu + 1 < nu).then(|| at + 1), (iv > 0).then(|| at - nu), (iv + 1 < nv).then(|| at + nu)];
+            for next in near.into_iter().flatten() {
+                if layer[next] && !seen[next] {
+                    seen[next] = true;
+                    queue.push(next);
+                }
+            }
+        }
+        found.push(opening);
+    }
+    let largest = found.iter().map(|o| o.cells).max().unwrap_or(0) as f64;
+    found.retain(|o| o.cells as f64 >= MINOR_OPENING * largest);
+    found
+}
+
+/// The fewest cells across a passage: across each opening the flow enters by, and across the
+/// widest opening of every layer it has to cross (a throat). `through` holds the cells joined to
+/// both ends. In a bend those are the layers from the inlet to the nearest cell of the outlet's
+/// opening, and from the outlet to the nearest of the inlet's: layers beyond may only graze the
+/// outside of the curve. `None` without a flow.
+fn narrowest(grid: &Grid, p: &CfdParams, through: &[bool]) -> Option<usize> {
+    let widths = |axis: usize, index: usize| openings(grid, axis, index, through).into_iter().map(|o| o.width);
+    let throat = |from: BoxFace, to: BoxFace| {
+        let axis = from.axis();
+        let start = face_layer(grid, from);
+        let end = (0..grid.len())
+            .filter(|c| through.get(*c).copied().unwrap_or(false) && on_face(grid, *c, to))
+            .map(|c| grid.coords(c)[axis])
+            .min_by_key(|i| i.abs_diff(start))?;
+        (start.min(end)..=start.max(end)).filter_map(|i| widths(axis, i).max()).min()
+    };
+    let enter = widths(p.inlet.axis(), face_layer(grid, p.inlet)).min();
+    [enter, throat(p.inlet, p.outlet), throat(p.outlet, p.inlet)].into_iter().flatten().min()
+}
+
+/// Whether the walls of an air volume made of `bodies` lie anywhere but on cell faces, so that
+/// blocking whole cells only follows them in steps. Faces where two of the bodies meet have air on
+/// both sides, and the ends at the inlet and the outlet are open; neither is a wall.
+fn walls_off_cells(grid: &Grid, p: &CfdParams, bodies: &[Body<'_>], fluid: &[bool]) -> bool {
+    let h = grid.spacing;
+    let air = |q: [f64; 3]| {
+        let mut ijk = [0usize; 3];
+        for a in 0..3 {
+            let i = ((q[a] - grid.origin[a]) / h).floor();
+            if !(i >= 0.0 && i < grid.cells[a] as f64) {
+                return false;
+            }
+            ijk[a] = i as usize;
+        }
+        fluid.get(grid.index(ijk)).copied().unwrap_or(false)
+    };
+    bodies.iter().any(|b| {
+        let points = b.surface.points();
+        b.surface.triangles().iter().any(|t| {
+            let [Some(p0), Some(p1), Some(p2)] = t.map(|v| points.get(v as usize).copied()) else { return false };
+            let normal = cross(sub(p1, p0), sub(p2, p0));
+            let size = norm(normal);
+            if size.is_nan() || size <= 0.0 {
+                return false;
+            }
+            let unit = normal.map(|n| n / size);
+            let centre = [0, 1, 2].map(|a| (p0[a] + p1[a] + p2[a]) / 3.0);
+            if let Some(a) = (0..3).find(|a| unit[*a].abs() > 1.0 - 1e-9) {
+                let open_end = [p.inlet, p.outlet].into_iter().any(|f| f.axis() == a && (centre[a] - box_plane(grid, f)).abs() <= h);
+                let layers = (centre[a] - grid.origin[a]) / h;
+                if open_end || (layers - layers.round()).abs() <= WALL_FIT {
+                    return false;
+                }
+            }
+            let beside = |by: f64| [0, 1, 2].map(|a| centre[a] + by * h * unit[a]);
+            !(air(beside(0.75)) && air(beside(-0.75)))
+        })
+    })
+}
+
+/// Whether an internal study's flow runs through a bore of the parts, and the size of the
+/// smallest opening it enters by ([`Opening::size`]), counting only those the named inlet faces
+/// open (`masks`); `None` when there is no bore (the part is the fluid itself).
+fn find_bore(p: &CfdParams, plan: &Plan, lo: [f64; 3], hi: [f64; 3], bodies: &[Body<'_>], masks: &[PortMask]) -> Result<Option<f64>, WorkerError> {
     // Up to three times finer than the flow's grid, so a bore narrower than its cells is seen.
     let finer = (SURVEY_MAX_CELLS as f64 / plan.total() as f64).cbrt().floor().clamp(1.0, 3.0);
     let spacing = plan.spacing / finer;
@@ -1117,12 +1272,14 @@ fn find_bore(p: &CfdParams, plan: &Plan, lo: [f64; 3], hi: [f64; 3], bodies: &[B
     let grid = Grid { origin: lo, spacing, cells };
     let n = grid.len();
     let mut inside = vec![false; n];
+    let mut body_masks = Vec::with_capacity(bodies.len());
     for b in bodies {
         let mut mine = vec![false; n];
         mark_inside(&b.surface, &b.exact, &grid, &mut mine)?;
         for (all, m) in inside.iter_mut().zip(&mine) {
             *all |= *m;
         }
+        body_masks.push(mine);
     }
     let outside: Vec<bool> = inside.iter().map(|i| !i).collect();
     let exterior = flood(&grid, &outside, (0..n).filter(|c| on_wall(&grid, *c, p)));
@@ -1131,15 +1288,27 @@ fn find_bore(p: &CfdParams, plan: &Plan, lo: [f64; 3], hi: [f64; 3], bodies: &[B
     if !(0..n).any(|c| from_inlet[c] && on_face(&grid, c, p.outlet)) {
         return Ok(None);
     }
-    let from_outlet = flood(&grid, &from_inlet, (0..n).filter(|c| on_face(&grid, *c, p.outlet)));
-    let cells = (0..n).filter(|c| from_outlet[*c] && on_face(&grid, *c, p.inlet)).count();
-    Ok(Some(2.0 * (cells as f64 * grid.spacing * grid.spacing / std::f64::consts::PI).sqrt()))
+    let mut through = flood(&grid, &from_inlet, (0..n).filter(|c| on_face(&grid, *c, p.outlet)));
+    let (axis, layer) = (p.inlet.axis(), face_layer(&grid, p.inlet));
+    for mask in masks.iter().filter(|m| m.face == p.inlet) {
+        let keep = open_hollow_port_cells(&grid, mask, &body_masks, &through);
+        // A port this grid does not find keeps every opening: the smallest is then the safe one.
+        if keep.contains(&true) {
+            let [u, v] = transverse(axis);
+            for c in (0..n).filter(|c| in_layer(&grid, *c, axis, layer)) {
+                let ijk = grid.coords(c);
+                through[c] = through[c] && keep[ijk[u] + grid.cells[u] * ijk[v]];
+            }
+        }
+    }
+    Ok(openings(&grid, axis, layer, &through).into_iter().map(|o| o.size(grid.spacing)).reduce(f64::min))
 }
 
 /// The grid for the study: the given cell size, or one sized from the bodies (then grown until
 /// the grid has at most [`AUTO_MAX_CELLS`] or [`EXTERNAL_AUTO_MAX_CELLS`] cells). An internal
 /// study sizes its cells across the inlet: `inlet_diameter` when its inlet faces are named or it
-/// has a bore, else the box's extent across.
+/// has a bore, else the box's extent across. A wind tunnel sizes its cells and its room by the
+/// frontal size of the largest body ([`tunnel::Stand`]) given in the same place, else of all.
 fn plan_grid(p: &CfdParams, lo: [f64; 3], hi: [f64; 3], inlet_diameter: Option<f64>) -> Result<(Plan, f64), WorkerError> {
     let axis = match p.mode {
         WireFlowMode::External => p.axis.axis(),
@@ -1157,7 +1326,7 @@ fn plan_grid(p: &CfdParams, lo: [f64; 3], hi: [f64; 3], inlet_diameter: Option<f
     }
     let (length, auto_size, most, pad) = match p.mode {
         WireFlowMode::External => {
-            let reference = frontal_size(e1, e2);
+            let reference = inlet_diameter.unwrap_or(frontal_size(e1, e2));
             let (up, down) = (PAD_UPSTREAM * reference, PAD_DOWNSTREAM * reference);
             let flow = if p.axis.sign() > 0.0 { [up, down] } else { [down, up] };
             let mut pad = [[PAD_SIDE * reference; 2]; 3];
@@ -1253,6 +1422,8 @@ fn choose_lattice(p: &CfdParams, h: f64, warnings: &mut Vec<String>) -> Result<L
             "Give a smaller cell size or a slower inlet velocity.",
         ));
     };
+    // The wind tunnel's solver holds its own speed at any viscosity.
+    let speed = if p.mode == WireFlowMode::External { tunnel::stream_speed(cell_re) } else { speed };
     let time_step = speed * h / p.velocity;
     let regularized = les || 3.0 * speed / cell_re < TAU_REGULARIZED;
     Ok(Lattice { time_step, speed, les, regularized })
@@ -1596,6 +1767,11 @@ struct Built {
     area_scale: f64,
     /// The volume flow the inlet should blow (m³/s; internal flow).
     flow_rate: f64,
+    /// Whether the walls of a part taken as the fluid cut through cells but follow the cells'
+    /// faces, in steps.
+    stepped: bool,
+    /// The fewest cells across the passage ([`narrowest`]; internal flow).
+    narrowest: Option<usize>,
     /// The short run that measures what the interpolated walls take from it, where they may.
     balance: Option<Model>,
     /// Whether the rule judges running means (a flow with the subgrid model).
@@ -1662,12 +1838,19 @@ pub fn solve_cfd_job(job: &WireJob, progress: ProgressSink<'_>) -> Result<SolveO
 
 /// The study's grid ([`plan_grid`]), fitted to its passage: cells sized across the bore the flow
 /// runs through, and room for the true walls of a part taken as the fluid.
-fn fit_grid(p: &CfdParams, lo: [f64; 3], hi: [f64; 3], bodies: &[Body<'_>], inlet_diameter: Option<f64>) -> Result<(Plan, f64), WorkerError> {
-    let (plan, length) = plan_grid(p, lo, hi, inlet_diameter)?;
-    if p.mode == WireFlowMode::External {
-        return Ok((plan, length));
+fn fit_grid(
+    p: &CfdParams,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    bodies: &[Body<'_>],
+    named: &Ports,
+    stand: Option<&tunnel::Stand>,
+) -> Result<(Plan, f64), WorkerError> {
+    if let Some(stand) = stand {
+        return plan_grid(p, lo, hi, Some(stand.size()));
     }
-    match find_bore(p, &plan, lo, hi, bodies)? {
+    let (plan, length) = plan_grid(p, lo, hi, named.inlet_diameter)?;
+    match find_bore(p, &plan, lo, hi, bodies, &named.masks)? {
         Some(bore) if p.cell_size <= 0.0 => plan_grid(p, lo, hi, Some(bore)),
         Some(_) => Ok((plan, length)),
         None if bodies.len() == 1 => Ok((pad_walls(p, &plan, lo, hi), length)),
@@ -1703,8 +1886,18 @@ fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOu
     progress(WireStage::Meshing, "Voxelising the bodies", 0.12);
     let (bodies, lo, hi) = bodies(&asm)?;
     let named = ports(job, &asm, &mut p, [lo, hi], &mut warnings)?;
-    let (plan, length) = fit_grid(&p, lo, hi, &bodies, named.inlet_diameter)?;
-    let lattice = choose_lattice(&p, plan.spacing, &mut warnings)?;
+    let stand = if p.mode == WireFlowMode::External {
+        let surfaces: Vec<&BoundarySurface> = bodies.iter().map(|b| &b.surface).collect();
+        Some(crate::with_job_threads(job, || tunnel::Stand::new(&surfaces, lo, hi, p.axis.axis(), p.axis.sign() > 0.0))?)
+    } else {
+        None
+    };
+    let (plan, length) = fit_grid(&p, lo, hi, &bodies, &named, stand.as_ref())?;
+    let mut tunnel = stand.map(|stand| tunnel::Study::new(&p, &plan, stand));
+    let lattice = choose_lattice(&p, tunnel.as_ref().map_or(plan.spacing, |t| t.nest.wall_spacing()), &mut warnings)?;
+    if let Some(study) = tunnel.as_mut().filter(|_| lattice.les) {
+        study.air.smagorinsky = SMAGORINSKY;
+    }
     let mut built = build_model(&p, &plan, bodies, &named.masks, length, &lattice, crate::job_threads(job), &mut warnings)?;
     let mesh_elapsed_ms = mesh_start.elapsed().as_millis() as u64;
 
@@ -1723,10 +1916,23 @@ fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOu
     } else {
         FLOW_PROGRESS_LO
     };
-    let result = crate::progress::Relay::new(WireStage::Solving, "Solving the flow (lattice Boltzmann)", flow_lo, flow_hi)
+    let (result, open) = crate::progress::Relay::new(WireStage::Solving, "Solving the flow (lattice Boltzmann)", flow_lo, flow_hi)
         .label(&flow_label)
-        .run(progress, || crate::with_job_threads(job, || solve_fluid(&built.model, Some(STEP), &built.obstacles, &Limits::default())))?
-        .map_err(lbm_error)?;
+        .run(progress, || {
+            crate::with_job_threads(job, || match &tunnel {
+                Some(study) => {
+                    let solid: Vec<bool> = built.body_cell.iter().map(|b| *b >= 0).collect();
+                    let (result, open) = tunnel::solve(study, &built.obstacles, &plan.grid(), &solid)?;
+                    Ok::<_, WorkerError>((result, Some(open)))
+                }
+                None => Ok((solve_fluid(&built.model, Some(STEP), &built.obstacles, &Limits::default()).map_err(lbm_error)?, None)),
+            })
+        })??;
+    if let Some(report) = result.steady.as_ref().filter(|_| tunnel.is_some()) {
+        // The tunnel names its own quantities and window.
+        built.window_steps = (report.window / result.stats.time_step).round() as u64;
+        (built.averaged, built.monitors) = (true, Vec::new());
+    }
     let cht_out = if p.thermal {
         progress(WireStage::Solving, "Solving conjugate heat transfer (FVM)", HEAT_PROGRESS_LO);
         let velocity = extract_steady_velocity(&result, built.averaged)?;
@@ -1741,13 +1947,14 @@ fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOu
             inlet: p.inlet,
             outlet: p.outlet,
             inlet_velocity,
+            open: open.as_ref(),
             density: p.density,
             viscosity: p.viscosity,
             conductivity: p.conductivity,
             specific_heat: p.specific_heat,
             inlet_temp_c: p.inlet_temp_c,
             les: built.les,
-            char_length: built.length,
+            char_length: tunnel.as_ref().map_or(built.length, |t| built.length.min(t.size())),
         };
         let out = crate::progress::Relay::new(WireStage::Solving, "Solving conjugate heat transfer (FVM)", HEAT_PROGRESS_LO, SOLVE_PROGRESS_HI)
             .label(&cht::heat_label)
@@ -1760,8 +1967,8 @@ fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOu
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
 
     progress(WireStage::WritingResults, "Writing the flow results", 0.9);
-    let post = post_process(&p, &plan, &built, &result, cht_out.as_ref())?;
-    warnings.extend(accuracy_warnings(&p, &plan, [lo, hi], &built, &post.summary, &result));
+    let post = post_process(&p, &plan, &built, tunnel.as_ref(), &result, cht_out.as_ref())?;
+    warnings.extend(accuracy_warnings(&p, &plan, tunnel.as_ref(), &built, &post.summary, &result));
     warnings.extend(not_converged_warning(&post.summary, p.max_steps));
     for w in &result.warnings {
         if !warnings.contains(w) && !few_halfway_links(w) {
@@ -1919,6 +2126,7 @@ fn build_model(
     // Obstacles: the CAD bodies (unless they are the fluid), then the blocking boxes.
     let mut obstacles = Vec::new();
     let mut names = Vec::new();
+    let mut stepped = false;
     let mut conducting = Vec::new();
     let mut conducting_bodies = Vec::new();
     let mut model = Model::default();
@@ -1960,6 +2168,7 @@ fn build_model(
         // The passage's true walls: a block around the part with the part's own surface as its
         // cavity. Several bodies may touch, which no single surface describes, so their walls
         // stay the cell faces of the blocking boxes below.
+        stepped = walls_off_cells(&grid, p, &bodies, &fluid);
         if let [b] = bodies.as_slice()
             && let Some(casing) = casing(b, plan)
         {
@@ -1971,6 +2180,7 @@ fn build_model(
                 }
                 names.push(casing.body.clone());
                 obstacles.push(casing);
+                stepped = false;
             }
         }
     }
@@ -2097,6 +2307,12 @@ fn build_model(
         inlet_scale,
         area_scale: inlet_scale,
         flow_rate: p.velocity * inlet.passage,
+        stepped,
+        narrowest: if layout == Layout::External {
+            None
+        } else {
+            narrowest(&grid, p, &flood(&grid, &from_inlet, (0..n).filter(|c| on_face(&grid, *c, p.outlet))))
+        },
         balance,
         averaged,
         les: lattice.les,
@@ -2171,7 +2387,9 @@ fn steady_rule(p: &CfdParams, plan: &Plan, layout: Layout, obstacles: &[Obstacle
     }
     let mut monitors = Vec::new();
     let mut names = Vec::new();
-    if (1..=MAX_MONITOR_FACES).contains(&faces.len()) {
+    // Any thousand of the faces show whether the force still changes.
+    faces.truncate(MAX_MONITOR_FACES);
+    if !faces.is_empty() {
         monitors.push(FlowMonitor::Force { faces });
         names.push(if layout == Layout::External { "drag" } else { "wall force" }.to_string());
     }
@@ -2217,7 +2435,14 @@ fn line_before(values: &[f64]) -> f64 {
 }
 
 /// The summary of a solved flow.
-fn post_process(p: &CfdParams, plan: &Plan, built: &Built, result: &FluidResult, cht_out: Option<&cht::ChtOutput>) -> Result<Post, WorkerError> {
+fn post_process(
+    p: &CfdParams,
+    plan: &Plan,
+    built: &Built,
+    tunnel: Option<&tunnel::Study>,
+    result: &FluidResult,
+    cht_out: Option<&cht::ChtOutput>,
+) -> Result<Post, WorkerError> {
     let frame_index = result.frames.len().checked_sub(1).ok_or_else(|| WorkerError::Internal("the flow solve wrote no frame".into()))?;
     let frame = result.frames.get(frame_index).ok_or_else(|| WorkerError::Internal("the flow solve wrote no frame".into()))?;
     let reason = result.steady.as_ref().map(|s| s.reason);
@@ -2322,7 +2547,7 @@ fn post_process(p: &CfdParams, plan: &Plan, built: &Built, result: &FluidResult,
         drag_force_n: drag,
         lift_force_n: lift,
         total_force_n: total,
-        reynolds_number: p.density * p.velocity * built.length / p.viscosity,
+        reynolds_number: p.density * p.velocity * tunnel.map_or(built.length, tunnel::Study::width) / p.viscosity,
         min_temperature_c: min_t,
         max_temperature_c: max_t,
         max_solid_temperature_c: max_solid,
@@ -2366,11 +2591,12 @@ fn not_converged_warning(c: &WireCfdSummary, max_steps: u32) -> Option<String> {
             "its {mean}{} still changed by {:.1e} over the last {} steps (the steady tolerance is {:.0e})",
             r.quantity, r.value, record.window_steps, record.tolerance
         ),
-        None if record.averaged => "it ended before its running means began (a flow-through after the inlet ramp)".to_string(),
+        None if record.averaged => "it ended before its running means began".to_string(),
         None => "the run was too short to measure its change".to_string(),
     };
+    let kind = if record.averaged { "means" } else { "a snapshot" };
     Some(format!(
-        "Not converged: the flow did not settle within the {max_steps}-step limit; {change}, so the results are a snapshot of a flow still changing. Raise the step limit and solve again"
+        "Not converged: the flow did not settle within the {max_steps}-step limit; {change}, so the results are {kind} of a flow still changing. Raise the step limit and solve again"
     ))
 }
 
@@ -2385,24 +2611,18 @@ fn few_halfway_links(warning: &str) -> bool {
 
 /// What a user should know of the results' accuracy: how far the wind tunnel's drag stands off a
 /// measured body's, a turbulent flow the grid does not resolve, and a duct whose walls leak.
-fn accuracy_warnings(p: &CfdParams, plan: &Plan, [lo, hi]: [[f64; 3]; 2], built: &Built, c: &WireCfdSummary, result: &FluidResult) -> Vec<String> {
-    let mut out = Vec::new();
-    if p.mode == WireFlowMode::External {
-        let [t1, t2] = transverse(p.axis.axis());
-        let (e1, e2) = (hi[t1] - lo[t1], hi[t2] - lo[t2]);
-        let size = frontal_size(e1, e2);
-        let tunnel = (plan.max[t1] - plan.min[t1]) * (plan.max[t2] - plan.min[t2]) / (e1 * e2);
-        out.push(format!(
-            "Drag accuracy: {:.0} cells across the body, in a wind tunnel {tunnel:.0} times its frontal area. {}",
-            size / plan.spacing,
-            if built.les {
-                "This grid does not resolve the thin boundary layers of a flow this fast, so take the drag and the temperatures as estimates; rounded bodies are unchecked at this speed"
-            } else {
-                "The grid and the tunnel's walls raise the drag: spheres and a cube at Reynolds numbers of 20 to 300 on the automatic grid read 6 to 20 % above published values. Smaller cells lower it"
-            }
-        ));
-        return out;
+fn accuracy_warnings(
+    p: &CfdParams,
+    plan: &Plan,
+    tunnel: Option<&tunnel::Study>,
+    built: &Built,
+    c: &WireCfdSummary,
+    result: &FluidResult,
+) -> Vec<String> {
+    if let Some(study) = tunnel {
+        return study.notes(built.les, c.reynolds_number);
     }
+    let mut out = Vec::new();
     if c.reynolds_number > TURBULENT_DUCT_RE {
         out.push(format!(
             "The flow in the duct is turbulent (Reynolds number {:.0}, above {TURBULENT_DUCT_RE:.0}) and this grid does not resolve its thin wall layer: the pressure drop can come out several times too high, and the wall temperatures are rough estimates. Use a published friction factor for a design value",
@@ -2430,7 +2650,36 @@ fn accuracy_warnings(p: &CfdParams, plan: &Plan, [lo, hi]: [[f64; 3]; 2], built:
             ));
         }
     }
+    out.extend(flow_warning(built.flow_rate, end_flows(p, result)));
+    if built.stepped {
+        out.push(
+            "The walls of the air volume follow the cells in steps, not the CAD surface: the pressure drop can read 10 to 25 % high. Give the air as one body, or change the cell size slightly"
+                .to_string(),
+        );
+    }
+    if let Some(cells) = built.narrowest.filter(|n| *n < NARROW_CELLS) {
+        out.push(format!(
+            "The narrowest place of the passage is only {cells} cells across: the pressure drop through it is a rough estimate. Give a cell size of {:.3} mm or less",
+            1e3 * plan.spacing * cells as f64 / NARROW_CELLS as f64
+        ));
+    }
     out
+}
+
+/// The warning for a passage that does not carry the study's flow: its pressure drop belongs to
+/// the flow it does carry. The inlet balance corrects only up to [`BALANCE_LIMIT`].
+fn flow_warning(asked: f64, ends: Option<(f64, f64)>) -> Option<String> {
+    let (first, last) = ends?;
+    let share = 0.5 * (first + last) / asked;
+    (asked > 0.0 && (share - 1.0).abs() > LEAK_WARNING).then(|| {
+        if !(0.0..=2.0).contains(&share) {
+            return "The flow through the passage is unstable on these cells: do not use its pressure drop or temperatures. Use smaller cells".to_string();
+        }
+        format!(
+            "The passage carries {:.0} % of the flow the study asks for, so the pressure drop and the cooling are those of that flow. Use smaller cells",
+            100.0 * share
+        )
+    })
 }
 
 /// The cells around `p` and their trilinear weights over the cell centres (clamped to the
@@ -2955,8 +3204,8 @@ pub const DUCT_MM: [f64; 3] = [100.0, 20.0, 20.0];
 pub const DUCT_VELOCITY: f64 = 0.1;
 pub const DUCT_CELL_M: f64 = 0.00125;
 /// Gate 15's step limits. The release `self-test` gives each gate room to reach its steady
-/// stop (the duct settles near 9000 steps, the cube's running means near 9400); a debug build,
-/// where the unit tests run `self-test` unoptimized, keeps the earlier cheap limits, and its gates
+/// stop (the duct settles near 9000 steps, the cube's wake at 7000 of its coarsest level's); a
+/// debug build, where the unit tests run `self-test` unoptimized, keeps cheap limits, and its gates
 /// check instead that the run reports it did not converge.
 pub const DUCT_STEPS: u32 = if cfg!(debug_assertions) { 3000 } else { 15_000 };
 /// Gate 15 (2): a 20 mm aluminium cube in a 2 m/s stream at 20 °C, generating 5 W.
@@ -2964,7 +3213,7 @@ pub const BLOCK_MM: f64 = 20.0;
 pub const BLOCK_VELOCITY: f64 = 2.0;
 pub const BLOCK_POWER_W: f64 = 5.0;
 pub const BLOCK_INLET_C: f64 = 20.0;
-pub const BLOCK_STEPS: u32 = if cfg!(debug_assertions) { 2500 } else { 14_000 };
+pub const BLOCK_STEPS: u32 = if cfg!(debug_assertions) { 250 } else { 14_000 };
 
 /// Air at 20 °C, flowing along +X at `velocity`.
 fn air_flow(mode: WireFlowMode, velocity: f64, cell_size_m: f64, max_steps: u32, thermal: bool, power: f64) -> WireAnalysisType {
@@ -3065,8 +3314,7 @@ fn fxsf_has(out: &SolveOutput, names: &[&str]) -> OracleResult<bool> {
 /// Gate 15's convergence check. With the release limits the run reaches its steady stop before
 /// the limit, with a steady convergence record of measured residuals and no "Not converged"
 /// warning; a debug build's cheap limit comes first, so there the run must say so: the flag, a
-/// step-limit record and the warning. (The cube's 2500 debug steps end before its running means
-/// begin, so its record has no residuals.)
+/// step-limit record and the warning.
 fn convergence_check(out: &SolveOutput, c: &WireCfdSummary, max_steps: u32) -> Check {
     let warned = out.summary.warnings.iter().any(|w| w.starts_with("Not converged"));
     let record = c.convergence.as_ref();
@@ -3159,24 +3407,20 @@ pub fn cfd_duct_oracle() -> OracleResult<Vec<Check>> {
     Ok(checks)
 }
 
-/// A sharp-edged cube's drag coefficient face-on in an unbounded stream at the gate's Reynolds
-/// number, 2639, on its frontal area: the lowest and the highest published value.
+/// The cube's drag coefficient band, release build: a guard against regressions, not a check of
+/// accuracy (that is [`drag_accuracy_oracle`]). At the gate's Reynolds number, 2639, published
+/// values for a sharp-edged cube face-on do not agree well enough for one:
 ///
 /// - 0.83: the correlation of Hölzer and Sommerfeld (*Powder Technology* 184, 2008), which Khan
 ///   et al. (*Exp. Therm. Fluid Sci.* 93, 2018) found close to their measurements on a cube, 0.63
 ///   to 0.89 between Re 500 and 55 000.
 /// - 1.05: Hoerner, *Fluid-Dynamic Drag*, for Re above about 10⁴. Simulations at Re 1000 give up to
 ///   0.98 (arXiv:2512.17534, table SI 5).
-const CUBE_DRAG_COEFFICIENT: (f64, f64) = (0.83, 1.05);
-
-/// The cube's drag coefficient band, release build. The cube fills S/C = 4 % of its tunnel (5 × 5
-/// sides), whose side faces are slip walls, so its wake is blocked: Maskell's bluff-body correction
-/// raises the measured dynamic pressure by up to `1 + θ Cd S/C` with θ ≈ 2.5. Around the interval
-/// from the lowest value without blockage to the highest with all of it, ± 6 % for the 12 cells
-/// across the cube with its subgrid turbulence model and for the running means behind the steady
-/// stop: 0.780–1.230. The run gives Cd = 0.932 on macOS arm64; 8, 16 and 20 cells give 1.03, 0.95
-/// and 0.99.
-const CUBE_DRAG_BAND: (f64, f64) = (CUBE_DRAG_COEFFICIENT.0 * 0.94, CUBE_DRAG_COEFFICIENT.1 * (1.0 + 2.5 * CUBE_DRAG_COEFFICIENT.1 * 0.04) * 1.06);
+///
+/// The band, 0.780 to 1.230, spans those two with 6 % to spare and an allowance for a narrower
+/// tunnel than today's (Maskell's correction, 4 % of the cross-section filled). The grid does not
+/// resolve the boundary layers at this speed either: it runs with the subgrid model.
+const CUBE_DRAG_BAND: (f64, f64) = (0.83 * 0.94, 1.05 * (1.0 + 2.5 * 1.05 * 0.04) * 1.06);
 
 /// The gate fluid's conductivity: air at 20 °C, W/(m·K).
 const AIR_CONDUCTIVITY: f64 = 0.0257;
@@ -3193,8 +3437,8 @@ fn cube_conduction_rise_ceiling(power: f64, side: f64, lattice_conductivity: f64
     power / (2.0 * std::f64::consts::PI * side * lattice_conductivity) + power / (solid_conductivity * side)
 }
 
-/// Gate 15 (2): the heated cube's drag coefficient against a sharp-edged cube's
-/// ([`CUBE_DRAG_BAND`]); its steady stop on running means ([`convergence_check`]); its coupled
+/// Gate 15 (2): the heated cube's drag coefficient inside a wide band that guards against
+/// regressions ([`CUBE_DRAG_BAND`]); its steady stop on window means ([`convergence_check`]); its coupled
 /// FVM CHT temperatures (solved on real air conductivity with `fluid_conductivity_factor == None`,
 /// discrete global energy balance within 1%, zero numerical undershoot `coldest ≥ T_inlet − 1e-6`,
 /// the cube as the hottest point, and a physically realistic forced-convection temperature rise
@@ -3218,7 +3462,7 @@ pub fn cfd_heated_block_oracle() -> OracleResult<Vec<Check>> {
     let fxsf = fxsf_has(&out, &fields)?;
     let fxvf = fxvf_has(&out, &[FIELD_VELOCITY_MAG, FIELD_VELOCITY_X, FIELD_VELOCITY_Y, FIELD_VELOCITY_Z, FIELD_PRESSURE, FIELD_TEMPERATURE])?;
     let mach_warnings = out.summary.warnings.iter().filter(|w| w.contains("Mach")).count();
-    // The heated cube's grid runs the inlet at the preferred lattice speed (Mach = u_lat √3).
+    // The tunnel runs its stream at the preferred lattice speed (Mach = u_lat √3).
     let local_mach = c.max_velocity_m_s / BLOCK_VELOCITY * LATTICE_SPEED * 3f64.sqrt();
     let solid_rise = solid - BLOCK_INLET_C;
     let mut checks = vec![Check::at_least("drag on the cube (N) > 0", c.drag_force_n, 1e-9), convergence_check(&out, c, BLOCK_STEPS)];
@@ -3226,8 +3470,8 @@ pub fn cfd_heated_block_oracle() -> OracleResult<Vec<Check>> {
         checks.push(Check::at_least("drag coefficient ≥ 0.3 (a cube's is about 0.8 to 1.05)", cd, 0.3));
         checks.push(Check::at_most("drag coefficient ≤ 3", cd, 3.0));
     } else {
-        checks.push(Check::at_least("drag coefficient ≥ 0.780 (a free cube's lowest published 0.83 − 6 %)", cd, CUBE_DRAG_BAND.0));
-        checks.push(Check::at_most("drag coefficient ≤ 1.230 (its highest, 1.05, with Maskell's blockage, + 6 %)", cd, CUBE_DRAG_BAND.1));
+        checks.push(Check::at_least("regression guard, not an accuracy check: drag coefficient ≥ 0.780", cd, CUBE_DRAG_BAND.0));
+        checks.push(Check::at_most("regression guard, not an accuracy check: drag coefficient ≤ 1.230", cd, CUBE_DRAG_BAND.1));
     }
     checks.extend([
         Check::at_least("solid temperature rise (K) ≥ 25 (real-air forced convection, ~55 K)", solid_rise, 25.0),
@@ -3545,6 +3789,24 @@ mod tests {
         assert!(warning.contains("Raise the step limit"), "{warning}");
         // The compressibility filters of Gate 15 and the L-bend never match it.
         assert!(!["Mach", "density varies", "envelope"].iter().any(|k| warning.contains(k)), "{warning}");
+    }
+
+    /// The wind tunnel gives the same bits on one thread and on four.
+    #[test]
+    fn a_wind_tunnel_does_not_depend_on_its_threads() {
+        let run = |threads: usize| {
+            let mut job = heated_block_job();
+            set(&mut job.analysis, |p| {
+                *p.cell = 0.004;
+                *p.steps = 60;
+                *p.thermal = false;
+            });
+            job.limits.max_threads = Some(threads);
+            let out = solve(&job).unwrap();
+            let c = out.summary.cfd.unwrap();
+            (c.drag_force_n.to_bits(), c.lift_force_n.to_bits(), out.surface_field.to_bytes().unwrap())
+        };
+        assert!(run(1) == run(4));
     }
 
     #[test]
@@ -4592,7 +4854,7 @@ mod tests {
         // 2.5 periods of 4 L / c_s along the longest side, capped at half the run.
         let dt = 4.6e-5;
         let plan = Plan { min: [0.0; 3], max: [0.08, 0.048, 0.048], spacing: 1e-3, cells: [66, 48, 48] };
-        let ramp = inlet_ramp(&p, &plan, dt, BLOCK_STEPS);
+        let ramp = inlet_ramp(&p, &plan, dt, 14_000);
         assert!((ramp - 2.5 * 4.0 * 66.0 * 3f64.sqrt() * dt).abs() < 1e-12, "{ramp}");
         assert!((inlet_ramp(&p, &plan, dt, 500) - 0.5 * 500.0 * dt).abs() < 1e-12);
     }
@@ -4709,7 +4971,7 @@ mod tests {
         let asm = Assembly::new(&job);
         let (b, lo, hi) = bodies(&asm).unwrap();
         let (coarse, _) = plan_grid(&p, lo, hi, None).unwrap();
-        let d = find_bore(&p, &coarse, lo, hi, &b).unwrap().unwrap();
+        let d = find_bore(&p, &coarse, lo, hi, &b, &[]).unwrap().unwrap();
         assert!((d / 0.004 - 1.0).abs() < 0.15, "a bore of {d} m");
         let (fine, length) = plan_grid(&p, lo, hi, Some(d)).unwrap();
         assert!((length - d).abs() < 1e-12 && fine.total() <= AUTO_MAX_CELLS, "{fine:?}");
@@ -4720,7 +4982,112 @@ mod tests {
         let asm = Assembly::new(&job);
         let (b, lo, hi) = bodies(&asm).unwrap();
         let (plan, _) = plan_grid(&p, lo, hi, None).unwrap();
-        assert!(find_bore(&p, &plan, lo, hi, &b).unwrap().is_none());
+        assert!(find_bore(&p, &plan, lo, hi, &b, &[]).unwrap().is_none());
+    }
+
+    /// A named 4 mm port beside a 20 mm bore on the same side sizes the cells by itself, not by
+    /// the larger bore or both. With no port named, the smaller of two like bores sizes them, but
+    /// not one with 4 % of the other's area.
+    #[test]
+    fn a_named_small_port_beside_a_large_bore_sizes_the_grid() {
+        let mut job = duct_job();
+        set(&mut job.analysis, |p| *p.cell = 0.0);
+        let mut across = |radius: f64, inlet: Vec<WireFaceRef>| {
+            let large = bored_block(0.04, radius, 0.002);
+            let small = translate_geometry(bored_block(0.04, 0.002, 0.002), [0.0, radius + 0.010, 0.0]);
+            job.bodies = vec![wire_body("Large", large), wire_body("Small", small)];
+            set_ports(&mut job, inlet, Vec::new());
+            let mut p = CfdParams::of(&job).unwrap();
+            p.velocity = 0.05;
+            let asm = Assembly::new(&job);
+            let (b, lo, hi) = bodies(&asm).unwrap();
+            let named = ports(&job, &asm, &mut p, [lo, hi], &mut Vec::new()).unwrap();
+            let (plan, _) = fit_grid(&p, lo, hi, &b, &named, None).unwrap();
+            (plan.spacing, plan.total())
+        };
+        let (small, total) = across(0.010, vec![face(1, "X_MIN")]);
+        // The cell cap, not the port, may set the size: the block is 36 mm wide.
+        assert!(0.004 / small >= INTERNAL_CELLS_ACROSS - 1.0 || total > AUTO_MAX_CELLS * 9 / 10, "{small} m cells, {total} of them");
+        assert!(0.004 / small > 6.0, "{} cells across the 4 mm port", 0.004 / small);
+        let (large, _) = across(0.010, vec![face(0, "X_MIN")]);
+        assert!(large > 1.5 * small, "{large} m cells for the large bore, {small} m for the small one");
+        let (both, _) = across(0.010, Vec::new());
+        assert!((both / large - 1.0).abs() < 0.1, "{both} m cells for both bores, {large} m for the large one");
+        let (like, _) = across(0.004, Vec::new());
+        let (named, _) = across(0.004, vec![face(1, "X_MIN")]);
+        assert!((like / named - 1.0).abs() < 0.05, "{like} m cells for two like bores, {named} m for the smaller one");
+    }
+
+    /// A slot is measured by its width, a square by its side and a disc by its diameter; a
+    /// pinhole beside them does not count, and a throat along the passage does.
+    #[test]
+    fn openings_are_measured_across_their_narrow_side() {
+        let grid = Grid { origin: [0.0; 3], spacing: 1.0, cells: [3, 60, 30] };
+        let open = |test: &dyn Fn([usize; 3]) -> bool| -> Vec<bool> { (0..grid.len()).map(|c| test(grid.coords(c))).collect() };
+        let slot = open(&|[_, y, z]| (5..45).contains(&y) && (10..14).contains(&z));
+        assert_eq!(openings(&grid, 0, 0, &slot), [Opening { cells: 160, width: 4 }]);
+        assert!((openings(&grid, 0, 0, &slot)[0].size(0.5) - 2.5).abs() < 1e-12);
+        let disc = open(&|[_, y, z]| {
+            let (dy, dz) = (y as f64 + 0.5 - 15.0, z as f64 + 0.5 - 15.0);
+            dy * dy + dz * dz < 100.0
+        });
+        assert!((openings(&grid, 0, 0, &disc)[0].size(1.0) / 20.0 - 1.0).abs() < 0.02);
+        let with_pinhole = open(&|[x, y, z]| slot[grid.index([x, y, z])] || (y, z) == (50, 25));
+        assert_eq!(openings(&grid, 0, 0, &with_pinhole).len(), 1);
+        let two = open(&|[x, y, z]| slot[grid.index([x, y, z])] || ((50..52).contains(&y) && (10..25).contains(&z)));
+        assert_eq!(openings(&grid, 0, 0, &two).len(), 2);
+        let p = CfdParams::of(&duct_job()).unwrap();
+        assert_eq!(narrowest(&grid, &p, &slot), Some(4));
+        assert_eq!(narrowest(&grid, &p, &two), Some(2));
+        let throat = open(&|[x, y, z]| slot[grid.index([x, y, z])] && (x != 1 || z < 13));
+        assert_eq!(narrowest(&grid, &p, &throat), Some(3));
+        // A bend from X_MIN to Y_MAX, 12 cells deep: its leg to the outlet is 4 cells wide, and
+        // the layers beside that leg and past it are not across the flow.
+        let grid = Grid { origin: [0.0; 3], spacing: 1.0, cells: [40, 40, 12] };
+        let bend = |leg: usize, spur: bool| -> Vec<bool> {
+            (0..grid.len())
+                .map(|c| {
+                    let [x, y, _] = grid.coords(c);
+                    (y < 12 && x < 20 + leg) || (20..20 + leg).contains(&x) || (spur && y == 0)
+                })
+                .collect()
+        };
+        let mut p = p;
+        (p.inlet, p.outlet) = (BoxFace::XMin, BoxFace::YMax);
+        assert_eq!(narrowest(&grid, &p, &bend(4, false)), Some(4));
+        assert_eq!(narrowest(&grid, &p, &bend(14, false)), Some(12));
+        assert_eq!(narrowest(&grid, &p, &bend(14, true)), Some(12));
+    }
+
+    /// A passage that carries less or more than the study's flow says so, by how much.
+    #[test]
+    fn a_passage_short_of_its_flow_is_reported() {
+        assert!(flow_warning(1.0, Some((0.74, 0.76))).unwrap().contains("carries 75 % of the flow"));
+        assert!(flow_warning(1.0, Some((1.2, 1.2))).unwrap().contains("carries 120 %"));
+        assert!(flow_warning(1.0, Some((-1.2, -1.0))).unwrap().contains("unstable"));
+        assert_eq!(flow_warning(1.0, Some((0.99, 0.98))), None);
+        assert_eq!(flow_warning(0.0, Some((0.0, 0.0))), None);
+        assert_eq!(flow_warning(1.0, None), None);
+    }
+
+    /// An air volume of two touching bodies has no one surface for its walls, so walls between
+    /// cell faces stay stepped, which is reported; on cell faces the steps are exact.
+    #[test]
+    fn stepped_walls_of_an_air_volume_are_reported() {
+        let warned = |second: [f64; 3], cell: f64| {
+            let mut job = duct_job();
+            job.bodies = vec![passage("First", [0.0; 3]), passage("Second", second)];
+            set(&mut job.analysis, |p| {
+                *p.cell = cell;
+                *p.steps = 60;
+            });
+            let out = solve(&job).unwrap();
+            out.summary.warnings.iter().any(|w| w.contains("follow the cells in steps"))
+        };
+        assert!(!warned([40.0, 0.0, 0.0], 0.00125));
+        assert!(warned([40.0, 0.0, 0.0], 0.0013));
+        // The second body's walls alone are off the cells: 0.6 mm to the side.
+        assert!(warned([40.0, 0.6, 0.0], 0.00125));
     }
 
     #[test]
@@ -4744,7 +5111,11 @@ mod tests {
             *p.steps = 60;
         });
         let w = warnings(&tunnel);
-        assert!(has(&w, "Drag accuracy: 5 cells across the body, in a wind tunnel 25 times") && has(&w, "6 to 20 %"), "{w:?}");
+        assert!(has(&w, "Drag accuracy: 13 cells across the body, in a wind tunnel") && has(&w, "Use a cell size of 1.66 mm or less"), "{w:?}");
+        let block = |y: f64| translate_geometry(crate::build_box_geometry_mm(20.0, 20.0, 20.0), [0.0, y, 0.0]);
+        tunnel.bodies = vec![wire_body("Left", block(0.0)), wire_body("Right", block(0.0215))];
+        let w = warnings(&tunnel);
+        assert!(has(&w, "Unproven for several bodies apart") && has(&w, "narrowest gap between the bodies' surfaces, 1.5 mm, is 1.0 of"), "{w:?}");
         let duct = |velocity: f64| {
             let mut job = duct_job();
             set(&mut job.analysis, |p| {
@@ -4758,6 +5129,9 @@ mod tests {
         assert!(!has(&slow, "is turbulent") && !has(&slow, "cells are coarse"), "{slow:?}");
         let coarse = duct(0.12);
         assert!(has(&coarse, "cells are coarse for this flow (cell Reynolds number 20") && !has(&coarse, "is turbulent"), "{coarse:?}");
+        assert!(!has(&slow, "narrowest place") && !has(&slow, "in steps"), "{slow:?}");
+        let narrow = warnings(&bore_job(20.0, 0.02, 0.0025, 60));
+        assert!(has(&narrow, "narrowest place of the passage is only 4 cells across"), "{narrow:?}");
         let turbulent = duct(3.0);
         assert!(has(&turbulent, "is turbulent") && has(&turbulent, "several times too high"), "{turbulent:?}");
         assert!(few_halfway_links("interpolated walls: 9 of 100 wall links") && !few_halfway_links("interpolated walls: 11 of 100 wall links"));
@@ -4766,7 +5140,12 @@ mod tests {
 
     #[test]
     fn flow_and_heat_transfer_report_live_steps_inside_their_bands() {
-        let (_, events) = crate::progress::capture::solve(&heated_block_job());
+        let mut job = heated_block_job();
+        set(&mut job.analysis, |p| {
+            *p.cell = 0.004;
+            *p.steps = 300;
+        });
+        let (_, events) = crate::progress::capture::solve(&job);
         crate::progress::capture::band(&events, "Flow step ", FLOW_PROGRESS_LO, HEAT_PROGRESS_LO, 3);
         assert!(events.iter().any(|e| e.1.starts_with("Flow step ") && e.1.contains(" of ")), "{events:?}");
         crate::progress::capture::band(&events, "Heat transfer: ", HEAT_PROGRESS_LO, SOLVE_PROGRESS_HI, 1);

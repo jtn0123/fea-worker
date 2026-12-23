@@ -63,6 +63,7 @@ use fx_sim_wire::{
 
 use crate::assembly::{Assembly, BodyLayout};
 use crate::errors::WorkerError;
+use crate::joint_check;
 use crate::oracles::{self, Check, OracleResult, face_vertices, mean, node_field};
 use crate::{
     Prepared, ProgressSink, SolveOutput, SurfaceMesh, THERMAL_STEP, THERMAL_STRESS_STEP, TRANSIENT_THERMAL_STEP, Timing, build_box_geometry_mm,
@@ -709,7 +710,8 @@ pub fn solve_thermal_stress_job(
     reference_temp_c: f64,
     progress: ProgressSink<'_>,
 ) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, tie_mortar_weights, dual_ties, .. } =
+        prepared;
     progress(WireStage::Solving, "Solving heat conduction", 0.45);
     let solve_start = Instant::now();
     let heat = heat_solve(job, &model)?;
@@ -730,6 +732,9 @@ pub fn solve_thermal_stress_job(
     // Thermal loads are self-equilibrating, so use the gross-scale force and moment equilibrium
     // diagnostics with at least `MIN_FORCE_SCALE_N` for free-expansion noise.
     crate::apply_equilibrium_diagnostics(summary, &model, THERMAL_STRESS_STEP, &qmesh, &layout, &res, MIN_FORCE_SCALE_N);
+    let dual = joint_check::DualTies { ties: &dual_ties, names: &tie_names, weights: &tie_mortar_weights };
+    let (solved, part) = (joint_check::Solved::step(&model, THERMAL_STRESS_STEP, &qmesh, &res), joint_check::Part::of(&res, &|_| 1.0));
+    summary.warnings.extend(fieldcraft_parallel::with_threads(threads, || joint_check::warnings(&dual, &solved, &part, &limits))?);
     summary.dof_count = summary.dof_count.max(heat.stats.dofs);
     thermal.body_reference_temps_c = body_reference_temps(&layout.materials, reference_temp_c, &mut summary.warnings);
     summary.thermal = Some(thermal);

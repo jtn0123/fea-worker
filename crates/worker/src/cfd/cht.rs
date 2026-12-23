@@ -4,7 +4,8 @@
 //! isothermal lattice Boltzmann flow solver:
 //!
 //! 1. **MAC velocity projection**: builds staggered face velocities from the cell-centered LBM
-//!    velocity field (zero on solid/wall/slip faces, prescribed at the inlet, free at the outlet)
+//!    velocity field (zero on solid/wall/slip faces, prescribed at the inlet, free at the outlet;
+//!    in a box cut out of an open flow, that flow's own on every face, [`OpenFaces`])
 //!    and solves the 7-point SPD cell-centered Poisson equation `∇²ψ = ∇·u_face` (Neumann walls
 //!    and inlet, Dirichlet `ψ = 0` at the outlet) using D-ILU(0)-preconditioned Conjugate Gradient
 //!    so every fluid cell satisfies discrete mass conservation `Σ F_f = 0` to `< 1e-10`.
@@ -134,6 +135,30 @@ fn projection_check(pr: &Projection, inlet_speed: f64) -> Result<Vec<String>, Wo
     Ok(warnings)
 }
 
+/// The velocity (m/s, up the face's axis) through every cell face of the sides of a grid cut out
+/// of a larger flow, by [`BoxFace::index`], a side's cells counted along the lower of its axes
+/// first. The air passes all six: it leaves where it blows outwards and comes in at the inlet's
+/// temperature where it blows inwards. The grid's faces do not quite balance (each is read from
+/// the larger flow by itself), and its outlet makes up the difference, evenly.
+#[derive(Debug, Clone, Default)]
+pub struct OpenFaces(pub [Vec<f64>; 6]);
+
+impl OpenFaces {
+    /// The axes across a side on `axis`, the lower first.
+    pub fn across(axis: usize) -> [usize; 2] {
+        match axis {
+            0 => [1, 2],
+            1 => [0, 2],
+            _ => [0, 1],
+        }
+    }
+
+    fn at(&self, face: BoxFace, dims: [usize; 3], ijk: [usize; 3]) -> f64 {
+        let [u, v] = OpenFaces::across(face.axis());
+        self.0.get(face.index()).and_then(|side| side.get(ijk[u] + dims[u] * ijk[v])).copied().unwrap_or(0.0)
+    }
+}
+
 /// Inputs to the coupled solid–fluid CHT solver.
 pub struct ChtInput<'a> {
     pub grid: &'a Grid,
@@ -149,6 +174,9 @@ pub struct ChtInput<'a> {
     pub outlet: BoxFace,
     /// Prescribed inlet velocity vector [m/s] (pointing inward through `inlet`).
     pub inlet_velocity: [f64; 3],
+    /// The flow through the box's faces where it is cut out of open air (`None`: only the inlet
+    /// and the outlet let it through, at `inlet_velocity` and as the cells beside them blow).
+    pub open: Option<&'a OpenFaces>,
     /// Fluid density `ρ` [kg/m³].
     pub density: f64,
     /// Fluid dynamic viscosity `μ` [Pa·s].
@@ -756,150 +784,78 @@ fn fluid_connected_to_outlet(grid: &Grid, fluid: &[bool], outlet: BoxFace) -> Ve
     reached
 }
 
-/// Build staggered MAC face velocities from cell-centered velocities and project them to satisfy
-/// exact discrete mass conservation `Σ u_f · n_f = 0` on every fluid cell.
-fn project_mac_velocities(
-    grid: &Grid,
-    fluid: &[bool],
-    velocity: &[[f64; 3]],
+/// How the fluid passes the grid's faces (see [`ChtInput`]).
+#[derive(Clone, Copy)]
+struct Ends<'a> {
     inlet: BoxFace,
     outlet: BoxFace,
     inlet_velocity: [f64; 3],
-    ordered: &[[usize; 3]],
-) -> (MacFaces, Projection) {
+    open: Option<&'a OpenFaces>,
+}
+
+/// Build staggered MAC face velocities from cell-centered velocities and project them to satisfy
+/// exact discrete mass conservation `Σ u_f · n_f = 0` on every fluid cell.
+fn project_mac_velocities(grid: &Grid, fluid: &[bool], velocity: &[[f64; 3]], ends: Ends<'_>, ordered: &[[usize; 3]]) -> (MacFaces, Projection) {
+    let Ends { inlet, outlet, inlet_velocity, open } = ends;
     let dims = grid.cells;
     let n = grid.len();
     let active_fluid = fluid_connected_to_outlet(grid, fluid, outlet);
     let mut mac = MacFaces::new(dims);
 
     // 1. Initialize raw face velocities on all faces touching active fluid cells.
-    let [nx, ny, nz] = dims;
-    // X-faces
-    for k in 0..nz {
-        for j in 0..ny {
-            for i in 0..=nx {
-                let v = if i == 0 {
-                    let c = grid.index([0, j, k]);
-                    if active_fluid[c] {
-                        if inlet == BoxFace::XMin {
-                            inlet_velocity[0]
-                        } else if outlet == BoxFace::XMin {
-                            velocity.get(c).map_or(0.0, |u| u[0])
-                        } else {
-                            0.0
+    let cell_velocity = |c: usize, a: usize| velocity.get(c).map_or(0.0, |u| u[a]);
+    for a in 0..3 {
+        let mut faces = dims;
+        faces[a] += 1;
+        for k in 0..faces[2] {
+            for j in 0..faces[1] {
+                for i in 0..faces[0] {
+                    // The cells either side: one at the box's own faces.
+                    let hi = [i, j, k];
+                    let mut lo = hi;
+                    let side = if hi[a] == 0 {
+                        Some((BoxFace::of(a, false), hi))
+                    } else {
+                        lo[a] -= 1;
+                        (hi[a] == dims[a]).then_some((BoxFace::of(a, true), lo))
+                    };
+                    let v = match side {
+                        Some((_, cell)) if !active_fluid[grid.index(cell)] => 0.0,
+                        Some((face, cell)) => match open {
+                            Some(open) => open.at(face, dims, cell),
+                            None if face == inlet => inlet_velocity[a],
+                            None if face == outlet => cell_velocity(grid.index(cell), a),
+                            None => 0.0,
+                        },
+                        None => {
+                            let (c_lo, c_hi) = (grid.index(lo), grid.index(hi));
+                            if active_fluid[c_lo] && active_fluid[c_hi] { 0.5 * (cell_velocity(c_lo, a) + cell_velocity(c_hi, a)) } else { 0.0 }
                         }
-                    } else {
-                        0.0
-                    }
-                } else if i == nx {
-                    let c = grid.index([nx - 1, j, k]);
-                    if active_fluid[c] {
-                        if inlet == BoxFace::XMax {
-                            inlet_velocity[0]
-                        } else if outlet == BoxFace::XMax {
-                            velocity.get(c).map_or(0.0, |u| u[0])
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        0.0
-                    }
-                } else {
-                    let c_lo = grid.index([i - 1, j, k]);
-                    let c_hi = grid.index([i, j, k]);
-                    if active_fluid[c_lo] && active_fluid[c_hi] {
-                        0.5 * (velocity.get(c_lo).map_or(0.0, |u| u[0]) + velocity.get(c_hi).map_or(0.0, |u| u[0]))
-                    } else {
-                        0.0
-                    }
-                };
-                mac.set_face(0, i, j, k, v);
+                    };
+                    mac.set_face(a, i, j, k, v);
+                }
             }
         }
     }
-    // Y-faces
-    for k in 0..nz {
-        for j in 0..=ny {
-            for i in 0..nx {
-                let v = if j == 0 {
-                    let c = grid.index([i, 0, k]);
-                    if active_fluid[c] {
-                        if inlet == BoxFace::YMin {
-                            inlet_velocity[1]
-                        } else if outlet == BoxFace::YMin {
-                            velocity.get(c).map_or(0.0, |u| u[1])
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        0.0
-                    }
-                } else if j == ny {
-                    let c = grid.index([i, ny - 1, k]);
-                    if active_fluid[c] {
-                        if inlet == BoxFace::YMax {
-                            inlet_velocity[1]
-                        } else if outlet == BoxFace::YMax {
-                            velocity.get(c).map_or(0.0, |u| u[1])
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        0.0
-                    }
-                } else {
-                    let c_lo = grid.index([i, j - 1, k]);
-                    let c_hi = grid.index([i, j, k]);
-                    if active_fluid[c_lo] && active_fluid[c_hi] {
-                        0.5 * (velocity.get(c_lo).map_or(0.0, |u| u[1]) + velocity.get(c_hi).map_or(0.0, |u| u[1]))
-                    } else {
-                        0.0
-                    }
-                };
-                mac.set_face(1, i, j, k, v);
+    if open.is_some() {
+        // What the faces let in more than out leaves evenly through the outlet.
+        let (mut surplus, mut way_out) = (0.0, 0usize);
+        for (c, _) in active_fluid.iter().enumerate().filter(|(_, f)| **f) {
+            let ijk = grid.coords(c);
+            for s in 0..6 {
+                if let Err(face) = step_cell(dims, ijk, s) {
+                    surplus -= mac.outward_velocity(s, ijk);
+                    way_out += usize::from(face == outlet);
+                }
             }
         }
-    }
-    // Z-faces
-    for k in 0..=nz {
-        for j in 0..ny {
-            for i in 0..nx {
-                let v = if k == 0 {
-                    let c = grid.index([i, j, 0]);
-                    if active_fluid[c] {
-                        if inlet == BoxFace::ZMin {
-                            inlet_velocity[2]
-                        } else if outlet == BoxFace::ZMin {
-                            velocity.get(c).map_or(0.0, |u| u[2])
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        0.0
-                    }
-                } else if k == nz {
-                    let c = grid.index([i, j, nz - 1]);
-                    if active_fluid[c] {
-                        if inlet == BoxFace::ZMax {
-                            inlet_velocity[2]
-                        } else if outlet == BoxFace::ZMax {
-                            velocity.get(c).map_or(0.0, |u| u[2])
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        0.0
-                    }
-                } else {
-                    let c_lo = grid.index([i, j, k - 1]);
-                    let c_hi = grid.index([i, j, k]);
-                    if active_fluid[c_lo] && active_fluid[c_hi] {
-                        0.5 * (velocity.get(c_lo).map_or(0.0, |u| u[2]) + velocity.get(c_hi).map_or(0.0, |u| u[2]))
-                    } else {
-                        0.0
-                    }
-                };
-                mac.set_face(2, i, j, k, v);
+        let axis = outlet.axis();
+        let more = if outlet.is_max() { surplus } else { -surplus } / way_out.max(1) as f64;
+        for (c, _) in active_fluid.iter().enumerate().filter(|(_, f)| **f) {
+            let mut f = grid.coords(c);
+            if f[axis] == if outlet.is_max() { dims[axis] - 1 } else { 0 } {
+                f[axis] += usize::from(outlet.is_max());
+                mac.add_face(axis, f[0], f[1], f[2], more);
             }
         }
     }
@@ -1146,7 +1102,8 @@ fn solve_cht_internal(input: &ChtInput<'_>, fluid_source_w: Option<&[f64]>) -> R
     }
 
     // 2. MAC velocity projection for exact discrete mass conservation on every fluid cell.
-    let (mac, projection) = project_mac_velocities(grid, input.fluid, input.velocity, input.inlet, input.outlet, input.inlet_velocity, &ordered);
+    let ends = Ends { inlet: input.inlet, outlet: input.outlet, inlet_velocity: input.inlet_velocity, open: input.open };
+    let (mac, projection) = project_mac_velocities(grid, input.fluid, input.velocity, ends, &ordered);
     let max_div = projection.max_div;
     let inlet_speed = (input.inlet_velocity[0] * input.inlet_velocity[0]
         + input.inlet_velocity[1] * input.inlet_velocity[1]
@@ -1221,7 +1178,7 @@ fn solve_cht_internal(input: &ChtInput<'_>, fluid_source_w: Option<&[f64]>) -> R
     let mut mat = Stencil7::new(na);
     let mut rhs = vec![0.0; na];
     let area = h * h;
-    // Rows that lose heat through the inlet or outlet: the only sinks of the system.
+    // Rows that lose heat through the inlet, the outlet or an open side: the only sinks of the system.
     let mut sink = vec![false; na];
 
     for (p, &c) in active_to_cell.iter().enumerate() {
@@ -1261,8 +1218,9 @@ fn solve_cht_internal(input: &ChtInput<'_>, fluid_source_w: Option<&[f64]>) -> R
                     sink[p] |= a_in > 0.0;
                     a_p += a_in;
                 }
-                Err(face) if is_fluid && face == input.outlet => {
-                    // Outlet zero-gradient convective outflow (ambient θ = 0 on any local backflow).
+                Err(face) if is_fluid && (face == input.outlet || input.open.is_some()) => {
+                    // Outlet (or a side open to the air around): zero-gradient convective outflow,
+                    // ambient θ = 0 where it flows in.
                     let f_out = rho_cp * mac.outward_velocity(s, ijk) * area;
                     sink[p] |= f_out > 0.0;
                     a_p += f_out.max(0.0);
@@ -1347,7 +1305,7 @@ fn solve_cht_internal(input: &ChtInput<'_>, fluid_source_w: Option<&[f64]>) -> R
                         let pe_abs = if d_in > 0.0 { f_in.abs() / d_in } else { f64::INFINITY };
                         q_out_w += (d_in * patankar_power_law(pe_abs) + f_in.max(0.0)) * th;
                     }
-                    Err(face) if face == input.outlet => {
+                    Err(face) if face == input.outlet || input.open.is_some() => {
                         let f_out = rho_cp * mac.outward_velocity(s, ijk) * area;
                         q_out_w += f_out.max(0.0) * th;
                     }
@@ -1464,6 +1422,7 @@ mod tests {
                 inlet: BoxFace::XMin,
                 outlet: BoxFace::XMax,
                 inlet_velocity: [u, 0.0, 0.0],
+                open: None,
                 density: rho,
                 viscosity: 1e-5,
                 conductivity: k,
@@ -1542,6 +1501,7 @@ mod tests {
             inlet: BoxFace::XMin,
             outlet: BoxFace::XMax,
             inlet_velocity: [0.0; 3],
+            open: None,
             density: 1.204,
             viscosity: 1.825e-5,
             conductivity: k_f,
@@ -1680,6 +1640,7 @@ mod tests {
             inlet: BoxFace::XMin,
             outlet: BoxFace::XMax,
             inlet_velocity: [u_mean, 0.0, 0.0],
+            open: None,
             density: rho,
             viscosity: mu,
             conductivity: k_f,
@@ -1797,7 +1758,8 @@ mod tests {
             }
         }
         let ordered = ordered_coords(grid.cells, BoxFace::XMin);
-        let (mac, projection) = project_mac_velocities(&grid, &fluid, &velocity, BoxFace::XMin, BoxFace::XMax, [1.0, 0.0, 0.0], &ordered);
+        let ends = Ends { inlet: BoxFace::XMin, outlet: BoxFace::XMax, inlet_velocity: [1.0, 0.0, 0.0], open: None };
+        let (mac, projection) = project_mac_velocities(&grid, &fluid, &velocity, ends, &ordered);
         let max_div = projection.max_div;
         assert!(projection.converged, "{projection:?}");
         assert!(projection_check(&projection, 1.0).unwrap().is_empty(), "{projection:?}");
@@ -1829,6 +1791,7 @@ mod tests {
             inlet: BoxFace::XMin,
             outlet: BoxFace::XMax,
             inlet_velocity: [0.0; 3],
+            open: None,
             density: 1.204,
             viscosity: 1.825e-5,
             conductivity: 0.026,
@@ -1998,5 +1961,72 @@ mod tests {
             matches!(&err, WorkerError::InvalidInput { owner: Some(o), message, .. } if o == CHT_OWNER && message.contains("the part")),
             "{err:?}"
         );
+    }
+
+    /// A box cut out of open air keeps that air's flow through its sides: a flow that spreads
+    /// across the box passes the projection unchanged, where closed sides would squeeze it. What
+    /// the faces do not balance leaves evenly through the outlet, and a heated block's heat
+    /// leaves through the outlet and the sides, all of it, with no air below the inlet's.
+    #[test]
+    fn a_box_of_open_air_keeps_the_flow_through_its_sides() {
+        let grid = Grid { origin: [0.0; 3], spacing: 0.1, cells: [12, 10, 8] };
+        // Along +X, slowing and spreading in Y, with a draught along +Z.
+        let field = |x: [f64; 3]| [1.0 - 0.4 * x[0], 0.4 * (x[1] - 0.5), 0.1];
+        let velocity: Vec<[f64; 3]> = (0..grid.len()).map(|c| field(grid.centre(c))).collect();
+        let faces = |more: f64| {
+            let mut open = OpenFaces::default();
+            for (side, out) in BoxFace::ALL.into_iter().zip(&mut open.0) {
+                let a = side.axis();
+                let [u, v] = OpenFaces::across(a);
+                for i in 0..grid.cells[u] * grid.cells[v] {
+                    let mut x = [0.0; 3];
+                    x[a] = if side.is_max() { grid.cells[a] as f64 * grid.spacing } else { 0.0 };
+                    x[u] = ((i % grid.cells[u]) as f64 + 0.5) * grid.spacing;
+                    x[v] = ((i / grid.cells[u]) as f64 + 0.5) * grid.spacing;
+                    out.push(field(x)[a] + if side == BoxFace::XMin { more } else { 0.0 });
+                }
+            }
+            open
+        };
+        let ordered = ordered_coords(grid.cells, BoxFace::XMin);
+        let mut fluid = vec![true; grid.len()];
+        let off = |open: Option<&OpenFaces>, fluid: &[bool]| {
+            let ends = Ends { inlet: BoxFace::XMin, outlet: BoxFace::XMax, inlet_velocity: [1.0, 0.0, 0.0], open };
+            let (mac, p) = project_mac_velocities(&grid, fluid, &velocity, ends, &ordered);
+            assert!(p.converged && p.max_div < 1e-9, "{p:?}");
+            let side = mac.get_face(1, 6, 10, 4) - field([0.65, 1.0, 0.45])[1];
+            let outlet: Vec<f64> = (0..10).map(|j| mac.get_face(0, 12, j, 3) - field([1.2, 0.0, 0.0])[0]).collect();
+            (side, outlet)
+        };
+        let (side, outlet) = off(Some(&faces(0.0)), &fluid);
+        assert!(side.abs() < 1e-9 && outlet.iter().all(|v| v.abs() < 1e-9), "{side} {outlet:?}");
+        let (side, outlet) = off(Some(&faces(0.02)), &fluid);
+        assert!(side.abs() < 1e-9 && outlet.iter().all(|v| (v - 0.02).abs() < 1e-9), "{side} {outlet:?}");
+        let (closed, _) = off(None, &fluid);
+        assert!(closed < -0.19, "{closed}");
+
+        let block: Vec<bool> = (0..grid.len()).map(|c| grid.coords(c).iter().zip([4..7, 4..7, 3..6]).all(|(v, r)| r.contains(v))).collect();
+        fluid.iter_mut().zip(&block).for_each(|(f, b)| *f = !b);
+        let open = faces(0.0);
+        let out = solve_cht(&ChtInput {
+            grid: &grid,
+            fluid: &fluid,
+            velocity: &velocity,
+            bodies: &[named("Block", block, 2.0)],
+            inlet: BoxFace::XMin,
+            outlet: BoxFace::XMax,
+            inlet_velocity: [1.0, 0.0, 0.0],
+            open: Some(&open),
+            density: 1.2,
+            viscosity: 1.8e-5,
+            conductivity: 0.026,
+            specific_heat: 1005.0,
+            inlet_temp_c: 20.0,
+            les: false,
+            char_length: 0.3,
+        })
+        .unwrap();
+        assert!(out.energy_balance_err < 1e-8, "{}", out.energy_balance_err);
+        assert!(out.temperature_c.iter().all(|t| *t >= 20.0 - 1e-9));
     }
 }

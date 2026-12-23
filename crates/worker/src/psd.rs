@@ -25,7 +25,7 @@
 use std::f64::consts::PI;
 use std::time::Instant;
 
-use fieldcraft_solver::{FrequencyOptions, PsdDamping, PsdInput, PsdInterpolation, solve_frequency, solve_psd};
+use fieldcraft_solver::{FrequencyOptions, FrequencyResult, Mode, PsdDamping, PsdInput, PsdInterpolation, PsdResult, solve_frequency, solve_psd};
 use fx_sim_wire::{
     FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireJob, WirePsdSummary, WireResultSummary, WireStage,
     WireSurfaceField, WireVolumeField,
@@ -33,6 +33,7 @@ use fx_sim_wire::{
 
 use crate::assembly::{Assembly, BodyLayout};
 use crate::errors::WorkerError;
+use crate::joint_check;
 use crate::oracles::{self, Check, OracleResult};
 use crate::{
     Prepared, ProgressSink, SolveOutput, SurfaceMesh, active_constraints, build_box_geometry_mm, diagnostics, label_index, modal, scalar_field,
@@ -94,6 +95,10 @@ impl PsdSettings {
             interpolation: if self.log_log { PsdInterpolation::LogLog } else { PsdInterpolation::Linear },
             max_modes: usize::try_from(self.max_modes).ok(),
         }
+    }
+
+    fn shaking(&self) -> joint_check::Shaking<'_> {
+        joint_check::Shaking { table: &self.psd_table, log_log: self.log_log, damping: self.damping_ratio }
     }
 }
 
@@ -253,10 +258,25 @@ fn finite_max(values: &[f64]) -> f64 {
     values.iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max)
 }
 
+/// The superposed modes' parts of the response.
+fn mode_parts<'a>(settings: &PsdSettings, freq: &'a FrequencyResult, res: &PsdResult) -> Vec<joint_check::ModePart<'a>> {
+    // The superposed modes are the elastic ones: any rigid ones come first.
+    let superposed = freq.modes.iter().take(settings.max_modes as usize);
+    let rigid = superposed.len().saturating_sub(res.modal_rms.len());
+    let participation = |mode: &Mode| mode.participation.iter().zip(res.direction).map(|(p, d)| p * d).sum::<f64>();
+    let part = |(mode, rms): (&'a Mode, &f64)| joint_check::ModePart {
+        amplitude: rms * participation(mode).signum(),
+        eigenvalue: mode.eigenvalue,
+        shape: &mode.shape,
+    };
+    superposed.skip(rigid).zip(&res.modal_rms).map(part).collect()
+}
+
 /// Solve a prepared random vibration study: the modes, their PSD superposition, the 1σ / 3σ
 /// fields and the summary.
 pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, .. } = prepared;
+    let Prepared { qmesh, model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, tie_mortar_weights, dual_ties, .. } =
+        prepared;
     let settings = PsdSettings::of(&job.analysis)?;
     progress(WireStage::Solving, "Extracting natural frequencies", 0.5);
     let solve_start = Instant::now();
@@ -269,6 +289,11 @@ pub fn solve_psd_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'
     let res = fieldcraft_parallel::with_threads(threads, || solve_psd(&model, &freq, &input, &limits))?;
     let solve_elapsed_ms = solve_start.elapsed().as_millis() as u64;
     warnings.extend(res.warnings.iter().cloned());
+    let modes = mode_parts(&settings, &freq, &res);
+    let dual = joint_check::DualTies { ties: &dual_ties, names: &tie_names, weights: &tie_mortar_weights };
+    warnings.extend(fieldcraft_parallel::with_threads(threads, || {
+        joint_check::mode_warnings(&dual, &model, PSD_STEP, &qmesh, &modes, &settings.shaking(), &limits)
+    })?);
 
     progress(WireStage::RecoveringStress, "Recovering 1σ and 3σ fields", 0.85);
     let n = qmesh.points.len();
@@ -493,6 +518,44 @@ mod tests {
         let sf = out.summary.min_safety_factor.expect("steel has a yield stress");
         assert!((sf - 250e6 / p.max_von_mises_3sigma_pa).abs() < 1e-9 * sf);
         assert!(out.summary.modal.is_some());
+    }
+
+    /// The modes' parts, combined as the check of bonded joints combines them, are the solver's
+    /// own RMS stress at every node. The bar is 10 mm by 10.3 mm and shaken along the diagonal, so
+    /// its two first bending modes are close and move partly together.
+    #[test]
+    fn the_modes_parts_make_up_the_whole_response() {
+        use fieldcraft_solver::system::Mesh;
+        let mut job = psd_cantilever_job();
+        job.geometry = build_box_geometry_mm(modal::BAR_L_M * 1e3, modal::BAR_B_M * 1e3, 1.03 * modal::BAR_H_M * 1e3);
+        if let WireAnalysisType::RandomVibration { direction, .. } = &mut job.analysis {
+            *direction = [0.0, 1.0, 1.0];
+        }
+        let settings = PsdSettings::of(&job.analysis).unwrap();
+        let model = crate::prepare_model(&job, &mut no_progress()).unwrap().model;
+        let (limits, _) = solver_limits(&job);
+        let freq = solve_frequency(&model, Some(PSD_STEP), &FrequencyOptions::default(), &limits).unwrap();
+        let res = solve_psd(&model, &freq, &settings.input(), &limits).unwrap();
+        let mesh = Mesh::new(&model, &model.resolve().unwrap(), limits.max_dofs).unwrap();
+        let parts = mode_parts(&settings, &freq, &res);
+        let hertz: Vec<f64> = parts.iter().map(|m| m.eigenvalue.sqrt() / (2.0 * PI)).collect();
+        let together = settings.shaking().together(&hertz).unwrap();
+        assert!(hertz[0] / hertz[1] > 0.95 && (0.3..0.9).contains(&together[0][1]), "{hertz:?} {together:?}");
+        let stress = |m: &joint_check::ModePart<'_>| {
+            let moved: Vec<[f64; 3]> = m.shape.iter().map(|u| u.map(|x| m.amplitude * x)).collect();
+            crate::consistent::stresses(&mesh, &moved).unwrap().1
+        };
+        let stresses: Vec<Vec<[f64; 6]>> = parts.iter().map(stress).collect();
+        let largest = finite_max(&res.von_mises_1sigma);
+        let (mut off, mut independent) = (0.0_f64, 0.0_f64);
+        for (n, solver) in res.von_mises_1sigma.iter().enumerate() {
+            let here: Vec<(usize, [f64; 6])> = stresses.iter().enumerate().map(|(i, s)| (i, s[n])).collect();
+            off = off.max((joint_check::rms_von_mises(&here, &together) - solver).abs() / largest);
+            independent = independent.max((joint_check::rms_von_mises(&here, &[]) - solver).abs() / largest);
+        }
+        println!("off by {off:.2e}; as independent modes by {independent:.2e}");
+        assert!(off < 1e-3, "{off}");
+        assert!(independent > 0.05, "{independent}");
     }
 
     #[test]

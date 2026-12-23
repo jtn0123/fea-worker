@@ -39,6 +39,7 @@ use fx_sim_wire::{
 
 use crate::assembly::{Assembly, BodyLayout};
 use crate::errors::WorkerError;
+use crate::joint_check;
 use crate::oracles::{self, Check, OracleResult, face_vertices, mean};
 use crate::seating;
 use crate::{
@@ -451,7 +452,19 @@ fn eval_load_path(path: &[[f64; 2]], t: f64) -> f64 {
 
 /// Solve a prepared nonlinear static study and recover its frames, history and contact results.
 pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: ProgressSink<'_>) -> Result<SolveOutput, WorkerError> {
-    let Prepared { qmesh, mut model, mut warnings, mesh_elapsed_ms, cad_volume_error_rel, layout, tie_names, contacts, .. } = prepared;
+    let Prepared {
+        qmesh,
+        mut model,
+        mut warnings,
+        mesh_elapsed_ms,
+        cad_volume_error_rel,
+        layout,
+        tie_names,
+        tie_mortar_weights,
+        dual_ties,
+        contacts,
+        ..
+    } = prepared;
     let WireAnalysisType::NonlinearStatic { nonlinear_geometry, ref arc_length, ref preload_loads, .. } = job.analysis else {
         return Err(WorkerError::Internal("a nonlinear solve of a study that is not nonlinear".into()));
     };
@@ -536,6 +549,18 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
         &load_scale,
         &springs,
     );
+    let dual = joint_check::DualTies { ties: &dual_ties, names: &tie_names, weights: &tie_mortar_weights };
+    if !held {
+        summary.warnings.extend(joint_check::unchecked(&dual, "only artificial springs hold a body at the end of the study"));
+    } else if summary.max_von_mises_pa >= 1e-6 * stress {
+        // Below that it is stress left by rounding, no joint's error.
+        let mut solved = joint_check::Solved::step(&model, NONLINEAR_STEP, &qmesh, &res);
+        solved.displaced = nonlinear_geometry;
+        let part = joint_check::Part::of(&res, &load_scale);
+        summary
+            .warnings
+            .extend(crate::progress::with_threads(threads, || joint_check::warnings(&dual, &solved, &part, &limits)).map_err(WorkerError::Solver)?);
+    }
     let mut points = Vec::with_capacity(converged.len());
     for (k, inc) in converged.iter().enumerate() {
         let iterations = inc.iterations.len();

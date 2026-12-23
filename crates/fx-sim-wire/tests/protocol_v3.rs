@@ -942,6 +942,7 @@ fn phase_5c_fatigue_and_shell_round_trip() {
         endurance_cycles: 1e6,
         design_cycles: 2e5,
         mean_stress: WireMeanStressCorrection::Gerber,
+        sn_curve: vec![WireSnPoint { cycles: 1e4, amplitude_pa: 400e6 }, WireSnPoint { cycles: 1e6, amplitude_pa: 220e6 }],
     });
     job.shell = Some(WireShellSection { face_names: vec!["F1:+z".into()], thickness_m: 0.001, offset: 0.25 });
     let text = serde_json::to_string_pretty(&job).expect("job");
@@ -963,8 +964,11 @@ fn phase_5c_fatigue_and_shell_round_trip() {
             endurance_cycles: 1e6,
             design_cycles: 1e6,
             mean_stress: WireMeanStressCorrection::Goodman,
+            sn_curve: Vec::new(),
         }
     );
+    // Settings without a measured curve are written as an older worker expects them.
+    assert!(!serde_json::to_value(&bare).expect("fatigue").as_object().expect("object").contains_key("sn_curve"));
     assert!(serde_json::from_value::<WireFatigueConfig>(serde_json::json!({ "ultimate_pa": 1.0 })).is_err());
     let bare: WireShellSection = serde_json::from_value(serde_json::json!({ "thickness_m": 0.002 })).expect("bare shell");
     assert_eq!(bare, WireShellSection { face_names: Vec::new(), thickness_m: 0.002, offset: 0.0 });
@@ -975,6 +979,7 @@ fn phase_5c_fatigue_and_shell_round_trip() {
         (WireMeanStressCorrection::Goodman, "goodman"),
         (WireMeanStressCorrection::Gerber, "gerber"),
         (WireMeanStressCorrection::Soderberg, "soderberg"),
+        (WireMeanStressCorrection::SmithWatsonTopper, "smith_watson_topper"),
     ] {
         assert_eq!(serde_json::to_value(m).expect("tag"), serde_json::json!(tag));
     }
@@ -1004,6 +1009,16 @@ fn phase_5c_fatigue_and_shell_round_trip() {
         infinite_life: false,
         endurance_safety_factor: None,
         body_results: Vec::new(),
+        governing: Some(WireFatigueGoverning {
+            position_m: [0.01, 0.0, 0.002],
+            amplitude_pa: 75e6,
+            mean_pa: 60e6,
+            mean_trace_pa: -20e6,
+            equivalent_pa: 90e6,
+            life_at_110_percent_cycles: 41_000.0,
+            unaveraged_life_cycles: Some(70_000.0),
+            yield_relaxed_life_cycles: None,
+        }),
     });
     summary.volume_field_file = Some("volume_field.bin".into());
     let text = serde_json::to_string_pretty(&summary).expect("summary");
@@ -1521,7 +1536,9 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
             "cfd_body_ports",
             "drop_velocity_mode",
             "fatigue_design_life_sf",
+            "fatigue_measured_curve",
             "fatigue_per_body",
+            "fatigue_signed_stress",
             "shell_offset_end_load",
             "thermal_boundary_heat",
             "volume_aligned_fields",
@@ -1652,6 +1669,7 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
                 uts_pa: None,
             },
         ],
+        governing: None,
     };
     let text = serde_json::to_string_pretty(&fatigue).expect("fatigue");
     assert_eq!(serde_json::from_str::<WireFatigueSummary>(&text).expect("fatigue parses"), fatigue);
@@ -1666,7 +1684,7 @@ fn protocol_v4_capabilities_drop_fatigue_thermal_and_equilibrium_round_trip() {
     }))
     .expect("legacy fatigue");
     assert_eq!(legacy_fatigue.endurance_safety_factor, None);
-    assert!(legacy_fatigue.body_results.is_empty());
+    assert!(legacy_fatigue.body_results.is_empty() && legacy_fatigue.governing.is_none());
 
     // B10 & B13: Thermal net boundary heat flows and negligible-flow balance.
     let thermal = WireThermalSummary {
