@@ -91,6 +91,32 @@ pub fn with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R 
     fieldcraft_parallel::with_threads(threads, move || fieldcraft_model::progress::scoped(fc, f))
 }
 
+/// The part of a run that its present solve covers, for a run made of several: FieldCraft counts
+/// each of them from 0 to its end.
+pub struct Span(Mutex<(f64, f64)>);
+
+impl Default for Span {
+    fn default() -> Self {
+        Span(Mutex::new((0.0, 1.0)))
+    }
+}
+
+impl Span {
+    /// The next solve goes from `from` to `to` of the whole.
+    pub fn set(&self, from: f64, to: f64) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (from, to);
+    }
+
+    /// `st` with what it has done counted in the whole run.
+    fn within(&self, mut st: State) -> State {
+        let (from, to) = *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let (Some(fraction), Some(total)) = (st.fraction(), st.total) {
+            st.done = total * (from + (to - from) * fraction);
+        }
+        st
+    }
+}
+
 /// How one long solve's FieldCraft progress reaches the worker's [`ProgressSink`]: the wire stage,
 /// the fraction band it fills, how often it may speak and how a snapshot reads.
 pub struct Relay<'a> {
@@ -100,18 +126,25 @@ pub struct Relay<'a> {
     frac_hi: f32,
     throttle: Duration,
     label: &'a dyn Fn(&State) -> String,
+    span: Option<&'a Span>,
 }
 
 impl<'a> Relay<'a> {
     /// A relay filling `frac_lo..=frac_hi` of `stage`, with `fallback_label` for heartbeats before
     /// the solve reports anything, [`RELAY_THROTTLE`] and FieldCraft's own wording.
     pub fn new(stage: WireStage, fallback_label: &'a str, frac_lo: f32, frac_hi: f32) -> Self {
-        Relay { stage, fallback_label, frac_lo, frac_hi, throttle: RELAY_THROTTLE, label: &default_label }
+        Relay { stage, fallback_label, frac_lo, frac_hi, throttle: RELAY_THROTTLE, label: &default_label, span: None }
     }
 
     /// How a snapshot reads on the wire (`Flow step 1200 of 10000`).
     pub fn label(mut self, label: &'a dyn Fn(&State) -> String) -> Self {
         self.label = label;
+        self
+    }
+
+    /// The run is made of several solves, the present one covering `span` of it.
+    pub fn within(mut self, span: &'a Span) -> Self {
+        self.span = Some(span);
         self
     }
 
@@ -274,7 +307,7 @@ impl<'r, 'p> Emitter<'r, 'p> {
         }
         self.last_obs = obs;
         self.last_change = Instant::now();
-        let st = fc.snapshot();
+        let st = self.relay.span.map_or_else(|| fc.snapshot(), |span| span.within(fc.snapshot()));
         let fraction = overall_fraction(&st);
         if !st.stage.is_empty() && (fraction.is_some() || st.done > 0.0) {
             let frac = map_fraction(self.relay.frac_lo, self.relay.frac_hi, fraction.unwrap_or(0.0));

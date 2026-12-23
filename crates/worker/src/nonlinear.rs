@@ -497,9 +497,11 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
     let solve_start = Instant::now();
     let (limits, threads) = solver_limits(job);
     let springs = &contacts.stabilization;
+    let span = crate::progress::Span::default();
     let seated = crate::progress::Relay::new(WireStage::Solving, label, 0.55, 0.84)
         .label(&load_factor_label)
-        .run(progress, || crate::progress::with_threads(threads, || seating::solve(&model, &limits, &contacts)))?
+        .within(&span)
+        .run(progress, || crate::progress::with_threads(threads, || seating::solve(&model, &limits, &contacts, &span)))?
         .map_err(solver_error)?;
     warnings.extend(seating::warnings(springs, &seated));
     let held = seating::holds(&seated);
@@ -1790,6 +1792,19 @@ mod tests {
         let (_, events) = crate::progress::capture::solve(&plastic_bar_job());
         crate::progress::capture::band(&events, "Load factor ", 0.55, 0.84, 2);
         assert!(events.iter().any(|e| e.1.starts_with("Load factor ") && e.1.ends_with(" of 1 reached")), "{events:?}");
+    }
+
+    #[test]
+    fn a_load_solved_in_stages_reports_how_much_of_it_is_reached() {
+        // Every increment of this one is a solve of its own, which counts from 0 to 1.
+        let mut job = contact_blocks_job("progress-stages", Some(PRESS_N), None);
+        if let WireAnalysisType::NonlinearStatic { nonlinear_geometry, initial_increment, .. } = &mut job.analysis {
+            (*nonlinear_geometry, *initial_increment) = (true, 0.25);
+        }
+        let (_, events) = crate::progress::capture::solve(&job);
+        for part in ["0.250", "0.500", "0.750", "1.000"] {
+            assert!(events.iter().any(|e| e.1.starts_with(&format!("Load factor {part} of 1 reached"))), "{part}: {events:?}");
+        }
     }
 
     #[test]

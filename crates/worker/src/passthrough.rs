@@ -14,7 +14,9 @@
 //!   behind it altogether.
 //!
 //! Elements are taken by their corners. A curved face lies off its corners' triangle by up to the
-//! offset of its mid-side nodes, so a node that close to one does not count as inside.
+//! offset of its mid-side nodes, so a node that close to one does not count as inside. Bodies may
+//! also touch on faces that are not in the contact, where round-off puts a node on either side:
+//! one no deeper than [`TOUCH`] under any face on the body's outside only touches it.
 //!
 //! **Not seen:** a node that is this deep before the load ([`Watch::overlapping`] names such
 //! contacts), a thin body passed by part of a contact while the rest of it holds, and bodies
@@ -32,10 +34,19 @@ use crate::vec3_norm;
 
 type Vec3 = [f64; 3];
 
+/// A node this far under a face on the outside of a body, over the thickness V/A of the element
+/// under the face, touches the body and is not in it. That is a tenth of the depth at which the
+/// solver drops a pair. A contact face itself gives way by p V/A / (30 G) under a pressure p (the
+/// solver's penalty), which is less for every pressure below 1.5 times the shear modulus G.
+const TOUCH: f64 = 0.05;
+/// The same over the face's longest edge, for an element that is all but flat.
+const LEAST_TOUCH: f64 = 1e-6;
+
 /// The contact pairs of a study with large deformation, ready to be checked. Nodes are indices
 /// into `labels` throughout.
 pub struct Watch {
-    /// The mesh's node labels, sorted, and their positions before the load.
+    /// The labels of the elements' nodes, sorted, and their positions before the load. A mesh may
+    /// have nodes of no element, which the solver leaves out of its results.
     labels: Vec<u32>,
     start: Vec<Vec3>,
     /// Every body with a contact surface. The pairs share them.
@@ -43,6 +54,10 @@ pub struct Watch {
     pairs: Vec<Pair>,
     /// The contacts that cannot be checked.
     unwatched: Vec<String>,
+    /// For tests of what follows: the first contact counts as passed in every state with a larger
+    /// displacement (m).
+    #[cfg(test)]
+    pub lost_above: f64,
 }
 
 /// The elements of a body.
@@ -50,9 +65,9 @@ pub struct Watch {
 struct Body {
     /// Their corners.
     elements: Vec<[u32; 4]>,
-    /// The curved faces on its outside, contact surface or not. A node within the bend of one may
-    /// be inside the corners' tetrahedra and still outside the body.
-    curved: Vec<Face>,
+    /// The faces on its outside, contact surface or not. Their `depth` is the one up to which a
+    /// node touches the body ([`TOUCH`]).
+    outside: Vec<Face>,
 }
 
 /// One contact pair: its secondary nodes against the main body, and the other way round.
@@ -62,8 +77,6 @@ struct Pair {
     shown: String,
     /// The secondary nodes in label order, as the solver reports them, corners or not.
     sides: [Side; 2],
-    /// Whether the parts overlap before the load so deep that the solver leaves nodes out.
-    overlaps: bool,
 }
 
 /// The nodes of one contact surface, and the surface and bodies they must stay out of.
@@ -84,7 +97,8 @@ struct Face {
     middles: Option<[usize; 3]>,
     /// The element's corner across from the face: the body is on that side.
     behind: usize,
-    /// How deep the solver keeps a pair with it.
+    /// How deep a node under it still belongs to it: for a contact surface, how deep the solver
+    /// keeps a pair.
     depth: f64,
 }
 
@@ -101,8 +115,11 @@ impl Watch {
     /// contacts, which the reports use, by those in the model.
     pub fn new(model: &Model, names: &[(String, String)]) -> Result<Watch, Error> {
         let shown = |name: &String| names.iter().find(|(own, _)| own == name).map_or(name, |(_, shown)| shown).clone();
-        let labels: Vec<u32> = model.nodes().keys().copied().collect();
-        let start: Vec<Vec3> = model.nodes().values().map(|n| n.xyz).collect();
+        let mut labels: Vec<u32> = model.elements().values().flat_map(|e| &e.nodes).copied().collect();
+        labels.sort_unstable();
+        labels.dedup();
+        let start: Option<Vec<Vec3>> = labels.iter().map(|label| model.nodes().get(label).map(|n| n.xyz)).collect();
+        let start = start.ok_or_else(|| Error::Internal("an element with a node that is not in the mesh".into()))?;
         let at = |label: &u32| labels.binary_search(label).ok();
         let mut parts = Parts((0..labels.len()).collect());
         for e in model.elements().values() {
@@ -117,8 +134,7 @@ impl Watch {
                 let (face, tet) = read_face(model, *face, &labels)?;
                 nodes.extend(face.corners);
                 bodies.insert(parts.of(face.corners[0]));
-                let [a, b, c] = face.corners.map(|n| start[n]);
-                let depth = DEPTH_FRACTION * volume(tet.map(|n| start[n])) / (vec3_norm(cross(sub(b, a), sub(c, a))) / 2.0);
+                let depth = DEPTH_FRACTION * face.thickness(tet, &start);
                 // Nothing can be in contact with a face of no area.
                 if depth.is_finite() && depth > 0.0 {
                     faces.push(Face { depth, ..face });
@@ -141,24 +157,28 @@ impl Watch {
         let index: BTreeMap<usize, usize> =
             surfaces.iter().flat_map(|(_, m, s)| m.bodies.iter().chain(&s.bodies)).copied().collect::<BTreeSet<_>>().into_iter().zip(0..).collect();
         let mut bodies: Vec<Body> = index.iter().map(|_| Body::default()).collect();
-        // The curved faces of the elements, by their sorted corners. Those inside a body come twice.
-        let mut curved: BTreeMap<[usize; 3], Option<(usize, Face)>> = BTreeMap::new();
+        // Every face of the bodies' elements: its body, sorted corners, element and place in it.
+        let mut faces: Vec<(usize, [u32; 3], &[u32], usize)> = Vec::new();
         for e in model.elements().values().filter(|e| matches!(e.kind, ElementKind::Tet4 | ElementKind::Tet10)) {
-            let nodes: Vec<usize> = e.nodes.iter().filter_map(at).collect();
-            let Some(&tet) = nodes.first_chunk::<4>() else { continue };
+            let Some(tet) = corners(&e.nodes, &labels) else { continue };
             let Some(&b) = index.get(&parts.of(tet[0])) else { continue };
             let Some(body) = bodies.get_mut(b) else { continue };
             let [Ok(p), Ok(q), Ok(r), Ok(s)] = tet.map(u32::try_from) else { return Err(Error::Internal("too many nodes".into())) };
-            body.elements.push([p, q, r, s]);
-            for face in curved_faces(&nodes, tet, &start) {
-                let mut key = face.corners;
+            let tet = [p, q, r, s];
+            body.elements.push(tet);
+            for (behind, across) in ACROSS.iter().enumerate() {
+                let mut key = across.map(|k| tet[k]);
                 key.sort_unstable();
-                curved.entry(key).and_modify(|f| *f = None).or_insert(Some((b, face)));
+                faces.push((b, key, &e.nodes, behind));
             }
         }
-        for (b, face) in curved.into_values().flatten() {
-            if let Some(body) = bodies.get_mut(b) {
-                body.curved.push(face);
+        // Two elements share a face inside the body.
+        faces.sort_unstable();
+        for same in faces.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            if let [(b, _, nodes, behind)] = same
+                && let Some((face, body)) = outer_face(nodes, *behind, &labels, &start).zip(bodies.get_mut(*b))
+            {
+                body.outside.push(face);
             }
         }
         let side = |nodes: Vec<usize>, other: Vec<Face>, inside: &BTreeSet<usize>| Side {
@@ -177,38 +197,29 @@ impl Watch {
                     name: name.clone(),
                     shown: shown(name),
                     sides: [side(other.nodes, main.faces, &main.bodies), side(main.nodes, other.faces, &other.bodies)],
-                    overlaps: false,
                 }
             })
             .collect();
-        let mut watch = Watch { labels, start, bodies, pairs, unwatched };
+        let mut watch = Watch {
+            labels,
+            start,
+            bodies,
+            pairs,
+            unwatched,
+            #[cfg(test)]
+            lost_above: f64::INFINITY,
+        };
         let before = watch.deep(&watch.start, &vec![BTreeSet::new(); watch.pairs.len()]);
         for (side, deep) in watch.pairs.iter_mut().flat_map(|p| &mut p.sides).zip(before) {
             side.deep_before = deep;
         }
-        let overlaps: Vec<bool> = watch.pairs.iter().map(|p| p.sides.iter().any(|s| watch.buried(s))).collect();
-        for (pair, overlaps) in watch.pairs.iter_mut().zip(overlaps) {
-            pair.overlaps = overlaps;
-        }
         Ok(watch)
     }
 
-    /// The contacts whose parts overlap deeper before the load than the solver looks for contact,
-    /// so some of their nodes carry none and are not watched.
+    /// The contacts whose parts overlap before the load where the solver does not look for contact
+    /// (too deep, or under a face that is not in it), so those nodes carry none and are not watched.
     pub fn overlapping(&self) -> impl Iterator<Item = &str> {
-        self.pairs.iter().filter(|p| p.overlaps).map(|p| p.shown.as_str())
-    }
-
-    /// Whether a node is deep in the other body before the load, away from its whole outside. One
-    /// that is not may only touch a face of it that is not in the contact.
-    fn buried(&self, side: &Side) -> bool {
-        if side.deep_before.is_empty() {
-            return false;
-        }
-        let depth = side.faces.iter().map(|f| f.reach(&self.start)).fold(0.0, f64::max);
-        let faces = side.bodies.iter().filter_map(|&b| self.bodies.get(b)).flat_map(|b| outside(&b.elements, depth)).collect();
-        let outer = Side { nodes: Vec::new(), faces, bodies: Vec::new(), deep_before: Vec::new() };
-        !outer.out_of_reach(side.deep_before.clone(), &self.start, &BTreeSet::new()).is_empty()
+        self.pairs.iter().filter(|p| p.sides.iter().any(|s| !s.deep_before.is_empty())).map(|p| p.shown.as_str())
     }
 
     /// The contacts that cannot be checked.
@@ -219,6 +230,10 @@ impl Watch {
     /// The name of a contact whose surfaces are inside each other in `res`, or passed through
     /// each other, at the end or at an increment before it.
     pub fn passed(&self, res: &StaticResult) -> Result<Option<&str>, Error> {
+        #[cfg(test)]
+        if res.displacement.iter().any(|u| vec3_norm(*u) > self.lost_above) {
+            return Ok(self.pairs.first().map(|p| p.shown.as_str()));
+        }
         let frames = res.nonlinear.iter().flat_map(|h| &h.frames);
         let mut before: Option<Vec<Vec3>> = None;
         // The solver may stop keeping frames, so the end counts on its own (twice does no harm).
@@ -302,14 +317,14 @@ impl Watch {
 }
 
 impl Body {
-    /// Those of `nodes` inside it at positions `x`, unless a curved face may still have them outside.
+    /// Those of `nodes` inside it at positions `x` that do not only touch it.
     fn inside(&self, nodes: Vec<usize>, x: &[Vec3]) -> BTreeSet<usize> {
         let found = nodes_inside(&self.elements, nodes, x);
-        if found.is_empty() || self.curved.is_empty() {
+        if found.is_empty() {
             return found;
         }
-        let curved = Side { nodes: Vec::new(), faces: self.curved.clone(), bodies: Vec::new(), deep_before: Vec::new() };
-        curved.out_of_reach(found.into_iter().collect(), x, &BTreeSet::new()).into_iter().collect()
+        let outside = Side { nodes: Vec::new(), faces: self.outside.clone(), bodies: Vec::new(), deep_before: Vec::new() };
+        outside.out_of_reach(found.into_iter().collect(), x, &BTreeSet::new()).into_iter().collect()
     }
 }
 
@@ -318,8 +333,13 @@ impl Face {
         self.corners.map(|n| x[n])
     }
 
-    /// How far from its corners' triangle a node paired with it may be: the solver's depth, and
-    /// how far a curved face lies off the triangle (no further than 4/3 of its largest mid-side
+    /// The thickness V/A of its element, whose corners are `tet`.
+    fn thickness(&self, tet: [usize; 4], x: &[Vec3]) -> f64 {
+        let [a, b, c] = self.at(x);
+        volume(tet.map(|n| x[n])) / (vec3_norm(cross(sub(b, a), sub(c, a))) / 2.0)
+    }
+
+    /// How far from its corners' triangle a node that belongs to it may be: its depth, and how far a curved face lies off the triangle (no further than 4/3 of its largest mid-side
     /// offset, which is what the shape functions give at its middle).
     fn reach(&self, x: &[Vec3]) -> f64 {
         let Some(middles) = self.middles else { return self.depth };
@@ -414,40 +434,33 @@ fn nodes_inside(elements: &[[u32; 4]], mut nodes: Vec<usize>, x: &[Vec3]) -> BTr
 /// The faces of a tetrahedron: the corners across from each corner.
 const ACROSS: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
 
-/// The faces of `elements` that only one of them has, each to be given `depth`.
-fn outside(elements: &[[u32; 4]], depth: f64) -> Vec<Face> {
-    let mut faces: Vec<([u32; 3], u32)> = Vec::with_capacity(4 * elements.len());
-    for tet in elements {
-        for (behind, across) in ACROSS.iter().enumerate() {
-            let mut corners = across.map(|k| tet[k]);
-            corners.sort_unstable();
-            faces.push((corners, tet[behind]));
-        }
-    }
-    faces.sort_unstable();
-    let once = faces.chunk_by(|a, b| a.0 == b.0).filter_map(|same| if let [face] = same { Some(*face) } else { None });
-    once.map(|(corners, behind)| Face { corners: corners.map(|n| n as usize), middles: None, behind: behind as usize, depth }).collect()
+/// The face of the tetrahedron with `nodes` across from its corner `behind`, on the outside of its
+/// body, with the depth up to which a node touches it.
+fn outer_face(nodes: &[u32], behind: usize, labels: &[u32], x: &[Vec3]) -> Option<Face> {
+    let at = |i: usize| nodes.get(i).and_then(|n| labels.binary_search(n).ok());
+    let tet = corners(nodes, labels)?;
+    let [a, b, c] = *ACROSS.get(behind)?;
+    let middle = |a: usize, b: usize| match (a.min(b), a.max(b)) {
+        (0, 1) => at(4),
+        (1, 2) => at(5),
+        (0, 2) => at(6),
+        (0, 3) => at(7),
+        (1, 3) => at(8),
+        _ => at(9),
+    };
+    let middles = middle(a, b).zip(middle(b, c)).zip(middle(c, a)).map(|((p, q), r)| [p, q, r]);
+    let face = Face { corners: [tet[a], tet[b], tet[c]], middles, behind: *tet.get(behind)?, depth: 0.0 };
+    // A face without area says nothing of its element's thickness.
+    let (size, touch) = (face.size(x), TOUCH * face.thickness(tet, x));
+    let depth = if touch.is_finite() { touch.clamp(LEAST_TOUCH * size, size) } else { LEAST_TOUCH * size };
+    Some(Face { depth, ..face })
 }
 
-/// The faces of an element with `nodes`, of which `tet` are the corners, that have a bent edge at
-/// positions `x`. They have no depth of their own.
-fn curved_faces(nodes: &[usize], tet: [usize; 4], x: &[Vec3]) -> Vec<Face> {
-    let Some(&middles) = nodes.get(4..10).and_then(|m| m.first_chunk::<6>()) else { return Vec::new() };
-    let edge = |a: usize, b: usize| match (a.min(b), a.max(b)) {
-        (0, 1) => middles[0],
-        (1, 2) => middles[1],
-        (0, 2) => middles[2],
-        (0, 3) => middles[3],
-        (1, 3) => middles[4],
-        _ => middles[5],
-    };
-    let face = |(behind, [a, b, c]): (usize, &[usize; 3])| Face {
-        corners: [tet[*a], tet[*b], tet[*c]],
-        middles: Some([edge(*a, *b), edge(*b, *c), edge(*c, *a)]),
-        behind: tet[behind],
-        depth: 0.0,
-    };
-    ACROSS.iter().enumerate().map(face).filter(|f| f.reach(x) > 1e-6 * f.size(x)).collect()
+/// The corners of a tetrahedron with `nodes`, as indices into `labels`.
+fn corners(nodes: &[u32], labels: &[u32]) -> Option<[usize; 4]> {
+    let &[a, b, c, d] = nodes.first_chunk::<4>()?;
+    let at = |n: u32| labels.binary_search(&n).ok();
+    Some([at(a)?, at(b)?, at(c)?, at(d)?])
 }
 
 /// Nodes joined into bodies by the elements they share: per node the one that leads it.
@@ -483,7 +496,7 @@ fn read_face(model: &Model, face: ElementFace, labels: &[u32]) -> Option<(Face, 
     let at = |nodes: &[u32]| -> Vec<usize> { nodes.iter().filter_map(|n| labels.binary_search(n).ok()).collect() };
     let nodes = at(&model.face_nodes(face)?);
     let corners = *nodes.first_chunk::<3>()?;
-    let tet = *at(&element.nodes).first_chunk::<4>()?;
+    let tet = self::corners(&element.nodes, labels)?;
     let behind = tet.into_iter().find(|n| !corners.contains(n))?;
     Some((Face { corners, middles: nodes.get(3..6).and_then(|m| m.first_chunk().copied()), behind, depth: 0.0 }, tet))
 }
@@ -585,7 +598,12 @@ mod tests {
     /// Two boxes (corner and size, mm) of 5 mm elements, `sizes` (m) where given, in contact at
     /// A's `X_MAX` and B's `X_MIN`.
     fn boxes(a: [Vec3; 2], b: [Vec3; 2], sizes: [f64; 2]) -> Model {
-        let mut job = crate::nonlinear::contact_blocks_job("watch", Some(1.0), None);
+        pressed_boxes(a, b, sizes, 1.0)
+    }
+
+    /// The same with the force (N) that presses B into A.
+    fn pressed_boxes(a: [Vec3; 2], b: [Vec3; 2], sizes: [f64; 2], push_n: f64) -> Model {
+        let mut job = crate::nonlinear::contact_blocks_job("watch", Some(push_n), None);
         let steel = job.bodies[0].material.clone();
         for (body, (id, ([at, size], mesh))) in job.bodies.iter_mut().zip(["A", "B"].into_iter().zip([a, b].into_iter().zip(sizes))) {
             *body = crate::tied::box_body(id, size, at, steel.clone(), Some(mesh));
@@ -695,7 +713,7 @@ mod tests {
         watch.pairs[0].sides.iter_mut().flat_map(|s| &mut s.faces).for_each(|f| f.middles = None);
         assert_eq!(watch.inside(&start, &[]), None);
         // It is the bent edges that tell: with straight ones the bodies overlap.
-        watch.bodies.iter_mut().for_each(|b| b.curved.clear());
+        watch.bodies.iter_mut().flat_map(|b| &mut b.outside).for_each(|f| f.middles = None);
         assert!(watch.inside(&start, &[]).is_some());
     }
 
@@ -709,17 +727,52 @@ mod tests {
 
     #[test]
     fn touching_beside_the_contact_is_no_overlap() {
-        // Of A's face only a part is in the contact; B's nodes also lie on the rest of it.
-        let mut model = boxes([[0.0; 3], [20.0; 3]], [[20.0, 4.0, 4.0], [12.0; 3]], [0.005; 2]);
-        let contact = model.contacts().values().next().expect("a contact").clone();
+        // Of A's face only one half is in the contact; B's nodes also lie on the rest of it, a
+        // round-off in front of it, on it or behind it. All three have to end alike.
+        let mut touch = pressed_boxes([[0.0; 3], [20.0; 3]], [[20.0, 4.0, 4.0], [12.0; 3]], [0.005; 2], 5e3);
+        let mut step = touch.step(crate::nonlinear::NONLINEAR_STEP).expect("a step").clone();
+        let fieldcraft_model::Procedure::NonlinearStatic(settings) = &mut step.procedure else { panic!("a nonlinear step") };
+        settings.nonlinear_geometry = true;
+        touch.replace_step(step).expect("replace");
+        let contact = touch.contacts().values().next().expect("a contact").clone();
         let ContactSurfaces::Pair { main, secondary } = contact.surfaces.clone() else { panic!("a pair") };
-        let faces = model.set(&main).expect("a set").faces.iter().take(4).copied().collect();
-        model.add_set("PART", fieldcraft_model::Set { faces, ..Default::default() }).expect("a set");
-        let part = fieldcraft_model::Contact { surfaces: ContactSurfaces::Pair { main: "PART".into(), secondary }, ..contact };
-        let name = model.contacts().keys().next().expect("a contact").clone();
-        model.replace_contact(&name, part).expect("replace");
-        let watch = Watch::new(&model, &[]).expect("watch");
-        assert!(!watch.pairs[0].sides[0].deep_before.is_empty() && watch.overlapping().next().is_none());
+        let main = touch.set(&main).expect("a set").clone();
+        let on = |faces: &[ElementFace]| faces.iter().flat_map(|f| touch.face_nodes(*f).expect("nodes")).collect::<BTreeSet<u32>>();
+        let half = |f: &&ElementFace| on(&[**f]).iter().all(|n| touch.nodes()[n].xyz[1] < 0.011);
+        let faces: Vec<ElementFace> = main.faces.iter().filter(half).copied().collect();
+        let (part, all) = (on(&faces), on(&main.faces));
+        touch.add_set("PART", fieldcraft_model::Set { faces, ..Default::default() }).expect("a set");
+        let contact = fieldcraft_model::Contact { surfaces: ContactSurfaces::Pair { main: "PART".into(), secondary }, ..contact };
+        let name = touch.contacts().keys().next().expect("a contact").clone();
+        touch.replace_contact(&name, contact).expect("replace");
+        for off in [0.0, 1e-12, -1e-12] {
+            let mut model = touch.clone();
+            for label in all.difference(&part) {
+                let [x, y, z] = model.nodes()[label].xyz;
+                model.set_node(*label, [x + off, y, z]).expect("move a node");
+            }
+            let watch = Watch::new(&model, &[]).expect("watch");
+            assert!(watch.pairs[0].sides.iter().all(|s| s.deep_before.is_empty()) && watch.overlapping().next().is_none(), "{off}");
+            let res = solved(&model);
+            // The load presses B into the uncovered part of A, though less than a contact gives way.
+            let mut x = watch.moved(&res.nodes, &res.displacement).expect("moved");
+            let secondary = &watch.pairs[0].sides[0];
+            let pressed = nodes_inside(&watch.bodies[secondary.bodies[0]].elements, secondary.nodes.clone(), &x);
+            assert!(pressed.iter().any(|&n| x[n][0] < 0.02 - 5e-6), "{off}");
+            assert_eq!(watch.passed(&res).expect("passed"), None, "{off}");
+            // Deep in it, they count. A's elements are some 5 mm: the tolerance is below 0.1 mm.
+            x.iter_mut().zip(on_b(&watch)).filter(|(_, b)| *b).for_each(|(x, _)| x[0] -= 2e-4);
+            assert!(watch.inside(&x, &res.contacts).is_some(), "{off}");
+        }
+    }
+
+    #[test]
+    fn a_node_of_no_element_is_left_out() {
+        let mut model = boxes([[0.0; 3], [20.0; 3]], [[20.0, 4.0, 4.0], [12.0; 3]], [0.005; 2]);
+        let last = *model.nodes().keys().next_back().expect("a node");
+        model.set_node(last + 1, [0.01; 3]).expect("a node");
+        let res = solved(&model);
+        assert_eq!(Watch::new(&model, &[]).expect("watch").passed(&res).expect("passed"), None);
     }
 
     #[test]
