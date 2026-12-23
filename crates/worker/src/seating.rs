@@ -28,15 +28,28 @@
 //!
 //! Every stage continues from the converged state of the one before: displacements, plastic
 //! strain, contact pressure and friction.
+//!
+//! **Large deformation.** The solver then pairs the contact surfaces again at every iteration and
+//! drops a pair that is too deep ([`crate::passthrough`]). Seating closes a few nodes only, so
+//! the first correction of the load presses them in far too deep: the contact is lost, and Newton
+//! converges with one body inside the other. Two things prevent that:
+//!
+//! - Without friction every increment starts from a guess ([`guided`]): the last state plus what
+//!   the same increment adds with small deformation, where pairs are fixed and an overshoot
+//!   recovers. The guess decides nothing but where Newton starts: the increment is solved with
+//!   the large deformation equations to the same tolerances.
+//! - No state with one body inside another is accepted. The load is tried again in smaller
+//!   increments ([`SHORTER`]) and refused if that does not help.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use fieldcraft_model::contact::ContactSurfaces;
-use fieldcraft_model::{BoundaryCondition, Contact, Direction, Friction, Model, NonlinearStatic, Procedure, Spring, Step, Target};
+use fieldcraft_model::{BoundaryCondition, Contact, Direction, Friction, Load, Model, NonlinearStatic, Procedure, Spring, Step, Target};
 use fieldcraft_solver::nonlinear::{Frame, Increment};
 use fieldcraft_solver::{Error, Limits, StaticResult};
 
 use crate::nonlinear::{NONLINEAR_STEP, PRELOAD_FRACTION, Stabilized};
+use crate::passthrough::Watch;
 use crate::vec3_norm;
 
 /// Shares of the load applied while the springs have their full stiffness, tried in turn until
@@ -74,6 +87,18 @@ const CHECK_MIN_INCREMENT: f64 = 0.05;
 /// Forces below this share of the model's load are the solver's own residual (its force
 /// tolerance is 1e-6).
 const NOISE_SHARE: f64 = 2e-6;
+/// Parts of the study's increments tried when its contact surfaces pass through each other.
+const SHORTER: [f64; 2] = [0.25, 0.0625];
+/// The increments of a study that is tried again with shorter ones use up at most this share of
+/// its cap, so there is room to cut back.
+const SHORTER_CAP: f64 = 0.8;
+/// Most increments the guided load is divided into. A study with smaller ones follows its path.
+const MAX_GUIDED: f64 = 20.0;
+/// Size of the next guided increment over that of one whose guess was no good.
+const SHORTER_GUESS: f64 = 0.25;
+/// How far the converged displacements may be from the guess, over what the guess added: further
+/// away the guess says too little about the state Newton found.
+const GUESS_TRUST: f64 = 0.2;
 /// Share of the springs up to which the check may be made with sticking friction: more than this
 /// beyond what friction can hold would show in the springs already.
 const STICKING_CHECK_SHARE: f64 = 1e-5;
@@ -88,8 +113,11 @@ const HISTORY_SHARE: f64 = 0.05;
 struct Stage {
     /// The loads it applies; those of the stage before stay as they are.
     loads: BTreeSet<String>,
-    /// The load factor it ends at (below 1 only for the first stage).
+    /// The load factor it ends at (below 1 only for the first stage: the solver has a later one
+    /// rise to 1).
     factor: f64,
+    /// The share of the study's loads at its load factor 1 (below 1 only for a guided one).
+    part: f64,
     /// Stiffness of the springs over the full one.
     stiffness: f64,
     initial_increment: f64,
@@ -151,6 +179,9 @@ struct Chain<'a> {
     friction: bool,
     /// The study's supports that move.
     motions: BTreeMap<String, BoundaryCondition>,
+    /// The study's loads, and the share of them the model has now.
+    loads: BTreeMap<String, Load>,
+    part: f64,
     settings: NonlinearStatic,
     limits: &'a Limits,
     springs: &'a [Stabilized],
@@ -173,10 +204,33 @@ struct Chain<'a> {
     history_share: f64,
     drift: Vec<f64>,
     seat_slip: f64,
+    /// The contact surfaces, where the solver may lose them ([`Watch`]), and whether the last
+    /// attempt did.
+    watch: Option<&'a Watch>,
+    passed: bool,
+}
+
+/// Where Newton starts an increment instead of at the last state.
+struct Guess {
+    /// Per node, what the increment adds to the displacements.
+    added: Vec<[f64; 3]>,
+    /// The contact pressures at its end.
+    contact: Vec<fieldcraft_solver::contact::Committed>,
+}
+
+impl Guess {
+    /// Whether `solved`, which adds `moved`, is the equilibrium the guess was for: close to it
+    /// ([`GUESS_TRUST`]), and a stable one.
+    fn near(&self, moved: &[[f64; 3]], solved: &StaticResult) -> bool {
+        let added = self.added.iter().map(|u| vec3_norm(*u)).fold(0.0, f64::max);
+        let off = moved.iter().zip(&self.added).map(|(u, d)| vec3_norm(std::array::from_fn(|i| u[i] - d[i]))).fold(0.0, f64::max);
+        let last = solved.nonlinear.iter().flat_map(|h| &h.increments).next_back().and_then(|i| i.iterations.last());
+        off <= GUESS_TRUST * added && last.is_none_or(|i| i.negative_pivots == 0)
+    }
 }
 
 impl<'a> Chain<'a> {
-    fn new(model: &Model, settings: &NonlinearStatic, limits: &'a Limits, springs: &'a [Stabilized]) -> Chain<'a> {
+    fn new(model: &Model, settings: &NonlinearStatic, limits: &'a Limits, springs: &'a [Stabilized], watch: Option<&'a Watch>) -> Chain<'a> {
         let contacts = model.contacts().clone();
         let friction = contacts.values().any(|c| !c.friction.is_frictionless());
         let motions = moving_supports(model);
@@ -188,6 +242,8 @@ impl<'a> Chain<'a> {
             contacts,
             friction,
             motions,
+            loads: model.loads().clone(),
+            part: 1.0,
             settings: settings.clone(),
             limits,
             springs,
@@ -202,12 +258,20 @@ impl<'a> Chain<'a> {
             history_share: 0.0,
             drift: vec![0.0; springs.len()],
             seat_slip: 0.0,
+            watch,
+            passed: false,
         }
     }
 
     /// Solves `stage` from the state reached so far, without moving on to it. Only the springs
     /// and the internal forces that go with them change ([`Self::set_stiffness`] undoes that).
     fn attempt(&mut self, stage: &Stage) -> Result<StaticResult, Error> {
+        self.attempt_from(stage, None)
+    }
+
+    /// The same with `guess` for the start of its single increment.
+    fn attempt_from(&mut self, stage: &Stage, guess: Option<&Guess>) -> Result<StaticResult, Error> {
+        self.passed = false;
         let mut step = self.model.step(NONLINEAR_STEP).cloned().ok_or_else(|| Error::Internal("the study has no nonlinear step".into()))?;
         // The first point of the load takes the place of the seating ones.
         let used = if self.seating { 0 } else { u32::try_from(self.increments.len()).unwrap_or(u32::MAX) };
@@ -233,21 +297,74 @@ impl<'a> Chain<'a> {
         });
         self.set_stiffness(stage.stiffness)?;
         self.set_friction(stage)?;
+        self.set_part(stage.part)?;
         for (name, support) in &self.motions {
             self.model.replace_boundary_condition(name, scaled(support, stage.motion))?;
         }
         self.model.add_step(step.clone(), None)?;
+        let guessed = guess.map(|g| self.guessed(g)).transpose()?;
+        let start = guessed.as_ref().or(self.last.as_ref());
         let solved = with_either_search(self.settings.line_search || self.friction, |line_search| {
             if let Procedure::NonlinearStatic(settings) = &mut step.procedure {
                 settings.line_search = line_search;
             }
             self.model.replace_step(step.clone())?;
-            fieldcraft_solver::solve_nonlinear_from(&self.model, Some(&step.name), self.limits, self.last.as_ref())
+            fieldcraft_solver::solve_nonlinear_from(&self.model, Some(&step.name), self.limits, start)
+        })
+        .and_then(|solved| {
+            self.passed = self.lost(&solved);
+            if self.passed { Err(passed_through()) } else { Ok(solved) }
         });
         if solved.is_err() {
             self.model.remove_step(&step.name)?;
         }
         solved
+    }
+
+    /// The last state moved on to `guess`. Newton starts there, so what the last state's springs
+    /// held is not faded in: the increment ends in balance with the present ones.
+    fn guessed(&self, guess: &Guess) -> Result<StaticResult, Error> {
+        let mut start = self.last.clone().ok_or_else(|| Error::Internal("a guess without a state it adds to".into()))?;
+        let state = &mut start.nonlinear.as_mut().ok_or_else(|| Error::Internal("a stage without a history".into()))?.end_state;
+        if state.u.len() != 3 * guess.added.len() || state.contact.len() != guess.contact.len() {
+            return Err(Error::Internal("a guess for another model".into()));
+        }
+        state.u.iter_mut().zip(guess.added.iter().flatten()).for_each(|(u, d)| *u += d);
+        state.contact.clone_from(&guess.contact);
+        state.internal.clone_from(&state.external);
+        Ok(start)
+    }
+
+    /// Whether a contact passed through in `solved`: one body is inside the other, or a loaded
+    /// group whose contact had closed is left to its springs.
+    fn lost(&self, solved: &StaticResult) -> bool {
+        let Some(watch) = self.watch else { return false };
+        let slipped = |g: &Stabilized, pairs: &BTreeSet<String>, last: &StaticResult| {
+            !self.group_open(g, pairs, last)
+                && self.group_open(g, pairs, solved)
+                && spring_share(g, pairs, self.stiffness, [0.0; 3], solved) > ACCEPTED_SHARE
+        };
+        watch.passed(solved) || self.last.as_ref().is_some_and(|last| self.springs.iter().zip(&self.pairs).any(|(g, pairs)| slipped(g, pairs, last)))
+    }
+
+    /// Forgets the state an attempt reached instead of moving on to it.
+    fn drop_attempt(&mut self) -> Result<(), Error> {
+        Ok(self.model.remove_step(&stage_name(self.stages))?)
+    }
+
+    /// Solves a stage of the load and moves on to it, in shorter increments if the contact
+    /// surfaces pass through each other.
+    fn load(&mut self, stage: Stage) -> Result<(), Error> {
+        let mut solved = self.attempt(&stage);
+        for part in SHORTER {
+            if !self.passed {
+                break;
+            }
+            let (initial_increment, max_increment) =
+                (shorter(stage.initial_increment, part, &self.settings), shorter(stage.max_increment, part, &self.settings));
+            solved = self.attempt(&Stage { initial_increment, max_increment, loads: stage.loads.clone(), ..stage });
+        }
+        self.accept(solved?, &stage)
     }
 
     /// Moves on to the state `solved` reached at the end of `stage`.
@@ -345,6 +462,20 @@ impl<'a> Chain<'a> {
         Ok(())
     }
 
+    /// Gives the model `part` of the study's loads.
+    fn set_part(&mut self, part: f64) -> Result<(), Error> {
+        if part == self.part {
+            return Ok(());
+        }
+        for (name, load) in &self.loads {
+            let load = if part == 1.0 { Some(load.clone()) } else { part_of(load, part) };
+            let load = load.ok_or_else(|| Error::NotSupported(format!("a part of the load `{name}`")))?;
+            self.model.replace_load(name, load)?;
+        }
+        self.part = part;
+        Ok(())
+    }
+
     /// Gives the springs `stiffness` times their full stiffness. The last state was in balance
     /// with the old springs; the internal forces it hands on are restated with the new ones, so
     /// the difference is what the next stage releases as its load factor rises.
@@ -410,6 +541,30 @@ impl<'a> Chain<'a> {
         self.last.as_ref().is_some_and(|res| self.springs.iter().zip(&self.pairs).enumerate().all(|(i, (g, pairs))| small(i, g, pairs, res)))
     }
 
+    /// Whether the springs of every group carry next to nothing, whatever moves it.
+    fn faint(&self) -> bool {
+        self.share() <= STICKING_CHECK_SHARE
+    }
+
+    /// How else to check what holds the groups when weaker springs do not converge: how much the
+    /// springs change, and whether the contact sticks meanwhile. The last is tried first.
+    fn other_checks(&self) -> Vec<(f64, bool)> {
+        let mut checks = vec![(GENTLER, false)];
+        // Where part of a contact slips, Newton may not converge however small the change is.
+        // With springs that carry next to nothing friction holds what it has to, and a contact
+        // that sticks tells whether anything else is missing.
+        if self.friction && self.may_stick() {
+            // The force that weaker springs give up is then so small that Newton may not tell its
+            // effect from round-off. Stiffer springs move a body that only they hold as surely,
+            // and take up a force well above round-off.
+            if self.faint() {
+                checks.push((1.0 / FURTHER, true));
+            }
+            checks.push((FURTHER, true));
+        }
+        checks
+    }
+
     fn largest_share(&self, carried: impl Fn(usize) -> [f64; 3]) -> f64 {
         let groups = self.springs.iter().zip(&self.pairs).enumerate();
         self.last
@@ -430,12 +585,14 @@ impl<'a> Chain<'a> {
         slips.map(|s| vec3_norm(*s)).fold(0.0, f64::max) / part
     }
 
+    /// Whether no contact holds a group in `res` and its springs carry a load.
+    fn group_open(&self, group: &Stabilized, pairs: &BTreeSet<String>, res: &StaticResult) -> bool {
+        !res.contacts.iter().any(|c| pairs.contains(&c.name) && c.closed() > 0) && spring_share(group, pairs, self.stiffness, [0.0; 3], res) > 0.0
+    }
+
     /// Per group: whether it is loaded and no contact holds it.
     fn open(&self) -> Vec<bool> {
-        let open = |g: &Stabilized, pairs: &BTreeSet<String>, res: &StaticResult| {
-            !res.contacts.iter().any(|c| pairs.contains(&c.name) && c.closed() > 0) && spring_share(g, pairs, self.stiffness, [0.0; 3], res) > 0.0
-        };
-        self.springs.iter().zip(&self.pairs).map(|(g, pairs)| self.last.as_ref().is_none_or(|res| open(g, pairs, res))).collect()
+        self.springs.iter().zip(&self.pairs).map(|(g, pairs)| self.last.as_ref().is_none_or(|res| self.group_open(g, pairs, res))).collect()
     }
 
     /// Whether the contact of every loaded group has closed.
@@ -448,7 +605,8 @@ impl<'a> Chain<'a> {
     fn release(&mut self, loads: &BTreeSet<String>) -> Result<(), Error> {
         let mut by = FURTHER;
         let mut confirmed = false;
-        let (mut sticks, mut stuck) = (false, false);
+        let mut sticks = false;
+        let mut others: Option<Vec<(f64, bool)>> = None;
         while !self.springs.is_empty() && self.stiffness > WEAKEST {
             let old = self.stiffness;
             let checks = old <= RELEASED;
@@ -462,21 +620,20 @@ impl<'a> Chain<'a> {
                 motion: 1.0,
                 sticks,
                 seats: false,
-                min_increment: checks.then_some(CHECK_MIN_INCREMENT),
+                part: 1.0,
+                // Cutting back does not help a check whose slip Newton cannot follow, and there is
+                // a better one then.
+                min_increment: checks.then(|| if self.friction && !sticks && others.is_none() && self.faint() { 1.0 } else { CHECK_MIN_INCREMENT }),
             };
             let solved = match self.attempt(&stage) {
                 Ok(solved) => solved,
                 Err(e) if may_retry(&e) => {
                     self.set_stiffness(old)?;
-                    // Where part of a contact slips, Newton may not converge however small the
-                    // change is. With springs that carry next to nothing friction holds what it
-                    // has to, and a contact that sticks tells whether anything else is missing.
-                    if checks && !confirmed && !stuck && by < GENTLER && self.friction && self.may_stick() {
-                        (sticks, stuck) = (true, true);
-                        continue;
-                    }
-                    if checks && !confirmed && by < GENTLER {
-                        (sticks, by) = (false, GENTLER);
+                    if checks
+                        && !confirmed
+                        && let Some(other) = others.get_or_insert_with(|| self.other_checks()).pop()
+                    {
+                        (by, sticks) = other;
                         continue;
                     }
                     if !confirmed {
@@ -490,7 +647,7 @@ impl<'a> Chain<'a> {
                 let (held, steady) = self.judge(&solved, old, stage.stiffness);
                 confirmed = true;
                 if !held || sticks || (!steady && self.share() <= TARGET_SHARE) {
-                    self.model.remove_step(&stage_name(self.stages))?;
+                    self.drop_attempt()?;
                     return self.set_stiffness(old);
                 }
             }
@@ -507,9 +664,9 @@ impl<'a> Chain<'a> {
     }
 
     /// Whether contact holds every group: compares the last state, with the springs at `old` times
-    /// their full stiffness, with `solved`, with weaker ones at `new`. Notes what does not hold a
-    /// group, and how far it had drifted in the last state. The second value tells whether no
-    /// group drifts noticeably with the weaker springs either.
+    /// their full stiffness, with `solved`, with weaker (or stiffer) ones at `new`. Notes what does
+    /// not hold a group, and how far it had drifted in the last state. The second value tells
+    /// whether no group drifts noticeably with the weaker springs either.
     fn judge(&mut self, solved: &StaticResult, old: f64, new: f64) -> (bool, bool) {
         let Some(last) = &self.last else {
             return (false, false);
@@ -521,10 +678,9 @@ impl<'a> Chain<'a> {
             let Some(pairs) = self.pairs.get(g) else { continue };
             let (load, all) = group_load(group, pairs, last);
             let share = spring_share(group, pairs, old, self.carried_now(g), last);
-            // A force `t` that only the springs hold moves the body by `t / (new K) - t / (old K)`.
             let moved: f64 =
                 displacements(group, last).zip(displacements(group, solved)).map(|(a, b)| vec3_norm(std::array::from_fn(|i| b[i] - a[i]))).sum();
-            let unheld = new * group.stiffness_per_node * moved / (1.0 - weaker);
+            let unheld = force_that_moved(moved, old * group.stiffness_per_node, new * group.stiffness_per_node);
             let holds = if share < 1.0 {
                 unheld <= weaker * share * (GIVES_WAY * share).min(1.5) * load + NOISE_SHARE * load.max(all)
             } else {
@@ -556,6 +712,7 @@ impl<'a> Chain<'a> {
             motion: 1.0,
             sticks: false,
             seats: false,
+            part: 1.0,
             min_increment: None,
         };
         self.accept(StaticResult { step: name, ..solved }, &stage)?;
@@ -602,6 +759,28 @@ impl<'a> Chain<'a> {
         history.iterations = self.iterations;
         Ok(Seated { result, stiffness: self.stiffness, groups, history_share: self.history_share, drift, seat_slip: self.seat_slip })
     }
+}
+
+/// The force that only springs hold when a change of their stiffness from `old` to `new` moves
+/// the body by `moved`: it stretches them by `t / old`, then by `t / new`.
+fn force_that_moved(moved: f64, old: f64, new: f64) -> f64 {
+    moved / (1.0 / new - 1.0 / old).abs()
+}
+
+/// `part` of a load that rises in proportion to its load factor; `None` for the others (heat).
+fn part_of(load: &Load, part: f64) -> Option<Load> {
+    let of = |v: &[f64; 3]| v.map(|c| part * c);
+    let mut load = load.clone();
+    match &mut load {
+        Load::Force { vector, .. } | Load::Traction { vector, .. } | Load::BodyForce { vector, .. } => *vector = of(vector),
+        Load::Pressure { magnitude, .. } => *magnitude *= part,
+        Load::Gravity { acceleration, .. } => *acceleration = of(acceleration),
+        Load::Centrifugal { angular_velocity, .. } => *angular_velocity *= part.sqrt(),
+        Load::RemoteLoad { force, moment, .. } => (*force, *moment) = (of(force), of(moment)),
+        Load::BearingLoad { force, .. } => *force = of(force),
+        _ => return None,
+    }
+    Some(load)
 }
 
 fn stage_name(index: usize) -> String {
@@ -777,6 +956,7 @@ fn stages(step: &Step, settings: &NonlinearStatic, factor: f64, seat_sticks: boo
             motion: span.1,
             sticks: false,
             seats: false,
+            part: 1.0,
             min_increment: None,
         }
     };
@@ -790,6 +970,7 @@ fn stages(step: &Step, settings: &NonlinearStatic, factor: f64, seat_sticks: boo
         motion: end,
         sticks: seat_sticks,
         seats: true,
+        part: 1.0,
         // A seating load is as hard to converge at any size: cutting it back gains little.
         min_increment: Some(SEAT_MIN_INCREMENT),
     };
@@ -820,13 +1001,20 @@ enum Staged {
 }
 
 /// Seats the contact, loads it with released springs and checks that contact holds the bodies.
-fn in_stages(model: &Model, step: &Step, settings: &NonlinearStatic, limits: &Limits, springs: &[Stabilized]) -> Result<Staged, Error> {
+fn in_stages(
+    model: &Model,
+    step: &Step,
+    settings: &NonlinearStatic,
+    limits: &Limits,
+    springs: &[Stabilized],
+    watch: Option<&Watch>,
+) -> Result<Staged, Error> {
     let mut factors = SEAT_FACTORS.into_iter();
     let mut next = factors.next();
     let mut seat_sticks = true;
     while let Some(factor) = next {
         let (seat, loading) = stages(step, settings, factor, seat_sticks);
-        let mut chain = Chain::new(model, settings, limits, springs);
+        let mut chain = Chain::new(model, settings, limits, springs, watch);
         // Only a seat that fails is tried without friction: a load that does not converge from a
         // seated contact is usually one that friction cannot hold.
         let seated = chain.run(&seat);
@@ -841,17 +1029,17 @@ fn in_stages(model: &Model, step: &Step, settings: &NonlinearStatic, limits: &Li
             return Ok(Staged::Failed);
         }
         let slip = if chain.friction && !seat_sticks { chain.slid(&seat) } else { 0.0 };
-        let mut load = || -> Result<bool, Error> {
+        let load = || -> Result<bool, Error> {
             if !chain.closed() {
                 return Ok(false);
             }
             let seated = chain.unheld_share();
-            for stage in &loading {
-                chain.run(stage)?;
+            let span = loading.first().map(|stage| stage.span);
+            for stage in loading {
+                chain.load(stage)?;
             }
             // What the full springs held fades over the loading; it weighs most at the first point.
-            if let (Some(stage), Some(first)) = (loading.first(), chain.increments.iter().find(|i| i.converged)) {
-                let (from, to) = stage.span;
+            if let (Some((from, to)), Some(first)) = (span, chain.increments.iter().find(|i| i.converged)) {
                 let done = (first.load_factor - from) / (to - from);
                 chain.history_share = seated * factor * (1.0 - done) / (factor + (1.0 - factor) * done);
             }
@@ -877,6 +1065,142 @@ fn in_stages(model: &Model, step: &Step, settings: &NonlinearStatic, limits: &Li
     Ok(Staged::Failed)
 }
 
+/// What is said of a load whose contact surfaces ended up inside each other.
+const PASSED_THROUGH: &str = "a load increment pushed the contact surfaces through each other, and shorter increments did not avoid it; use a smaller initial increment and more increments, or larger elements at the contact";
+
+fn passed_through() -> Error {
+    Error::NotConverged(PASSED_THROUGH.into())
+}
+
+/// An increment `part` times as long, but long enough for the study's cap on their number.
+fn shorter(increment: f64, part: f64, settings: &NonlinearStatic) -> f64 {
+    (increment * part).max(1.0 / (SHORTER_CAP * f64::from(settings.max_increments.max(1)))).max(settings.min_increment).min(increment)
+}
+
+/// Solves the study's own step in one go, in shorter increments if its contact surfaces pass
+/// through each other.
+fn solve_whole(model: &Model, step: &Step, settings: &NonlinearStatic, limits: &Limits, watch: Option<&Watch>) -> Result<StaticResult, Error> {
+    let result = fieldcraft_solver::solve_nonlinear(model, Some(NONLINEAR_STEP), limits)?;
+    let Some(watch) = watch.filter(|w| w.passed(&result)) else {
+        return Ok(result);
+    };
+    let mut model = model.clone();
+    for part in SHORTER {
+        let procedure = Procedure::NonlinearStatic(NonlinearStatic {
+            initial_increment: shorter(settings.initial_increment, part, settings),
+            max_increment: shorter(settings.max_increment, part, settings),
+            ..settings.clone()
+        });
+        model.replace_step(Step { procedure, ..step.clone() })?;
+        match fieldcraft_solver::solve_nonlinear(&model, Some(NONLINEAR_STEP), limits) {
+            Ok(result) if watch.passed(&result) => {}
+            Err(e) if may_retry(&e) => {}
+            other => return other,
+        }
+    }
+    Err(passed_through())
+}
+
+/// Solves a study with large deformation and frictionless contact by guessing every increment
+/// with small deformation first (see the module docs). An increment that does not converge from
+/// its guess at once is made shorter. `None` when that does not help or is not possible, or when
+/// contact does not hold every body at the end: the path is then followed without guesses.
+///
+/// The guess cannot be used with friction: the slip of an increment counts from where Newton
+/// starts it. Plastic strain is counted from the last state instead, wherever Newton starts.
+fn guided(
+    model: &Model,
+    step: &Step,
+    settings: &NonlinearStatic,
+    limits: &Limits,
+    springs: &[Stabilized],
+    watch: Option<&Watch>,
+) -> Result<Option<Seated>, Error> {
+    let frictionless = model.contacts().values().all(|c| c.friction.is_frictionless());
+    let increments = (1.0 / settings.initial_increment).ceil();
+    if watch.is_none()
+        || !frictionless
+        || !settings.load_paths.is_empty()
+        || settings.arc_length.is_some()
+        || !moving_supports(model).is_empty()
+        || !model.loads().values().all(|load| part_of(load, 1.0).is_some())
+        || increments > MAX_GUIDED.min(f64::from(settings.max_increments))
+    {
+        return Ok(None);
+    }
+    let small = NonlinearStatic { nonlinear_geometry: false, ..settings.clone() };
+    let ends = |e: &Error| !may_retry(e) && !matches!(e, Error::NotSupported(_));
+    for factor in SEAT_FACTORS {
+        let (seat, _) = stages(step, settings, factor, true);
+        let mut guide = Chain::new(model, &small, limits, springs, None);
+        let mut chain = Chain::new(model, settings, limits, springs, watch);
+        if let Err(e) = guide.run(&seat).and_then(|()| chain.run(&seat)) {
+            return if ends(&e) { Err(e) } else { Ok(None) };
+        }
+        if !guide.closed() || !chain.closed() {
+            continue;
+        }
+        let (mut from, mut size) = (factor, 1.0 / increments);
+        while from < 1.0 {
+            // The increments end at round parts of the load; the seating is a part of the first.
+            let k = ((if from > factor { from } else { 0.0 }) / size).round() + 1.0;
+            let to = if k * size > 1.0 - 1e-9 { 1.0 } else { k * size };
+            let stage = Stage {
+                loads: step.loads.clone(),
+                factor: 1.0,
+                part: to,
+                stiffness: RELEASED,
+                initial_increment: 1.0,
+                max_increment: 1.0,
+                span: (from, to),
+                motion: 1.0,
+                sticks: false,
+                seats: false,
+                // A guess that needs cutting back is no guess.
+                min_increment: Some(1.0),
+            };
+            match guided_increment(&mut guide, &mut chain, &stage) {
+                Ok(true) => from = to,
+                Err(e) if ends(&e) => return Err(e),
+                Ok(false) | Err(_) => {
+                    size *= SHORTER_GUESS;
+                    if 1.0 / size > MAX_GUIDED.max(increments) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        chain.release(&step.loads)?;
+        let seated = chain.into_seated()?;
+        return Ok(holds(&seated).then_some(seated));
+    }
+    Ok(None)
+}
+
+/// Solves `stage` with small deformation on `guide`, then from that guess on `chain`, and moves
+/// both on to it. Neither moves, and the answer is no, when the guess was not good enough.
+fn guided_increment(guide: &mut Chain, chain: &mut Chain, stage: &Stage) -> Result<bool, Error> {
+    let ahead = guide.attempt(stage)?;
+    let moved = |chain: &Chain, solved: &StaticResult| -> Vec<[f64; 3]> {
+        let before = chain.last.iter().flat_map(|res| &res.displacement);
+        solved.displacement.iter().zip(before).map(|(b, a)| std::array::from_fn(|i| b[i] - a[i])).collect()
+    };
+    let guess = Guess { added: moved(guide, &ahead), contact: ahead.nonlinear.as_ref().map(|h| h.end_state.contact.clone()).unwrap_or_default() };
+    let solved = match chain.attempt_from(stage, Some(&guess)) {
+        Ok(solved) if guess.near(&moved(chain, &solved), &solved) => solved,
+        outcome => {
+            guide.drop_attempt()?;
+            if outcome.is_ok() {
+                chain.drop_attempt()?;
+            }
+            return outcome.map(|_| false);
+        }
+    };
+    guide.accept(ahead, stage)?;
+    chain.accept(solved, stage)?;
+    Ok(true)
+}
+
 /// Solves the study's nonlinear step, whose springs `springs` steady the bodies held only
 /// through contact (see the module docs). Without such bodies the step is solved as it stands,
 /// and in stages only if that does not converge.
@@ -885,12 +1209,16 @@ pub fn solve(model: &Model, limits: &Limits, springs: &[Stabilized]) -> Result<S
     let Procedure::NonlinearStatic(settings) = &step.procedure else {
         return Err(Error::Internal("the study's step is not nonlinear".into()));
     };
-    let whole = || fieldcraft_solver::solve_nonlinear(model, Some(NONLINEAR_STEP), limits);
+    let watch = (settings.nonlinear_geometry && !model.contacts().is_empty()).then(|| Watch::new(model));
+    let watch = watch.as_ref();
+    let whole = || solve_whole(model, step, settings, limits, watch);
     if springs.is_empty() {
         return match whole() {
             Ok(result) => Ok(Seated { result, stiffness: 1.0, groups: Vec::new(), history_share: 0.0, drift: Vec::new(), seat_slip: 0.0 }),
+            // The stages would only repeat the shorter increments.
+            Err(Error::NotConverged(why)) if why == PASSED_THROUGH => Err(passed_through()),
             Err(e) if may_retry(&e) && settings.arc_length.is_none() && !model.contacts().is_empty() => {
-                match in_stages(model, step, settings, limits, springs)? {
+                match in_stages(model, step, settings, limits, springs, watch)? {
                     Staged::Done(seated) => Ok(*seated),
                     Staged::HeldBySprings(_) | Staged::Failed => Err(e),
                 }
@@ -898,7 +1226,10 @@ pub fn solve(model: &Model, limits: &Limits, springs: &[Stabilized]) -> Result<S
             Err(e) => Err(e),
         };
     }
-    let staged = in_stages(model, step, settings, limits, springs)?;
+    if let Some(seated) = guided(model, step, settings, limits, springs, watch)? {
+        return Ok(seated);
+    }
+    let staged = in_stages(model, step, settings, limits, springs, watch)?;
     if let Staged::Done(seated) = staged {
         return Ok(*seated);
     }
@@ -913,7 +1244,7 @@ pub fn solve(model: &Model, limits: &Limits, springs: &[Stabilized]) -> Result<S
         }
         (e, _) => e,
     })?;
-    let mut chain = Chain::new(model, settings, limits, springs);
+    let mut chain = Chain::new(model, settings, limits, springs, watch);
     chain.adopt(step, full)?;
     match staged {
         Staged::HeldBySprings(hold) => chain.hold = hold,
@@ -1252,6 +1583,128 @@ mod tests {
         assert!(!s.warnings.iter().any(|w| w.contains("load steps before the last")), "{:?}", s.warnings);
     }
 
+    fn set_analysis(job: &mut WireJob, large: bool, first: f64) {
+        if let WireAnalysisType::NonlinearStatic { nonlinear_geometry, initial_increment, .. } = &mut job.analysis {
+            (*nonlinear_geometry, *initial_increment) = (large, first);
+        }
+    }
+
+    /// A smaller block B in the middle of A's face, both soft.
+    fn inset_job(push_n: Option<f64>, push_m: Option<f64>) -> WireJob {
+        let mut job = contact_blocks_job("seat-inset", push_n, push_m.map(|d| -d));
+        let soft = fx_sim_wire::WireMaterial { young_pa: 50e6, ..job.bodies[0].material.clone() };
+        job.bodies[0].material = soft.clone();
+        job.bodies[1] = crate::tied::box_body("B", [12.0; 3], [20.0, 4.0, 4.0], soft, Some(0.005));
+        job
+    }
+
+    #[test]
+    fn a_supported_body_does_not_pass_through_another() {
+        // B on its own supports, moved 3 mm into A in two increments: each is more than twice as
+        // deep as the solver looks for contact. The path does not matter, so short increments,
+        // which never lose the contact, give the force to compare with. (B is squeezed by 14 %, so
+        // the small deformation force is another.)
+        let force = |large: bool, first: f64| {
+            let mut job = inset_job(None, Some(3e-3));
+            set_analysis(&mut job, large, first);
+            nonlinear(&solve(&job)).contacts[0].normal_force_n
+        };
+        for large in [false, true] {
+            let (fast, slow) = (force(large, 0.5), force(large, 0.05));
+            assert!(slow > 500.0 && (fast / slow - 1.0).abs() < 1e-3, "{large}: {fast} N against {slow} N");
+        }
+    }
+
+    /// B is steel and touches A, a hard polymer, with one corner first: its face leans by 0.05 mm
+    /// along both edges.
+    fn leaning_job(press: f64, large: bool, first: f64) -> WireJob {
+        let mut job = inset_job(Some(press), None);
+        job.bodies[0].material.young_pa = 1e9;
+        job.bodies[1].material.young_pa = 200e9;
+        for p in &mut job.bodies[1].geometry.positions_m {
+            if (p[0] - 0.02).abs() < 1e-9 {
+                p[0] += 5e-5 * ((p[1] - 0.004) + (p[2] - 0.004)) / 0.012;
+            }
+        }
+        set_analysis(&mut job, large, first);
+        job
+    }
+
+    #[test]
+    fn a_contact_that_starts_at_a_corner_is_not_lost() {
+        // The corner alone gives way far more than the closed face, so the first correction of the
+        // load goes far too deep. Without a guess the solver then drops the pairs or inverts an
+        // element, and creeps on in some twenty short increments (120 iterations).
+        let press = 5000.0;
+        let (mut pressures, mut moves) = (Vec::new(), Vec::new());
+        for (large, first, most) in [(false, 1.0, 60), (true, 1.0, 60), (true, 0.25, 90)] {
+            let job = leaning_job(press, large, first);
+            let s = solve(&job);
+            let nl = nonlinear(&s);
+            assert!((s.reaction_force_n[0].abs() / press - 1.0).abs() < 1e-4, "{large} {first}: {:?}", s.reaction_force_n);
+            assert!(!unreliable(&s) && s.min_safety_factor.is_some(), "{large} {first}: {:?}", s.warnings);
+            assert!(nl.cutbacks == 0 && nl.total_iterations <= most, "{large} {first}: {} cutbacks, {} iterations", nl.cutbacks, nl.total_iterations);
+            pressures.push(nl.contacts[0].max_pressure_pa);
+            moves.push(s.max_displacement_m);
+        }
+        assert!((pressures[2] / pressures[1] - 1.0).abs() < 1e-3, "the increments change the result: {pressures:?}");
+        assert!((moves[1] / moves[0] - 1.0).abs() < 0.03, "{moves:?}");
+    }
+
+    /// Solves `job` up to its full load with released springs, then checks what holds its bodies
+    /// with sticking contact and springs `by` times as stiff. Gives whether contact does,
+    /// unless the check does not converge.
+    fn checked(job: &WireJob, by: f64) -> Result<bool, Error> {
+        let prepared = crate::prepare_model(job, &mut crate::no_progress()).expect("prepare");
+        let step = prepared.model.step(NONLINEAR_STEP).expect("step").clone();
+        let Procedure::NonlinearStatic(settings) = &step.procedure else { panic!("not nonlinear") };
+        let limits = Limits::default();
+        let mut chain = Chain::new(&prepared.model, settings, &limits, &prepared.contacts.stabilization, None);
+        let (seat, loading) = stages(&step, settings, SEAT_FACTORS[0], true);
+        chain.run(&seat).expect("seat");
+        for stage in loading {
+            chain.load(stage).expect("load");
+        }
+        let check = Stage {
+            loads: step.loads.clone(),
+            factor: 1.0,
+            part: 1.0,
+            stiffness: RELEASED * by,
+            initial_increment: 1.0,
+            max_increment: 1.0,
+            span: (1.0, 1.0),
+            motion: 1.0,
+            sticks: true,
+            seats: false,
+            min_increment: Some(CHECK_MIN_INCREMENT),
+        };
+        let solved = chain.attempt(&check)?;
+        Ok(chain.judge(&solved, RELEASED, RELEASED * by).0)
+    }
+
+    #[test]
+    fn stiffer_springs_tell_what_weaker_ones_may_not() {
+        // The weaker springs give up a force near the solver's round-off, and Newton may fail on it
+        // (it does here with friction and small deformation: the residual grows from 1.1e-9 to
+        // 1.5e-9 of the force scale, far below the tolerance). The stiffer ones take up a hundred
+        // times as much. The second case is a sideways force of 5e-6 of the press that only the
+        // springs hold: they must still find it.
+        for large in [false, true] {
+            for (friction, side, held) in [(0.3, 200.0, true), (0.0, 5e-3, false)] {
+                let mut job = contact_blocks_job("seat-check", Some(PRESS), None);
+                job.contacts[0].friction = friction;
+                sideways(&mut job, side);
+                set_analysis(&mut job, large, 0.25);
+                let case = format!("large deformation {large}, friction {friction}");
+                match checked(&job, FURTHER) {
+                    Ok(weaker) => assert_eq!(weaker, held, "{case}"),
+                    Err(e) => assert!(may_retry(&e), "{case}: {e}"),
+                }
+                assert_eq!(checked(&job, 1.0 / FURTHER).expect("stiffer check"), held, "{case}");
+            }
+        }
+    }
+
     #[test]
     fn friction_holds_a_body_up_to_its_limit() {
         for (force, holds) in [(200.0, true), (400.0, false)] {
@@ -1269,6 +1722,26 @@ mod tests {
                 Err(e) => assert!(!holds, "{force} N: {e}"),
             }
         }
+    }
+
+    #[test]
+    fn a_force_that_springs_hold_shows_in_weaker_and_in_stiffer_springs() {
+        let (force, k) = (3e-3, 250.0);
+        for new in [FURTHER * k, GENTLER * k, k / FURTHER] {
+            let moved = (force / new - force / k).abs();
+            assert!((force_that_moved(moved, k, new) / force - 1.0).abs() < 1e-12, "{new}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_load_is_that_part_of_its_force() {
+        let set = || "s".to_owned();
+        let pressure = part_of(&Load::Pressure { set: set(), magnitude: 8.0 }, 0.25);
+        assert!(matches!(pressure, Some(Load::Pressure { magnitude: 2.0, .. })), "{pressure:?}");
+        // The force of a spin rises with its square.
+        let spin = part_of(&Load::Centrifugal { angular_velocity: 8.0, point: [0.0; 3], axis: [0.0, 0.0, 1.0], set: None }, 0.25);
+        assert!(matches!(spin, Some(Load::Centrifugal { angular_velocity: 4.0, .. })), "{spin:?}");
+        assert!(part_of(&Load::SurfaceFlux { set: set(), flux: 1.0 }, 0.5).is_none());
     }
 
     #[test]

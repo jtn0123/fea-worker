@@ -13,6 +13,7 @@ mod modal;
 mod nonlinear;
 mod notch;
 mod oracles;
+mod passthrough;
 mod progress;
 mod psd;
 mod rigid;
