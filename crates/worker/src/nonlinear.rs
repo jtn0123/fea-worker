@@ -499,7 +499,7 @@ pub fn solve_nonlinear_job(job: &WireJob, prepared: Prepared, progress: Progress
     let springs = &contacts.stabilization;
     let seated = crate::progress::Relay::new(WireStage::Solving, label, 0.55, 0.84)
         .label(&load_factor_label)
-        .run(progress, || crate::progress::with_threads(threads, || seating::solve(&model, &limits, springs)))?
+        .run(progress, || crate::progress::with_threads(threads, || seating::solve(&model, &limits, &contacts)))?
         .map_err(solver_error)?;
     warnings.extend(seating::warnings(springs, &seated));
     let held = seating::holds(&seated);

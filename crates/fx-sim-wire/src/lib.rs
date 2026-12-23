@@ -1935,6 +1935,9 @@ pub struct WireContactSummary {
 pub struct WireNonlinearSummary {
     pub nonlinear_geometry: bool,
     pub converged_increments: usize,
+    /// Newton iterations of every solve the study took and that came to its end, also those that
+    /// only gave a starting guess or whose state was dropped. The solver gives no count for a solve
+    /// that failed, so those are left out.
     pub total_iterations: usize,
     pub cutbacks: usize,
     /// Load factor of the last converged increment (`1.0` when the full load was reached).
