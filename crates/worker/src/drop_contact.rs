@@ -127,7 +127,7 @@ pub fn inner_corner_near(g: &WireGeometry, p: V3, reach: f64) -> bool {
         facets.iter().skip(k + 1).filter(|(_, nb)| dot(*na, *nb) < SMOOTH_COS).any(|(b, _)| {
             let shared: Vec<V3> = a.iter().copied().filter(|q| b.iter().any(|r| at_one_point(*q, *r))).collect();
             let [from, to] = shared.as_slice() else { return false };
-            let edge = Patch { from: *from, to: *to, half_width: 0.0, fineness: 1.0, coarsest: 1.0 };
+            let edge = Patch { from: *from, to: *to, half_width: 0.0, fineness: 1.0, coarsest: 1.0, off_level: 0.0 };
             let inside = b.iter().any(|r| dot(minus(*r, *from), *na) > same);
             inside && edge.distance(p) <= reach
         })
@@ -144,21 +144,40 @@ pub fn facets_near(g: &WireGeometry, p: V3, reach: f64) -> Option<f64> {
     let apart = |[a, b, c]: &[V3; 3]| vec3_norm(minus(closest_on_triangle(p, *a, *b, *c), p));
     let nearest = facets().map(|t| apart(&t)).fold(f64::INFINITY, f64::min);
     let close: Vec<[V3; 3]> = facets().filter(|t| apart(t) <= reach.max(nearest * (1.0 + 1e-9))).collect();
+    // Only a facet with a corner among theirs can share an edge with one of them.
+    let ends = |k: usize| close.iter().flatten().map(|q| q[k]).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
+    let size = close.iter().flatten().map(|q| vec3_norm(minus(*q, p))).fold(0.0, f64::max);
+    let same = 1e-6 * size;
+    let bounds = [ends(0), ends(1), ends(2)];
+    let within = |q: &V3| q.iter().zip(bounds).all(|(x, (low, high))| low - same <= *x && *x <= high + same);
+    let around: Vec<[V3; 3]> = facets().filter(|t| t.iter().any(within)).collect();
+    let soup = WireGeometry {
+        positions_m: around.iter().flatten().copied().collect(),
+        triangles: (0..around.len() as u32).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
+        tri_face: vec![0; around.len()],
+        faces: Vec::new(),
+        cad_volume_m3: None,
+        weld_distance_m: g.weld_distance_m,
+    };
+    /// A facet at an edge: whether it is close, its normal and how wide it is across the edge.
+    type Beside = (bool, V3, f64);
+    let mut edges: BTreeMap<(u32, u32), Vec<Beside>> = BTreeMap::new();
+    for (t, [a, b, c]) in around.iter().zip(welded(&soup, same).triangles) {
+        let Some(n) = normal(t) else { continue };
+        let near = apart(t) <= reach.max(nearest * (1.0 + 1e-9));
+        let area = vec3_norm(cross(minus(t[1], t[0]), minus(t[2], t[0])));
+        for (from, to, long) in [(a, b, minus(t[1], t[0])), (b, c, minus(t[2], t[1])), (c, a, minus(t[0], t[2]))] {
+            edges.entry((from.min(to), from.max(to))).or_default().push((near, n, area / vec3_norm(long)));
+        }
+    }
+    let curved = |a: V3, b: V3| (1e-6..SMOOTH_COS.acos()).contains(&vec3_norm(cross(a, b)).atan2(dot(a, b)));
     let mut widest: Option<f64> = None;
-    for other in facets() {
-        for t in close.iter().filter(|t| **t != other) {
-            let Some((na, nb)) = normal(t).zip(normal(&other)) else { continue };
-            let turn = vec3_norm(cross(na, nb)).atan2(dot(na, nb));
-            if !(1e-6..SMOOTH_COS.acos()).contains(&turn) {
-                continue;
-            }
-            for (a, b, c) in [(t[0], t[1], t[2]), (t[1], t[2], t[0]), (t[2], t[0], t[1])] {
-                let long = vec3_norm(minus(b, a));
-                let there = |q: V3| other.iter().any(|v| vec3_norm(minus(*v, q)) <= 1e-6 * long);
-                let across = vec3_norm(cross(minus(b, a), minus(c, a))) / long;
-                if there(a) && there(b) && widest.is_none_or(|w| across > w) {
-                    widest = Some(across);
-                }
+    for meeting in edges.values() {
+        for (k, (near, n, across)) in meeting.iter().enumerate() {
+            // More than two facets at an edge are no surface; a few will do to see whether it turns.
+            let turns = || meeting.iter().take(8).enumerate().any(|(other, (_, m, _))| other != k && curved(*n, *m));
+            if *near && widest.is_none_or(|w| *across > w) && turns() {
+                widest = Some(*across);
             }
         }
     }
@@ -177,6 +196,9 @@ pub struct Patch {
     fineness: f64,
     /// The size of its elements, as a share of the half width, above which it is not resolved.
     coarsest: f64,
+    /// How far one end of a line is above the other, as a share of the depth to which the blow would
+    /// press a level one.
+    pub off_level: f64,
 }
 
 fn dot(a: V3, b: V3) -> f64 {
@@ -578,22 +600,24 @@ impl Place {
             Place::Rounded(at) => {
                 let half_width = blow.on_rounded(&at);
                 let (fineness, times) = if at.from == at.to { (POINT_SIZE, POINT_RESOLVED) } else { (LINE_SIZE, RESOLVED) };
-                (
-                    Strike::Rounded(Patch { from: at.from, to: at.to, half_width, fineness, coarsest: times * fineness }),
-                    half_width * half_width / at.radii[0],
-                )
+                let depth = half_width * half_width / at.radii[0];
+                let off_level = dot(minus(at.to, at.from), n).abs() / depth;
+                (Strike::Rounded(Patch { from: at.from, to: at.to, half_width, fineness, coarsest: times * fineness, off_level }), depth)
             }
             Place::Freeform(p) => (Strike::Freeform(p), 0.0),
             Place::Sharp(from, to, slope) if from == to => {
                 let half_width = blow.on_corner(slope).min(0.25 * size);
                 (
-                    Strike::Corner(Patch { from, to, half_width, fineness: CORNER_SIZE, coarsest: RESOLVED * CORNER_SIZE }),
+                    Strike::Corner(Patch { from, to, half_width, fineness: CORNER_SIZE, coarsest: RESOLVED * CORNER_SIZE, off_level: 0.0 }),
                     FRAC_PI_2 * half_width / slope.max(1e-3),
                 )
             }
             Place::Sharp(from, to, slope) => {
                 let half_width = blow.on_edge(slope, vec3_norm(minus(to, from))).map_or(0.0, |b| b.min(0.25 * size));
-                (Strike::Edge(Patch { from, to, half_width, fineness: LINE_SIZE, coarsest: RESOLVED * LINE_SIZE }), half_width / slope.max(1e-3))
+                (
+                    Strike::Edge(Patch { from, to, half_width, fineness: LINE_SIZE, coarsest: RESOLVED * LINE_SIZE, off_level: 0.0 }),
+                    half_width / slope.max(1e-3),
+                )
             }
         }
     }
@@ -782,6 +806,13 @@ impl Flat {
         let starts = spans.iter().flat_map(|(_, on, off)| [*on, off - path]);
         let pressed = |from: f64| spans.iter().map(|(a, on, off)| a * ((off.min(from + path) - on.max(from)) / path).max(0.0)).sum::<f64>();
         self.area() * starts.map(pressed).fold(0.0, f64::max) / total
+    }
+
+    /// How far its highest point is above its lowest along `n` (m).
+    pub fn rise(&self, n: V3) -> f64 {
+        let heights = self.triangles.iter().flatten().map(|p| dot(*p, n));
+        let (low, high) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
+        (high - low).max(0.0)
     }
 
     /// Whether it lands all at once.
@@ -1215,7 +1246,8 @@ pub mod tests {
     /// would resolve it when it cannot.
     #[test]
     fn a_patch_too_small_for_the_run_names_a_duration_that_resolves_it() {
-        let patch = Patch { from: [0.0; 3], to: [0.0; 3], half_width: 1e-4, fineness: POINT_SIZE, coarsest: POINT_RESOLVED * POINT_SIZE };
+        let patch =
+            Patch { from: [0.0; 3], to: [0.0; 3], half_width: 1e-4, fineness: POINT_SIZE, coarsest: POINT_RESOLVED * POINT_SIZE, off_level: 0.0 };
         let budget = |time_s: f64| Budget { coarseness: 1.0, mesh_size: 1e-3, wall_elements: WALL_ELEMENTS, time_s, wave_speed: 5900.0 };
         let short = patch.refinement(budget(50e-6));
         assert!((short.size - POINT_SIZE * 1e-4).abs() < 1e-12 && short.unresolved.is_none(), "{short:?}");

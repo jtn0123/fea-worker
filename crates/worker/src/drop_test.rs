@@ -820,10 +820,14 @@ impl Seen {
         if d >= self.stress_s {
             format!("Shorten the simulated duration to about {ms} ms, which refines the mesh there automatically")
         } else {
+            let late = if self.stress_s.is_finite() {
+                format!("comes {:.3} ms into the run", 1e3 * self.stress_s)
+            } else {
+                "may come after the end of this run".into()
+            };
             format!(
-                "The highest stress comes {:.3} ms into the run, too late for a run that could afford smaller ones. For the floor force, run the first \
-{ms} ms in a study of its own, which refines the mesh there automatically; for the stress, {refine}",
-                1e3 * self.stress_s
+                "The highest stress {late}, too late for a run that could afford smaller ones. For the floor force, run the first \
+{ms} ms in a study of its own, which refines the mesh there automatically; for the stress, {refine}"
             )
         }
     }
@@ -1043,9 +1047,11 @@ through it: enough for the floor force, but the stress may read up to about a qu
 
 /// The warning when a flat face lands almost but not quite level, and the floor force falls more than
 /// [`TILT_LOSS_WARN`] short of the `level` one of a plane wave (N): a part that lands level all at
-/// once may give many times the force of one that is off by a hair.
-fn tilt_warning(of_body: &str, flat: &Flat, given_n: f64, level: Option<f64>) -> Option<String> {
-    if flat.is_level() || level.is_some_and(|l| given_n >= (1.0 - TILT_LOSS_WARN) * l) {
+/// once may give many times the force of one that is off by a hair. It touches all over within `sweep`
+/// averaging windows. A force that sets in evenly over that time loses half of `sweep` at most, so a
+/// quicker one has no part in a shortfall: a block falls short of a plane wave when level, too.
+fn tilt_warning(of_body: &str, flat: &Flat, given_n: f64, level: Option<f64>, sweep: f64) -> Option<String> {
+    if flat.is_level() || sweep <= 2.0 * TILT_LOSS_WARN || level.is_some_and(|l| given_n >= (1.0 - TILT_LOSS_WARN) * l) {
         return None;
     }
     let degrees = flat.tilt.to_degrees();
@@ -1058,6 +1064,24 @@ fn tilt_warning(of_body: &str, flat: &Flat, given_n: f64, level: Option<f64>) ->
         "The flat face{of_body} that strikes the floor is {degrees:.digits$}° off level, so one side touches first and the contact runs across it. \
 The floor force depends strongly on so small an angle, and on the mesh: {much}. Make the face level with the floor, or compare a few angles"
     ))
+}
+
+/// The warning when a line of contact is so far off level that its floor force falls clearly short of a
+/// level one: one end is higher by more than the depth the blow would press it in. A stiff rod on an
+/// even row of springs then loses 4%, and half at five times that; a steel roller solved at 5.4 times
+/// lost 46%.
+fn line_tilt_warning(of_body: &str, patch: &Patch, n: [f64; 3]) -> Option<String> {
+    (patch.is_line() && patch.off_level > 1.0).then(|| {
+        let line: [f64; 3] = std::array::from_fn(|k| patch.to[k] - patch.from[k]);
+        let rise = (0..3).map(|k| line[k] * n[k]).sum::<f64>().abs();
+        let degrees = (rise / vec3_norm(line)).clamp(0.0, 1.0).asin().to_degrees();
+        let digits = (2.0 - degrees.log10().floor()).clamp(0.0, 9.0) as usize;
+        format!(
+            "The rounded side{of_body} that strikes the floor is {degrees:.digits$}° off level along its length, so one end touches first. The floor \
+force depends strongly on so small an angle, and exactly level it may be up to about twice as high. Make the side level with the floor, or compare a \
+few angles"
+        )
+    })
 }
 
 /// A force with at least three digits.
@@ -2180,13 +2204,20 @@ tracked at every time step {scope} instead, and the peak-stress frame is added t
                 Strike::Corner(patch) if at_a_point != Some(b) && beside(patch) => {
                     of_places.push((Doubt::Stress, corner_warning(&name, yields(b))));
                 }
+                Strike::Rounded(patch) if patch.off_level > 1.0 => {
+                    of_places.extend(line_tilt_warning(&name, patch, n_unit).map(|w| (Doubt::Force, w)));
+                    if unresolved.is_none() && beside(patch) {
+                        of_places.extend(line_warning(&name, patch, size).map(|w| (Doubt::Stress, w)));
+                    }
+                }
                 // Of a line that was not resolved, not even the force is sound, and that has been said.
                 Strike::Rounded(patch) if patch.is_line() && unresolved.is_none() && beside(patch) => {
                     of_places.extend(line_warning(&name, patch, size).map(|w| (Doubt::Stress, w)));
                 }
                 Strike::Face(flat) => {
                     let level = only_flat.then(|| wave_force(0.0));
-                    of_places.extend(tilt_warning(&name, flat, peak_contact_force_n, level).map(|w| (Doubt::Force, w)));
+                    let sweep = flat.rise(n_unit) / (impact_velocity_m_s * run.window_s).max(f64::MIN_POSITIVE);
+                    of_places.extend(tilt_warning(&name, flat, peak_contact_force_n, level, sweep).map(|w| (Doubt::Force, w)));
                     let wave = theory_holds.then(|| PlaneWave { force_n: wave_force(ratio), given_n: peak_contact_force_n });
                     let shorten = refinement.as_ref().and_then(|r| if let Some(Unresolved::Duration(d)) = r.unresolved { Some(d) } else { None });
                     let w = flat_warning(&name, flat, quadratic, wave, shorten.map(|share| share * s.duration_s), seen);
@@ -3343,6 +3374,54 @@ mod tests {
         }
     }
 
+    /// A block never has all of the plane wave's force, level or not: its edges let go within the averaging
+    /// window. A tilt that it lands over in far less than that window is not blamed for it.
+    #[test]
+    fn a_block_a_hair_off_level_is_not_doubted() {
+        let run = |tilt: f64| {
+            let mut job = impact(build_box_geometry_mm(25.0, 25.0, 25.0), hard_steel(), 0.005, 3.0, 2e-5);
+            if let WireAnalysisType::DropTest { floor_normal, initial_velocity_m_s, .. } = &mut job.analysis {
+                let (sin, cos) = tilt.sin_cos();
+                (*floor_normal, *initial_velocity_m_s) = ([sin, 0.0, cos], [-3.0 * sin, 0.0, -3.0 * cos]);
+            }
+            let summary = FieldCraftBackend.solve(&job, &mut no_progress()).expect("the block solves").summary;
+            (summary.drop_test.unwrap().peak_contact_force_n, summary.warnings.iter().any(|w| w.contains("off level")))
+        };
+        let ((level, _), (hair, doubted), (tilted, told)) = (run(0.0), run(4e-6), run(1e-3));
+        println!("{level:.0} N level, {hair:.0} N, {tilted:.0} N");
+        assert!((hair / level - 1.0).abs() < 0.02 && !doubted, "{hair} against {level}");
+        assert!(tilted < (1.0 - TILT_LOSS_WARN) * level && told, "{tilted} against {level}");
+    }
+
+    /// A roller of 24 mm that is 0.06° off level has about half the force of a level one, as a stiff rod on
+    /// a row of springs has, and that is said. A hundredth of that angle changes nothing.
+    #[test]
+    fn a_roller_off_level_is_told() {
+        let side = Some(fx_sim_wire::WireAnalyticSurface::Cylinder { origin_m: [0.0; 3], axis: [0.0, 1.0, 0.0], radius_m: 0.006 });
+        let run = |tilt: f64| {
+            let mut job = impact(crate::drop_contact::tests::roller(0.006, 0.024, 48, false, side), hard_steel(), 0.004, 2.0, 6e-5);
+            if let WireAnalysisType::DropTest { floor_normal, initial_velocity_m_s, .. } = &mut job.analysis {
+                let (sin, cos) = tilt.sin_cos();
+                (*floor_normal, *initial_velocity_m_s) = ([0.0, sin, cos], [0.0, -2.0 * sin, -2.0 * cos]);
+            }
+            let summary = FieldCraftBackend.solve(&job, &mut no_progress()).expect("the roller solves").summary;
+            let told = summary.warnings.iter().find(|w| w.contains("off level along its length")).cloned();
+            (summary.drop_test.unwrap().peak_contact_force_n, told)
+        };
+        let ((level, none), (hair, no), (tilted, told)) = (run(0.0), run(1e-5), run(1e-3));
+        println!("{level:.0} N level, {hair:.0} N, {tilted:.0} N, {told:?}");
+        assert!(none.is_none() && no.is_none() && (hair / level - 1.0).abs() < 0.03, "{hair} against {level}");
+        assert!((0.45..0.6).contains(&(tilted / level)) && told.is_some_and(|w| w.contains("0.0573°")), "{tilted} against {level}");
+    }
+
+    /// A highest stress that may come after the run has no time to quote.
+    #[test]
+    fn advice_for_a_peak_still_to_come_gives_no_time() {
+        let seen = Seen { size: 1e-3, half_width: 0.0, duration_s: 2e-3, force_s: 1e-5, stress_s: f64::INFINITY };
+        let told = seen.advice(Some(2e-4), "refine");
+        assert!(told.contains("may come after the end of this run") && told.contains("0.200 ms") && !told.contains("inf"), "{told}");
+    }
+
     /// A run that ends before the slender arm of a part has swung out and back says that a higher stress
     /// may come. These all missed the highest one, by a quarter to two fifths, and the stress of each had
     /// fallen well below its peak as it ended.
@@ -3739,7 +3818,10 @@ mod tests {
 
     #[test]
     fn the_impact_reports_live_time_inside_its_band() {
-        let (_, events) = crate::progress::capture::solve(&drop_block_job());
+        // Reports come every fifth of a second, so the run must take a second on an idle machine too.
+        let mut job = drop_block_job();
+        job.mesh.target_size_m = job.mesh.target_size_m.map(|h| 0.5 * h);
+        let (_, events) = crate::progress::capture::solve(&job);
         crate::progress::capture::band(&events, "Impact time ", 0.5, 0.85, 3);
         assert!(events.iter().any(|e| e.1.starts_with("Impact time ") && e.1.ends_with(" µs")), "the 0.25 ms drop reads in µs: {events:?}");
     }
