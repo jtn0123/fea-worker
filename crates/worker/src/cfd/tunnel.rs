@@ -14,8 +14,11 @@
 //! - **Collision**: the recursive regularised one, with the third-order Hermite terms D3Q19 can
 //!   carry (O. Malaspinas, arXiv:1505.06900, 2015; J. Jacob, O. Malaspinas, P. Sagaut, *J. Turbul.*
 //!   19:1051, 2018). The trace of the stress relaxes at once, which damps sound and leaves an
-//!   incompressible flow's stress as it is. Smagorinsky's model, when on, takes the strain rate
-//!   from the stress.
+//!   incompressible flow's stress as it is. The model of the eddies too small to see, when on, is
+//!   Smagorinsky's with the shear that lasts taken off, so that a laminar layer on a wall keeps
+//!   the air's own viscosity (E. Lévêque et al., *J. Fluid Mech.* 570:491, 2007; the lasting
+//!   shear as a running mean: A. Cahuzac et al., *Phys. Fluids* 22:125104, 2010). It takes the
+//!   strain rate from the stress.
 //! - **Levels**: each twice as fine as the one around it, in space and in time. A level is one box
 //!   round all the bodies, or several apart where the bodies stand apart, each body's finest cells
 //!   sized by its own thinnest section ([`Part`], [`Nest`]). A finer level has
@@ -26,7 +29,9 @@
 //!   strain rate at each level's own relaxation time (A. Dupuis, B. Chopard, *Phys. Rev. E*
 //!   67:066707, 2003).
 //! - **Walls**: M. Bouzidi, M. Firdaouss, P. Lallemand, *Phys. Fluids* 13:3452, 2001, quadratic
-//!   where the flow has the cells for it, else linear, else halfway.
+//!   where the flow has the cells for it, else linear, else halfway. For a wall in the far half of
+//!   the link the quadratic rule goes over into the linear one ([`far_half`]), as by itself it
+//!   blows up in thin air.
 //! - **Force**: momentum exchange over the wall links (A. J. C. Ladd, *J. Fluid Mech.* 271:285, 1994).
 //! - **Outer box**: the study's velocity at the inlet, its pressure at the outlet, slip on the
 //!   sides, each with the non-equilibrium part of the cell inside (Z. Guo, C. Zheng, B. Shi, *Chin.
@@ -48,7 +53,8 @@ use fieldcraft_model::{BoxFace, Collision, progress};
 use fieldcraft_parallel as parallel;
 use fx_sim_wire::{WireAnalyticSurface, WireFace, WireFlowMode, WireGeometry};
 
-use super::cht::OpenFaces;
+use super::heat::{Heat, March, Settled, Warmth};
+use super::octree::Space;
 use super::{CfdParams, Plan, mark_inside};
 use crate::errors::WorkerError;
 use crate::oracles::{Check, OracleResult};
@@ -98,7 +104,7 @@ fn opposite(q: usize) -> usize {
 
 /// A cell's density (less 1), velocity and strain rate (xx yy zz xy xz yz) per step.
 type State = [Real; VALUES];
-const VALUES: usize = 10;
+const VALUES: usize = 11;
 
 /// The macroscopic state of `L` cells at once.
 struct Macro<const L: usize> {
@@ -182,32 +188,38 @@ fn populations<const L: usize>(m: &Macro<L>, f: &mut [[Real; L]; Q]) {
     });
 }
 
+/// The further values a cell keeps for the subgrid model: τ and the mean strain rate.
+const EDDY: usize = 7;
+
 /// How a level's cells relax: τ of the fluid's own viscosity, and `18 √2 C_s²` (0: no subgrid model).
 #[derive(Debug, Clone, Copy)]
 struct Relax {
     tau: Real,
     subgrid: Real,
+    /// The part of the mean strain rate a step renews.
+    renew: Real,
 }
 
 impl Relax {
-    /// τ with the subgrid model where the stress before the collision is `p`.
+    /// τ with the subgrid model where the stress before the collision is `p` and the mean strain
+    /// rate so far `mean`, which gains the present one: τ₀ + 3 C_s² √2 (|S| − |⟨S⟩|).
     #[inline(always)]
-    fn tau_of_stress(&self, rho: Real, p: [Real; 6]) -> Real {
-        let size = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + 2.0 * (p[3] * p[3] + p[4] * p[4] + p[5] * p[5])).sqrt();
-        0.5 * (self.tau + (self.tau * self.tau + self.subgrid * size / (1.0 + rho)).sqrt())
+    fn tau_of_stress(&self, rho: Real, p: [Real; 6], mean: &mut [Real; 6]) -> Real {
+        let size = |p: &[Real; 6]| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + 2.0 * (p[3] * p[3] + p[4] * p[4] + p[5] * p[5])).sqrt();
+        let still = self.tau - self.subgrid * size(mean) / 6.0;
+        let tau = (0.5 * (still + (still * still + self.subgrid * size(&p) / (1.0 + rho)).sqrt())).max(self.tau);
+        let k = -1.5 / ((1.0 + rho) * tau);
+        for (m, p) in mean.iter_mut().zip(p) {
+            *m += self.renew * (k * p - *m);
+        }
+        tau
     }
 
-    /// τ with the subgrid model at the strain rate `s`: τ₀ + 3 C_s² √2 |S|.
+    /// The stress after a collision at the strain rate `s` and `eddy` more than the air's own τ
+    /// (`p = −⅔ ρ τ S`, times `1 − 1/τ`).
     #[inline(always)]
-    fn tau_of_strain(&self, s: [Real; 6]) -> Real {
-        let size = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2] + 2.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])).sqrt();
-        self.tau + self.subgrid * size / 6.0
-    }
-
-    /// The stress after a collision at the strain rate `s` (`p = −⅔ ρ τ S`, times `1 − 1/τ`).
-    #[inline(always)]
-    fn stress(&self, rho: Real, s: [Real; 6]) -> ([Real; 6], Real) {
-        let tau = if self.subgrid > 0.0 { self.tau_of_strain(s) } else { self.tau };
+    fn stress(&self, rho: Real, s: [Real; 6], eddy: Real) -> ([Real; 6], Real) {
+        let tau = self.tau + eddy;
         let k = -(2.0 / 3.0) * (1.0 + rho) * (tau - 1.0);
         (s.map(|v| k * v), tau)
     }
@@ -223,11 +235,15 @@ impl Relax {
 /// Collide the arrived populations `f`, the fluid's velocity raised by `push`; the relaxation
 /// time of each cell goes to `tau`.
 #[inline(always)]
-fn collide<const L: usize>(f: &mut [[Real; L]; Q], relax: Relax, push: [Real; 3], tau: &mut [Real; L]) {
+fn collide<const L: usize>(f: &mut [[Real; L]; Q], relax: Relax, push: [Real; 3], tau: &mut [Real; L], mean: &mut [[Real; L]; 6]) {
     let mut m = moments(f);
     if relax.subgrid > 0.0 {
         for (i, t) in tau.iter_mut().enumerate() {
-            *t = relax.tau_of_stress(m.rho[i], [m.p[0][i], m.p[1][i], m.p[2][i], m.p[3][i], m.p[4][i], m.p[5][i]]);
+            let mut own = std::array::from_fn(|a| mean[a][i]);
+            *t = relax.tau_of_stress(m.rho[i], std::array::from_fn(|a| m.p[a][i]), &mut own);
+            for (row, v) in mean.iter_mut().zip(own) {
+                row[i] = v;
+            }
         }
     } else {
         *tau = [relax.tau; L];
@@ -254,11 +270,11 @@ pub(super) struct Block {
 
 impl Block {
     /// Its cells, `usize::MAX` when they are more.
-    fn cells(&self) -> usize {
+    pub(super) fn cells(&self) -> usize {
         (0..3).fold(1, |n: usize, a| n.saturating_mul(usize::try_from(self.hi[a].saturating_sub(self.lo[a])).unwrap_or(0)))
     }
 
-    fn holds(&self, p: [i64; 3]) -> bool {
+    pub(super) fn holds(&self, p: [i64; 3]) -> bool {
         (0..3).all(|a| (self.lo[a]..self.hi[a]).contains(&p[a]))
     }
 
@@ -349,11 +365,30 @@ impl Nest {
 #[derive(Debug, Clone, Copy)]
 struct Link {
     q: u8,
-    /// 0 halfway, 1 linear, 2 quadratic.
+    /// 0 halfway, 1 linear, 2 quadratic (in the link's far half as far as [`far_half`] goes).
     order: u8,
     /// The fluid's share of the link.
     share: Real,
     body: u32,
+}
+
+/// The most weight the rule for a wall in a link's far half may take off with the next cell.
+///
+/// By itself the quadratic rule takes off up to a third, and grows noise at cells whose one link
+/// ends just short of the next centre. On 21 bars turned against the cells by up to 45° about one
+/// or two axes, 0.33 blew up from τ − ½ = 0.02 down, 0.2 from 0.008 and 0.15 from 0.002; with 0.1
+/// all kept as smooth as with the linear rule down to 0.0005, with the subgrid model and without.
+const FAR_WEIGHT: f64 = 0.1;
+
+/// Bouzidi's rule for a wall at `share` ≥ ½ of a link: the quadratic one as far as [`FAR_WEIGHT`]
+/// allows, the rest linear. `out` leaves for the wall, `same` and `next_same` leave the cell and
+/// the next one away from it.
+#[inline(always)]
+fn far_half(share: f64, out: f64, same: f64, next_same: f64) -> f64 {
+    let linear = bouzidi(share, out, 0.0, same, 0.0);
+    let off = (2.0 * share - 1.0) / (2.0 * share + 1.0);
+    let part = if off > FAR_WEIGHT { FAR_WEIGHT / off } else { 1.0 };
+    linear + part * (bouzidi_quadratic(share, out, 0.0, 0.0, same, next_same) - linear)
 }
 
 /// A cell at a wall: its place in its slab and its links.
@@ -410,7 +445,7 @@ impl Level {
     fn new(own: Block, margin: i64, relax: Relax) -> Level {
         let all = own.grown(margin);
         let n = [0, 1, 2].map(|a| (all.hi[a] - all.lo[a]).max(0) as usize);
-        let planes = Q + usize::from(relax.subgrid > 0.0);
+        let planes = Q + if relax.subgrid > 0.0 { EDDY } else { 0 };
         let slab = planes * n[0] * n[1];
         let total = slab * n[2];
         Level {
@@ -470,7 +505,7 @@ impl Level {
         let m = moments(&lanes);
         for (i, s) in out.iter_mut().enumerate().take(LANES) {
             let e = self.relax.strain(m.rho[i], m.p.map(|v| v[i]), tau[i]);
-            *s = [m.rho[i], m.u[0][i], m.u[1][i], m.u[2][i], e[0], e[1], e[2], e[3], e[4], e[5]];
+            *s = [m.rho[i], m.u[0][i], m.u[1][i], m.u[2][i], e[0], e[1], e[2], e[3], e[4], e[5], tau[i] - self.relax.tau];
         }
     }
 
@@ -527,6 +562,8 @@ impl Level {
             let base = (k * slab_len) as i64;
             let mut f = [[0.0; LANES]; Q];
             let mut tau = [0.0; LANES];
+            let mut mean = [[0.0; LANES]; 6];
+            let of_mean = |a: usize, r: usize| (Q + 1 + a) * plane + r;
             for &(start, len) in &slab.runs {
                 let (mut r, end) = (start as usize, (start + len) as usize);
                 while r < end {
@@ -543,7 +580,13 @@ impl Level {
                                 *lane = *cells;
                             }
                         }
-                        collide(&mut f, relax, push, &mut tau);
+                        if planes > Q {
+                            for (a, lane) in mean.iter_mut().enumerate() {
+                                let s = base as usize + of_mean(a, r);
+                                lane[..w].copy_from_slice(&src[s..s + w]);
+                            }
+                        }
+                        collide(&mut f, relax, push, &mut tau, &mut mean);
                         for (q, lane) in f.iter().enumerate() {
                             if let Some(cells) = out[q * plane + r..].first_chunk_mut::<LANES>() {
                                 *cells = *lane;
@@ -553,13 +596,22 @@ impl Level {
                         for (q, lane) in f.iter_mut().enumerate() {
                             lane[..w].copy_from_slice(&read(q)[..w]);
                         }
-                        collide(&mut f, relax, push, &mut tau);
+                        if planes > Q {
+                            for (a, lane) in mean.iter_mut().enumerate() {
+                                let s = base as usize + of_mean(a, r);
+                                lane[..w].copy_from_slice(&src[s..s + w]);
+                            }
+                        }
+                        collide(&mut f, relax, push, &mut tau, &mut mean);
                         for (q, lane) in f.iter().enumerate() {
                             out[q * plane + r..q * plane + r + w].copy_from_slice(&lane[..w]);
                         }
                     }
                     if planes > Q {
                         out[Q * plane + r..Q * plane + r + w].copy_from_slice(&tau[..w]);
+                        for (a, lane) in mean.iter().enumerate() {
+                            out[of_mean(a, r)..of_mean(a, r) + w].copy_from_slice(&lane[..w]);
+                        }
                     }
                     r += w;
                 }
@@ -586,7 +638,7 @@ impl Level {
                     let share = f64::from(l.share);
                     let v = match l.order {
                         2 if share < 0.5 => bouzidi_quadratic(share, out, f64::from(read(back, 1)), f64::from(read(back, 2)), 0.0, 0.0),
-                        2 => bouzidi_quadratic(share, out, 0.0, 0.0, f64::from(read(q, 0)), f64::from(read(q, 1))),
+                        2 => far_half(share, out, f64::from(read(q, 0)), f64::from(read(q, 1))),
                         1 if share < 0.5 => bouzidi(share, out, f64::from(read(back, 1)), 0.0, 0.0),
                         1 => bouzidi(share, out, 0.0, f64::from(read(q, 0)), 0.0),
                         _ => out,
@@ -598,12 +650,19 @@ impl Level {
                         }
                     }
                 }
-                collide(&mut one, relax, push, &mut tau);
+                let mut mean: [[Real; 1]; 6] = Default::default();
+                if planes > Q {
+                    mean = std::array::from_fn(|a| [src[base as usize + of_mean(a, cell.at as usize)]]);
+                }
+                collide(&mut one, relax, push, &mut tau, &mut mean);
                 for (q, v) in one.iter().enumerate() {
                     out[q * plane + cell.at as usize] = v[0];
                 }
                 if planes > Q {
                     out[Q * plane + cell.at as usize] = tau[0];
+                    for (a, v) in mean.iter().enumerate() {
+                        out[of_mean(a, cell.at as usize)] = v[0];
+                    }
                 }
             }
         });
@@ -642,7 +701,7 @@ impl Level {
     }
 
     fn write(&mut self, c: usize, s: State) {
-        let (p, tau) = self.relax.stress(s[0], [s[4], s[5], s[6], s[7], s[8], s[9]]);
+        let (p, tau) = self.relax.stress(s[0], [s[4], s[5], s[6], s[7], s[8], s[9]], s[10]);
         let mut f = [[0.0; 1]; Q];
         populations(&Macro { rho: [s[0]], u: [[s[1]], [s[2]], [s[3]]], p: p.map(|v| [v]) }, &mut f);
         for (q, v) in f.iter().enumerate() {
@@ -670,6 +729,30 @@ impl Level {
                 let m = moments(&f);
                 for (o, s) in part.iter_mut().enumerate() {
                     *s = [s[0] + m.rho[o], s[1] + m.u[0][o], s[2] + m.u[1][o], s[3] + m.u[2][o]];
+                }
+            }
+        });
+    }
+}
+
+impl Level {
+    /// Every cell's present velocity, times `to_speed`, and its eddy diffusivity, what τ is
+    /// above the air's own times `to_spread`.
+    fn read(&self, to_speed: f64, to_spread: f64, out: &mut [[f32; 4]]) {
+        let plane = self.plane();
+        let (to_speed, to_spread) = (to_speed as f32, to_spread as f32);
+        parallel::chunks_mut(out, plane, |k, out| {
+            for (i, part) in out.chunks_mut(LANES).enumerate() {
+                let first = k * self.slab + i * LANES;
+                let mut f = [[0.0; LANES]; Q];
+                for (q, lane) in f.iter_mut().enumerate() {
+                    let s = first + q * plane;
+                    lane[..part.len()].copy_from_slice(&self.f[s..s + part.len()]);
+                }
+                let m = moments(&f);
+                for (o, v) in part.iter_mut().enumerate() {
+                    let eddy = if self.relax.subgrid > 0.0 { (self.f[first + Q * plane + o] - self.relax.tau).max(0.0) * to_spread } else { 0.0 };
+                    *v = [m.u[0][o] * to_speed, m.u[1][o] * to_speed, m.u[2][o] * to_speed, eddy];
                 }
             }
         });
@@ -785,7 +868,7 @@ impl Seam {
                         m.u[a][o] = s[1 + a];
                     }
                     // A strain rate per finer step is half that per coarser step.
-                    let (p, tau) = relax.stress(s[0], [4, 5, 6, 7, 8, 9].map(|a| 0.5 * s[a]));
+                    let (p, tau) = relax.stress(s[0], [4, 5, 6, 7, 8, 9].map(|a| 0.5 * s[a]), (0.5 * s[10]).max(0.0));
                     for (row, v) in m.p.iter_mut().zip(p) {
                         row[o] = v;
                     }
@@ -796,7 +879,7 @@ impl Seam {
                 }
             }
         });
-        let (ghosts, children, plane, planes) = (&self.ghosts, &self.children, fine.plane(), fine.slab / fine.plane());
+        let (ghosts, children, plane, planes) = (&self.ghosts, &self.children, fine.plane(), (fine.slab / fine.plane()).min(Q + 1));
         parallel::chunks_mut(&mut fine.f, fine.slab, |k, slab| {
             for &(at, from) in ghosts.get(k).into_iter().flatten() {
                 let child = &children[from as usize / 8];
@@ -820,7 +903,7 @@ impl Seam {
                 let mut children = [[0.0; VALUES]; 8];
                 fine.states(&fine.f, &cells, &mut children);
                 let s: State = std::array::from_fn(|v| children.iter().map(|c| c[v]).sum::<Real>() * if v < 4 { 0.125 } else { 0.25 });
-                let (p, tau) = relax.stress(s[0], [s[4], s[5], s[6], s[7], s[8], s[9]]);
+                let (p, tau) = relax.stress(s[0], [s[4], s[5], s[6], s[7], s[8], s[9]], s[10]);
                 let mut f = [[0.0; 1]; Q];
                 populations(&Macro { rho: [s[0]], u: [[s[1]], [s[2]], [s[3]]], p: p.map(|v| [v]) }, &mut f);
                 for (q, v) in f.iter().enumerate() {
@@ -859,7 +942,7 @@ struct WallCount {
 }
 
 /// `Err` when the study was cancelled.
-fn go_on() -> Result<(), WorkerError> {
+pub(super) fn go_on() -> Result<(), WorkerError> {
     progress::check().map_err(WorkerError::Model)
 }
 
@@ -882,6 +965,7 @@ impl Tunnel {
         up: bool,
         tau_excess: f64,
         smagorinsky: f64,
+        calm: f64,
     ) -> Result<(Tunnel, WallCount), WorkerError> {
         let subgrid = (18.0 * 2f64.sqrt() * smagorinsky * smagorinsky) as Real;
         let mut walls = WallCount::default();
@@ -890,7 +974,11 @@ impl Tunnel {
         for (z, zone) in nest.zones.iter().enumerate() {
             go_on()?;
             let excess = tau_excess / nest.coarser(zone.level);
-            let mut level = Level::new(zone.own, if z == 0 { RIM } else { GHOSTS }, Relax { tau: (0.5 + excess) as Real, subgrid });
+            let mut level = Level::new(
+                zone.own,
+                if z == 0 { RIM } else { GHOSTS },
+                Relax { tau: (0.5 + excess) as Real, subgrid, renew: (calm * 2f64.powi(-(zone.level.min(60) as i32))) as Real },
+            );
             let covered = nest.covered(z);
             let (solid, links) =
                 if zone.walls { wall_links(&level, nest, zone.level, &covered, &solids, &mut walls)? } else { (Vec::new(), Vec::new()) };
@@ -971,15 +1059,15 @@ impl Tunnel {
 type CellLinks = Vec<(u32, Link)>;
 
 /// A body with its triangles' tree and its bounding box.
-struct Solid<'a> {
-    obstacle: &'a Obstacle,
-    tree: TriangleTree,
-    lo: [f64; 3],
-    hi: [f64; 3],
+pub(super) struct Solid<'a> {
+    pub obstacle: &'a Obstacle,
+    pub tree: TriangleTree,
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
 }
 
 impl Solid<'_> {
-    fn new(obstacle: &Obstacle) -> Solid<'_> {
+    pub(super) fn new(obstacle: &Obstacle) -> Solid<'_> {
         let (lo, hi) = bounds(obstacle.surface.points());
         Solid { obstacle, tree: TriangleTree::new(&obstacle.surface), lo, hi }
     }
@@ -1081,9 +1169,13 @@ const THIN_WORK: f64 = 5e8;
 /// The most cell updates an automatic grid may take while the flow passes the bodies
 /// ([`Stand::stay`]): larger ones give way.
 const MOST_WORK: f64 = 2e9;
-/// The most cells of all levels together (about 3 GB; a cube's automatic grid has 0.9 million):
+/// The most cells of all levels together (about 4.5 GB with the mean fields a restless wake keeps;
+/// a cube's automatic grid has 0.9 million):
 /// finer sizes give way.
 const MOST_CELLS: usize = 12_000_000;
+/// The most where heat is solved on them too, on about half as many again once those at the walls
+/// are halved, which takes some four times the memory a cell: as much in all.
+const MOST_HEATED_CELLS: usize = 2_000_000;
 /// The levels' margins around the bodies in their own cells, upstream, downstream and to the
 /// sides: the finest level's, the next one's and that of every other but the outermost.
 const MARGINS: [[f64; 3]; 3] = [[11.0, 26.0, 11.0], [13.0, 40.0, 13.0], [16.0, 48.0, 16.0]];
@@ -1120,6 +1212,8 @@ pub(super) struct Part {
     /// The narrowest gap from it to another body or to itself, measured the same way outwards
     /// (infinite for none).
     pub gap: f64,
+    /// The first of the bodies it is made of.
+    pub body: usize,
 }
 
 impl Part {
@@ -1129,6 +1223,7 @@ impl Part {
             hi: [0, 1, 2].map(|a| self.hi[a].max(other.hi[a])),
             thin: self.thin.min(other.thin),
             gap: self.gap.min(other.gap),
+            body: self.body.min(other.body),
         }
     }
 
@@ -1336,7 +1431,8 @@ fn least(mut all: Vec<f64>) -> f64 {
 /// The parts the bodies of `surfaces` make in a flow along `axis`, their sections and gaps
 /// measured by rays through them all, straight in and out from points spread evenly over them.
 fn parts(surfaces: &[&BoundarySurface], axis: usize) -> Result<Vec<Part>, WorkerError> {
-    let lumps: Vec<Vec<Facet>> = surfaces.iter().flat_map(|s| lumps(s)).collect();
+    let (owners, lumps): (Vec<usize>, Vec<Vec<Facet>>) =
+        surfaces.iter().enumerate().flat_map(|(b, s)| lumps(s).into_iter().map(move |l| (b, l))).unzip();
     let mut firsts = Vec::with_capacity(lumps.len());
     let mut count = 0;
     for l in &lumps {
@@ -1346,7 +1442,7 @@ fn parts(surfaces: &[&BoundarySurface], axis: usize) -> Result<Vec<Part>, Worker
     let targets = Targets::new(lumps.iter().flatten().copied().collect());
     let probes = (PROBES * MOST_PARTS / lumps.len().max(1)).clamp(256, PROBES);
     let mut out = Vec::with_capacity(lumps.len());
-    for (lump, first) in lumps.iter().zip(firsts) {
+    for ((lump, first), body) in lumps.iter().zip(firsts).zip(owners) {
         go_on()?;
         let corners: Vec<[f64; 3]> =
             lump.iter().flat_map(|f| [f.at, [0, 1, 2].map(|a| f.at[a] + f.edges[0][a]), [0, 1, 2].map(|a| f.at[a] + f.edges[1][a])]).collect();
@@ -1369,7 +1465,7 @@ fn parts(surfaces: &[&BoundarySurface], axis: usize) -> Result<Vec<Part>, Worker
         }
         let probed = parallel::map(probes, |i| points.get(i).and_then(|(own, p)| targets.probe(*p, *own, touch)));
         let (sections, gaps): (Vec<f64>, Vec<f64>) = probed.into_iter().flatten().unzip();
-        out.push(Part { lo, hi, thin: least(sections), gap: least(gaps) });
+        out.push(Part { lo, hi, thin: least(sections), gap: least(gaps), body });
     }
     let touching = |a: &Part, b: &Part| TOUCH * super::norm(super::sub(a.hi, a.lo)).min(super::norm(super::sub(b.hi, b.lo)));
     let mut out = join(out, touching);
@@ -1408,7 +1504,7 @@ impl Stand {
     fn of_parts(mut parts: Vec<Part>, lo: [f64; 3], hi: [f64; 3], axis: usize, up: bool) -> Stand {
         if parts.is_empty() {
             let [a, b] = super::transverse(axis).map(|a| hi[a] - lo[a]);
-            parts.push(Part { lo, hi, thin: a.min(b), gap: f64::INFINITY });
+            parts.push(Part { lo, hi, thin: a.min(b), gap: f64::INFINITY, body: 0 });
         }
         let groups = join(parts.clone(), |a, b| a.size(axis).max(b.size(axis)));
         let size = groups.iter().map(|g| g.size(axis)).fold(0.0, f64::max);
@@ -1520,8 +1616,8 @@ impl Nest {
     /// The levels around the bodies for a study's cell size `h`, cells counted from `anchor`. An
     /// `automatic` size gives every part [`USUAL_CELLS`] across, and finer ones where its thinnest
     /// section needs them and the work allows it; a given one holds for all. Either gives way
-    /// where the cells grow too many.
-    pub(super) fn plan(stand: &Stand, anchor: [f64; 3], h: f64, automatic: bool) -> Nest {
+    /// where the cells grow more than `most`.
+    pub(super) fn plan(stand: &Stand, anchor: [f64; 3], h: f64, automatic: bool, most: usize) -> Nest {
         // One part's cells are those of the study's grid, which gives way for a long one.
         let given = h / CELLS_PER_CELL;
         let single = !automatic || stand.parts.len() < 2;
@@ -1534,18 +1630,19 @@ impl Nest {
                     break;
                 }
                 let nest = Nest::with_cells(stand, anchor, &sizes);
-                let most = (THIN_WORK * stand.parts.len() as f64).min(MOST_WORK * stand.size / stand.stay());
-                if nest.work_per_size(stand) <= most && nest.cells() <= MOST_CELLS {
+                let work = (THIN_WORK * stand.parts.len() as f64).min(MOST_WORK * stand.size / stand.stay());
+                if nest.work_per_size(stand) <= work && nest.cells() <= most {
                     return nest;
                 }
                 ease *= 1.05;
             }
         }
         let mut nest = Nest::with_cells(stand, anchor, &usual);
-        let mut ease = 1.0;
-        while nest.cells() > MOST_CELLS || (automatic && nest.work_per_size(stand) * stand.stay() > MOST_WORK * stand.size) {
-            ease *= 1.05;
-            let sizes: Vec<f64> = usual.iter().map(|u| ease * u).collect();
+        // The finest cells give way first: a small part must not coarsen a large one's.
+        let mut least = usual.iter().copied().fold(f64::INFINITY, f64::min);
+        while nest.cells() > most || (automatic && nest.work_per_size(stand) * stand.stay() > MOST_WORK * stand.size) {
+            least *= 1.05;
+            let sizes: Vec<f64> = usual.iter().map(|u| u.max(least)).collect();
             nest = Nest::with_cells(stand, anchor, &sizes);
             // Cells as large as the bodies' reach need no fewer.
             if nest.finest > stand.reach() {
@@ -1667,7 +1764,7 @@ pub(super) struct Air {
 /// level: near τ = 1 a collision leaves no stress behind for another level to read.
 const SPEED: f64 = 0.04;
 const MOST_EXCESS: f64 = 0.4;
-/// Times in frontal sizes over the stream's speed: the start's acceleration, and the side gust
+/// Times in frontal sizes over the stream's speed ([`Study::pace`]): the start's acceleration, and the side gust
 /// that passes with it.
 const START: f64 = 2.0;
 const GUST_TIME: f64 = 4.0;
@@ -1695,6 +1792,9 @@ const BLOCK_SIDE_TOLERANCE: f64 = 0.05;
 /// The blocks an unsteady wake's means are taken over, the last one still filling: from the 20
 /// windows judged up to 30.
 const KEPT_BLOCKS: usize = 3;
+/// The slowest eddies a bluff body sheds, in stream speeds over its size (their Strouhal number):
+/// what changes slower than that is the flow's mean to the subgrid model.
+const SHEDDING: f64 = 0.2;
 /// Steps of the coarsest level between samples of the field.
 const SAMPLE_EVERY: u64 = 4;
 /// A lattice speed no sound run comes near.
@@ -1762,6 +1862,8 @@ struct Field {
     sums: Vec<Vec<[f32; 4]>>,
     samples: f64,
     windows: usize,
+    /// The temperatures over the same windows, where the heat is stepped along.
+    warmth: Option<Warmth>,
 }
 
 impl Field {
@@ -1777,6 +1879,9 @@ impl Field {
         }
         self.samples += other.samples;
         self.windows += other.windows;
+        if let (Some(w), Some(o)) = (&mut self.warmth, &other.warmth) {
+            w.add(o);
+        }
     }
 
     /// The largest velocity component of the mean, infinite when a value is not a number.
@@ -1839,7 +1944,7 @@ impl Tunnel {
             let fresh = vec![[0.0; 4]; l.sums.len()];
             std::mem::replace(&mut l.sums, fresh)
         });
-        Field { sums: sums.collect(), samples, windows: 1 }
+        Field { sums: sums.collect(), samples, windows: 1, warmth: None }
     }
 
     /// The root mean square difference of two mean velocity fields over the box of the levels
@@ -1880,15 +1985,19 @@ impl Tunnel {
 #[derive(Debug, Clone)]
 pub(super) struct Study {
     pub nest: Nest,
+    /// The most cells it may have.
+    most: usize,
     stand: Stand,
     pub air: Air,
     /// The cell size the user gave (0 for none).
     asked: f64,
-    /// The size of the results' cells, on which the heat is solved too, and whether it is.
-    cell: f64,
+    /// Whether the air carries heat too, and whether there is any.
     heated: bool,
+    warmed: bool,
     /// About the smallest cell size whose results grid stays within the worker's limit.
     least_cell: f64,
+    /// The bodies' names, for messages (none for a single part).
+    pub names: Vec<Option<String>>,
 }
 
 /// The stream's lattice speed on finest cells of Reynolds number `cell_re`.
@@ -1909,20 +2018,38 @@ impl Study {
             tolerance: super::STEADY_TOLERANCE,
         };
         let least_cell = 1.05 * plan.spacing * (plan.total() as f64 / super::MAX_CELLS as f64).cbrt();
-        let nest = Nest::plan(&stand, plan.min, plan.spacing, p.cell_size <= 0.0);
-        Study { nest, stand, air, asked: p.cell_size.max(0.0), cell: plan.spacing, heated: p.thermal, least_cell }
+        let most = if p.thermal { MOST_HEATED_CELLS } else { MOST_CELLS };
+        let nest = Nest::plan(&stand, plan.min, plan.spacing, p.cell_size <= 0.0, most);
+        Study {
+            nest,
+            most,
+            stand,
+            air,
+            asked: p.cell_size.max(0.0),
+            heated: p.thermal,
+            warmed: p.thermal && p.power > 0.0,
+            least_cell,
+            names: Vec::new(),
+        }
     }
 
     /// What a user should know of the drag's accuracy.
     pub(super) fn notes(&self, les: bool, reynolds: f64) -> Vec<String> {
+        // A study made for a round number is at it, whatever its last digits.
+        let reynolds = (1e3 * reynolds).round() / 1e3;
         let mut out = vec![self.accuracy_note(les, reynolds)];
+        if self.warmed {
+            out.push(self.cooling_note(les, reynolds));
+        }
         out.extend(self.gap_note());
+        out.extend(self.small_part_note());
         let used = self.nest.finest * CELLS_PER_CELL;
         if self.asked > 0.0 && used > 1.001 * self.asked {
             out.push(format!(
-                "The cell size asked for, {:.3} mm, needs more than the {} million cells the wind tunnel may use: the flow and the drag were solved as for {:.3} mm",
+                "The cell size asked for, {:.3} mm, needs more than the {} million cells the wind tunnel may use{}: the flow and the drag were solved as for {:.3} mm",
                 1e3 * self.asked,
-                MOST_CELLS / 1_000_000,
+                self.most / 1_000_000,
+                if self.heated { " with heat" } else { "" },
                 1e3 * used
             ));
         }
@@ -1939,11 +2066,6 @@ impl Study {
     fn narrowest_gap(&self) -> (f64, f64) {
         let gap = |(i, p): (usize, &Part)| (p.gap / self.nest.part_spacing(i), p.gap);
         self.stand.parts.iter().enumerate().map(gap).fold((f64::INFINITY, f64::INFINITY), |a, b| if b.0 < a.0 { b } else { a })
-    }
-
-    /// The frontal size of the bodies' largest part or group.
-    pub(super) fn size(&self) -> f64 {
-        self.stand.size
     }
 
     /// The widest the bodies' largest part or group is across the flow, the length of the Reynolds
@@ -1969,13 +2091,30 @@ impl Study {
     fn gap_note(&self) -> Option<String> {
         let (cells, gap) = self.narrowest_gap();
         (cells < GAP_CELLS * (1.0 - 1e-6)).then(|| {
-            let what = if cells < 1.0 { "closes it to the air, wholly or in places" } else { "is too few for the air in it" };
+            let what =
+                if cells < 1.0 { "closes it to the air, wholly or in places" } else { "is too few for the air in it and the heat it carries off" };
             format!(
                 "The narrowest gap between the bodies' surfaces, {} mm, is {cells:.1} of the wind tunnel's cells wide, which {what}. {}",
                 short(1e3 * gap),
                 self.advice(gap / GAP_CELLS * CELLS_PER_CELL, GAP_CELLS)
             )
         })
+    }
+
+    /// A small part beside a larger one, whose cells gave way so that the larger one keeps its own.
+    fn small_part_note(&self) -> Option<String> {
+        let size = |p: &Part| p.size(self.stand.axis);
+        let largest = self.stand.parts.iter().map(size).fold(0.0, f64::max);
+        let short_of = |(i, p): (usize, &Part)| (size(p) / self.nest.part_spacing(i), *p);
+        let poor: Vec<(f64, Part)> =
+            self.stand.parts.iter().enumerate().map(short_of).filter(|(cells, p)| *cells < THIN_CELLS && size(p) < 0.5 * largest).collect();
+        let (cells, worst) = poor.iter().copied().reduce(|a, b| if b.0 < a.0 { b } else { a })?;
+        let name = self.names.get(worst.body).cloned().flatten().map_or_else(|| "The small part".to_string(), |n| format!("Body '{n}'"));
+        let more = if poor.len() > 1 { format!(", the worst of {} such parts,", poor.len()) } else { String::new() };
+        Some(format!(
+            "{name}{more} is {} mm across and too small beside the largest part to be resolved with it: the wind tunnel has {cells:.1} cells across it, where {THIN_CELLS:.0} are needed. Do not rely on its own drag, heat loss or temperature; the larger parts keep their cells. For its own results, study it by itself",
+            short(1e3 * size(&worst))
+        ))
     }
 
     /// How many cells the bodies' thinnest section gets and how large the tunnel is, and how far
@@ -1995,7 +2134,7 @@ impl Study {
         if compact && !les && cells >= CHECKED_CELLS && CHECKED_RE.contains(&reynolds) {
             note.push_str(CHECKED_NOTE);
         } else if les {
-            note.push_str("Unproven: this grid does not resolve the thin boundary layers of a flow this fast, so take the drag and the temperatures as estimates");
+            note.push_str("Unproven: this grid does not resolve the thin boundary layers of a flow this fast, so take the drag as an estimate");
         } else if !compact {
             let what = if self.stand.parts.len() > 1 { "several bodies apart" } else { "a body this long, thin or open" };
             note.push_str(&format!("Unproven for {what}: only single compact bodies were checked"));
@@ -2011,19 +2150,47 @@ impl Study {
                 CHECKED_RE.end()
             ));
         }
-        if self.heated {
-            note.push_str(&format!(
-                ". The heat is solved on coarser cells of {} mm, {:.1} across that section",
-                short(1e3 * self.cell),
-                thin / self.cell
-            ));
-        }
         note
+    }
+
+    /// How far the temperatures of heated bodies measured elsewhere stood off on such a grid, or
+    /// that nothing like this one was compared.
+    fn cooling_note(&self, les: bool, reynolds: f64) -> String {
+        let (cells, thin) = self.fewest_cells();
+        let few = cells < THIN_CELLS;
+        let thinnest;
+        let said = if few || !self.stand.is_compact() || cells < CHECKED_CELLS {
+            let mut note = "unproven for this shape or grid. Only single compact bodies with 28 cells across or more were checked".to_string();
+            if few {
+                let part = self.stand.parts.iter().enumerate().find(|(i, p)| p.thin / self.nest.part_spacing(*i) <= cells);
+                let name = part
+                    .and_then(|(_, p)| self.names.get(p.body).cloned().flatten())
+                    .map_or_else(|| "the body".to_string(), |n| format!("body '{n}'"));
+                // A third more cells show whether the temperature still moves.
+                let more = (4.0 * cells / 3.0).ceil();
+                let advice = self.advice(thin / more * CELLS_PER_CELL, more);
+                note.push_str(&format!(
+                    ", and {name} has {cells:.1} across its thinnest section ({} mm). {advice}; a finer run shows how far the temperature still moves",
+                    short(1e3 * thin)
+                ));
+            }
+            thinnest = note;
+            thinnest.as_str()
+        } else if !les && COOLED_SLOW_RE.contains(&reynolds) {
+            if reynolds > COOLED_COARSE_RE { COOLED_COARSE_NOTE } else { COOLED_NOTE }
+        } else if COOLED_FAST_RE.contains(&reynolds) && les {
+            COOLED_FAST_NOTE
+        } else if reynolds > COOLED_COARSE_RE {
+            COOLED_HOT_NOTE
+        } else {
+            "unproven at this speed on such a grid. Heated spheres were checked at Reynolds numbers of 20 to 7050"
+        };
+        format!("Cooling accuracy: {said}. Heat lost by radiation is not counted")
     }
 
     /// Steps of the coarsest level per window of the steady rule.
     fn window_steps(&self) -> u64 {
-        (WINDOW * self.turn(self.stand.stay())).ceil().max(1.0) as u64
+        (WINDOW * self.pace(self.stand.stay())).ceil().max(1.0) as u64
     }
 
     /// The stream's lattice speed, and τ − ½ on the finest level.
@@ -2031,6 +2198,31 @@ impl Study {
         let cell_re = self.air.velocity * self.nest.finest / self.air.viscosity;
         let speed = stream_speed(cell_re);
         (speed, 3.0 * speed / cell_re)
+    }
+
+    /// The steps in which the air is brought up to its speed.
+    fn ramp_steps(&self) -> f64 {
+        (START * self.pace(self.stand.size)).ceil().max(1.0)
+    }
+
+    /// The steps in which a flow around `length` answers to a change: the stream passes it, or,
+    /// sooner in creeping flow, its momentum spreads that far (`L² / ν`).
+    fn pace(&self, length: f64) -> f64 {
+        self.turn(length) * (self.air.velocity * length / self.air.viscosity).min(1.0)
+    }
+
+    /// What a run of `steps` is told that ended before the air had its speed.
+    fn slow_start_note(&self, steps: u64) -> Option<String> {
+        let ramp = self.ramp_steps();
+        let t = steps as f64 / ramp;
+        (t < 1.0).then(|| {
+            let circle = 2.0 * std::f64::consts::PI;
+            format!(
+                "The run ended while the air was still being brought up to speed: it had reached {:.0} % of the speed the study asks for. The drag and any temperatures are not those of the study. Raise the step limit to {:.0} or more",
+                100.0 * (t - (circle * t).sin() / circle),
+                1e3 * ((ramp + 4.0 * self.window_steps() as f64) / 1e3).ceil()
+            )
+        })
     }
 
     /// The steps in which the stream passes `length`.
@@ -2067,28 +2259,47 @@ const CHECKED_CELLS: f64 = 28.0;
 const CHECKED_RE: std::ops::RangeInclusive<f64> = 20.0..=1000.0;
 const CHECKED_NOTE: &str =
     "Spheres, a cube and a cylinder at Reynolds numbers of 20 to 1000 read within about 5 % of published values on such a grid";
+/// The same for the temperatures ("Cooling in the wind tunnel" there), and the faster flows whose
+/// eddies are modelled.
+const COOLED_NOTE: &str =
+    "on such a grid, heated spheres at Reynolds numbers of 20 to 500 and a cube at 80 and 160 lost heat within 5 % of published values";
+/// Above this the wake sheds and spheres lose less heat than measured, on finer cells too (a
+/// quarter smaller, the one at 885 lost 3 % more).
+const COOLED_COARSE_RE: f64 = 500.0;
+const COOLED_COARSE_NOTE: &str = "heated spheres at Reynolds numbers of 885 and 1200 lost 6 to 11 % less heat than published values, so the real part may run cooler: about 10 % less warm above the air";
+const COOLED_SLOW_RE: std::ops::RangeInclusive<f64> = 20.0..=1300.0;
+const COOLED_FAST_RE: std::ops::RangeInclusive<f64> = 1300.0..=7100.0;
+const COOLED_FAST_NOTE: &str = "a rough estimate, and probably too hot. Heated spheres at Reynolds numbers of 1760 to 7050 lost 9 to 22 % less heat than published values, the fastest the least, so their rise in temperature came out up to 28 % too high. A cube lost about 40 % less heat than a formula for turbulent air gives. Use the result to compare designs, not to prove a temperature";
+/// Faster still, or on a grid that was not checked at the speed.
+const COOLED_HOT_NOTE: &str = "unproven at this speed on such a grid, and probably too hot. Heated spheres at Reynolds numbers of 885 to 7050 lost 6 to 22 % less heat than published values, the fastest the least";
 /// The fewest cells across a gap that carry air through it at all well.
 const GAP_CELLS: f64 = 3.0;
 
 /// Blow the study's air past the `obstacles` until the drag and the flow settle; the result is
 /// the settled flow's mean on the `report` grid, and through its faces. `solid` marks its cells
 /// inside the bodies.
-pub(super) fn solve(study: &Study, obstacles: &[Obstacle], report: &Grid, solid: &[bool]) -> Result<(FluidResult, OpenFaces), WorkerError> {
+pub(super) fn solve(
+    study: &Study,
+    obstacles: &[Obstacle],
+    report: &Grid,
+    solid: &[bool],
+    heated: Option<&Heated<'_>>,
+) -> Result<(FluidResult, Option<Heating>), WorkerError> {
     let Study { nest, stand, air, .. } = study;
     let h = nest.finest;
     let (speed, excess) = study.speed();
-    let (mut tunnel, walls) = Tunnel::new(nest, obstacles, stand.axis, stand.up, excess, air.smagorinsky)?;
+    let calm = 2.0 * std::f64::consts::PI / 3f64.sqrt() * SHEDDING / study.pace(stand.size);
+    let (mut tunnel, walls) = Tunnel::new(nest, obstacles, stand.axis, stand.up, excess, air.smagorinsky, calm)?;
     let coarse = nest.spacing(0);
     let time_step = speed * coarse / air.velocity;
     let sign = if stand.up { 1.0 } else { -1.0 };
-    let turn = study.turn(stand.size);
-    let ramp = (START * turn).ceil().max(1.0);
+    let ramp = study.ramp_steps();
     let window = study.window_steps();
-    let settle = (SETTLE * study.turn(stand.stay())).ceil() as u64;
+    let settle = (SETTLE * study.pace(stand.stay())).ceil() as u64;
     let total = u64::from(air.max_steps);
     // The air's speed after a step: smoothly up to the stream's (the integral of 1 − cos), with a
     // passing side gust.
-    let gust = GUST_TIME * turn;
+    let gust = GUST_TIME * study.pace(stand.size);
     let air_at = |step: u64| {
         let t = (step as f64 / ramp).min(1.0);
         let circle = 2.0 * std::f64::consts::PI;
@@ -2099,6 +2310,16 @@ pub(super) fn solve(study: &Study, obstacles: &[Obstacle], report: &Grid, solid:
             u[(stand.axis + 1 + k) % 3] = share * side;
         }
         u
+    };
+
+    // Metres per second per lattice unit; what τ is above the air's own as the eddies' diffusivity.
+    let to_speed = air.velocity / speed;
+    let to_spread = to_speed / 3.0 / super::heat::TURBULENT_PRANDTL;
+    // The mean flow over the last windows, zone by zone.
+    let recent = |tunnel: &Tunnel, last: &VecDeque<Field>| {
+        let mut mean = Field::default();
+        last.iter().for_each(|f| mean.add(f));
+        tunnel.mean_flow(&mean, to_speed, |l| to_spread * nest.spacing(l))
     };
 
     progress::stage("Fluid steps", Some(total as f64), "");
@@ -2115,6 +2336,14 @@ pub(super) fn solve(study: &Study, obstacles: &[Obstacle], report: &Grid, solid:
     let mut end = End::Limit;
     let mut wander: Option<Drift> = None;
     let mut step = 0u64;
+    let mut march: Option<March> = None;
+    let (mut warm_from, mut warmed_by) = (0u64, 0u64);
+    // The temperatures since the march began, but for its first window.
+    let mut since = Warmth::default();
+    // Without a source everything is as warm as the air that comes in.
+    let marched = heated.filter(|h| h.bodies.iter().any(|b| b.power_w > 0.0));
+    // The heated bodies' mean temperature rise in every window.
+    let mut warm: Vec<f64> = Vec::new();
     while step < total {
         if step.is_multiple_of(16) {
             progress::check().map_err(WorkerError::Model)?;
@@ -2128,14 +2357,29 @@ pub(super) fn solve(study: &Study, obstacles: &[Obstacle], report: &Grid, solid:
             tunnel.zones.iter_mut().for_each(Level::sample);
             sampled += 1.0;
         }
+        if let Some(heat) = &mut march {
+            heat.step(&mut |z, out| {
+                if let (Some(level), Some(l)) = (tunnel.zones.get(z), tunnel.depth.get(z)) {
+                    level.read(to_speed, to_spread * nest.spacing(*l), out);
+                }
+            })?;
+        }
         if !step.is_multiple_of(window) && step != total {
             continue;
         }
-        let field = tunnel.take_field(std::mem::take(&mut sampled));
+        let mut field = tunnel.take_field(std::mem::take(&mut sampled));
         let force = now.total();
         let peak = field.peak();
         let mut changes = windows.last().zip(last.back()).map(|(w, f)| [tunnel.field_change(&field, f, speed), change(force, w.total())]);
         windows.push(std::mem::replace(&mut now, Push::new(obstacles.len())));
+        if let Some(heat) = &mut march {
+            let warmth = heat.take();
+            if step > warm_from + window && step <= warmed_by {
+                since.add(&warmth);
+            }
+            field.warmth = Some(warmth);
+            warm.push(heat.warmth());
+        }
         steady_windows = 1;
         if let (Some([_, drag]), Some((late, early))) = (&mut changes, last_blocks(&windows, RING_WINDOWS)) {
             let ring = change(late, early);
@@ -2150,7 +2394,7 @@ pub(super) fn solve(study: &Study, obstacles: &[Obstacle], report: &Grid, solid:
             end = End::Diverged;
         } else if calm >= 2 {
             end = End::Steady;
-        } else if step > settle {
+        } else if step > settle && (marched.is_none() || (march.is_some() && step > warmed_by)) {
             // An unsteady one: the means over two long blocks of windows agree.
             if counted.is_multiple_of(BLOCK_WINDOWS) {
                 if blocks.len() >= KEPT_BLOCKS {
@@ -2164,6 +2408,12 @@ pub(super) fn solve(study: &Study, obstacles: &[Obstacle], report: &Grid, solid:
             counted += 1;
             if counted >= 2 * BLOCK_WINDOWS {
                 wander = last_blocks(&windows, BLOCK_WINDOWS).map(|(late, early)| drift(late, early, stand.axis));
+                if let Some((late, early)) = warm.len().checked_sub(2 * BLOCK_WINDOWS).and_then(|n| warm.get(n..)).map(|w| w.split_at(BLOCK_WINDOWS))
+                {
+                    let [late, early] = [late, early].map(|w| w.iter().sum::<f64>());
+                    let heat = Drift { part: "temperature", change: (early / late - 1.0).abs(), tolerance: WARMTH_TOLERANCE };
+                    wander = wander.filter(|d| d.change / d.tolerance > heat.change / heat.tolerance).or(Some(heat));
+                }
                 if wander.is_some_and(|d| d.change < d.tolerance) {
                     end = End::Unsteady;
                 }
@@ -2181,6 +2431,25 @@ pub(super) fn solve(study: &Study, obstacles: &[Obstacle], report: &Grid, solid:
         last.push_back(field);
         if end != End::Limit {
             break;
+        }
+        // A wake that has not come to rest by now may never: its eddies carry the heat, which
+        // needs the rest of the time to settle.
+        let restless = step > settle || changes.is_none_or(|c| c.iter().any(|v| *v > RESTLESS * air.tolerance));
+        let ahead = step <= warmed_by && (step - warm_from).is_multiple_of(WARMING_WINDOWS * window);
+        if let Some(heat) = march.as_mut().filter(|_| ahead || windows.len().is_multiple_of(BLOCK_WINDOWS)) {
+            heat.balance(&recent(&tunnel, &last), ahead.then_some(&since))?;
+            if ahead {
+                since = Warmth::default();
+            }
+        }
+        if let Some(heated) =
+            marched.filter(|_| march.is_none() && step as f64 > ramp && step as f64 >= WARM * settle as f64 && restless && step < total)
+        {
+            let heat = Heat::new(tunnel.space(study), obstacles, heated.bodies, heated.air, None)?;
+            let mut heat = March::new(heat, obstacles, time_step)?;
+            heat.balance(&recent(&tunnel, &last), None)?;
+            march = Some(heat);
+            (warm_from, warmed_by) = (step, step + 2 * WARMING_WINDOWS * window);
         }
     }
     progress::count(step as f64);
@@ -2204,8 +2473,7 @@ pub(super) fn solve(study: &Study, obstacles: &[Obstacle], report: &Grid, solid:
     };
 
     let time = step as f64 * time_step;
-    // Pascals and metres per second per lattice unit.
-    let to_speed = air.velocity / speed;
+    // Pascals per lattice unit.
     let to_force = air.density * to_speed * to_speed * h * h;
     let steps = mean.steps.max(1.0);
     let forces: Vec<ForceHistory> = obstacles
@@ -2219,12 +2487,12 @@ pub(super) fn solve(study: &Study, obstacles: &[Obstacle], report: &Grid, solid:
         .collect();
     let flow = Flow { tunnel: &tunnel, nest, mean: &field, to_speed };
     let (velocity, pressure) = flow.on_cells(report, solid, air);
-    let faces = flow.through_faces(report);
     let mut warnings = Vec::new();
     if end == End::Unsteady {
         let passed = mean.steps * time_step;
         warnings.push(shedding_note(passed, passed * air.velocity / stand.size));
     }
+    warnings.extend(study.slow_start_note(step));
     if walls.halfway > 0 {
         warnings.push(format!("interpolated walls: {} of {} wall links stayed halfway", walls.halfway, walls.links));
     }
@@ -2296,7 +2564,103 @@ pub(super) fn solve(study: &Study, obstacles: &[Obstacle], report: &Grid, solid:
         solids: Vec::new(),
         surface: None,
     };
-    Ok((result, faces))
+    let heating = match heated {
+        Some(heated) => {
+            let mean = tunnel.mean_flow(&field, to_speed, |l| to_spread * nest.spacing(l));
+            Some(match (march, field.warmth.as_ref()) {
+                (Some(march), Some(warmth)) if end != End::Steady && end != End::Diverged => {
+                    let (heat, settled) = march.finish(warmth, &mean)?;
+                    Heating::Stepped(heat, settled)
+                }
+                (Some(march), _) => Heating::Still(march.give_up(), mean),
+                (None, _) => Heating::Still(Heat::new(tunnel.space(study), obstacles, heated.bodies, heated.air, None)?, mean),
+            })
+        }
+        None => None,
+    };
+    Ok((result, heating))
+}
+
+/// The bodies that conduct heat and the air that cools them.
+pub(super) struct Heated<'a> {
+    pub bodies: &'a [super::cht::ConductingBody],
+    pub air: super::heat::Air,
+}
+
+/// The heat of a study when its flow has ended.
+pub(super) enum Heating {
+    /// Stepped along with the flow: the mean temperatures.
+    Stepped(Heat, Settled),
+    /// Still to be solved in the mean flow.
+    Still(Heat, Vec<[f32; 4]>),
+}
+
+impl Heating {
+    /// The temperatures on the `report` grid, whose bodies' cells are `solid`.
+    pub(super) fn finish(&self, report: &Grid, solid: &[bool]) -> Result<super::cht::ChtOutput, WorkerError> {
+        Ok(match self {
+            Heating::Stepped(heat, settled) => heat.output(settled, report, solid),
+            Heating::Still(heat, flow) => {
+                let settled = heat.steady(flow)?;
+                heat.output(&settled, report, solid)
+            }
+        })
+    }
+}
+
+/// The heat of a restless wake is stepped along from this part of its settling time on, unless
+/// its changes from window to window are within so many tolerances: it may be about to stand still.
+const WARM: f64 = 2.0 / 3.0;
+const RESTLESS: f64 = 3.0;
+/// The windows after which, twice, the temperatures are taken on at once to about where they
+/// settle.
+const WARMING_WINDOWS: u64 = 4;
+/// What the bodies' mean temperature rise may drift from one block of windows to the next. A cube
+/// at Re 2639 watched for 247 lengths of flow warmed for the first 150, its blocks from 4.8 to 2 %
+/// apart, and swayed by up to 5 % either way about its mean of 101 K from then on. Stopped by 3 %,
+/// after 125, its mean stood 4 % short of that; 2 % took 247 lengths to be met together with the
+/// drag's own rule.
+const WARMTH_TOLERANCE: f64 = 0.03;
+
+impl Tunnel {
+    /// The velocity (m/s) in the mean `field`, zone by zone, and the eddies' diffusivity as it is
+    /// now, `to_spread` of a level times what τ is above the air's own.
+    fn mean_flow(&self, field: &Field, to_speed: f64, to_spread: impl Fn(usize) -> f64) -> Vec<[f32; 4]> {
+        let per = to_speed / field.samples.max(1.0);
+        let mut mean = Vec::with_capacity(field.sums.iter().map(Vec::len).sum());
+        for ((level, sums), l) in self.zones.iter().zip(&field.sums).zip(&self.depth) {
+            let mut now = vec![[0.0; 4]; sums.len()];
+            level.read(to_speed, to_spread(*l), &mut now);
+            mean.extend(sums.iter().zip(now).map(|(s, n)| {
+                let [u, v, w] = [s[1], s[2], s[3]].map(|v| (f64::from(v) * per) as f32);
+                [u, v, w, n[3]]
+            }));
+        }
+        mean
+    }
+
+    /// The boxes and which of their cells are solid.
+    fn space(&self, study: &Study) -> Space {
+        let nest = &study.nest;
+        let zones = self.zones.iter().enumerate().map(|(z, level)| super::octree::Zone {
+            level: self.depth.get(z).copied().unwrap_or(0),
+            walls: nest.zones.get(z).is_some_and(|z| z.walls),
+            own: level.own,
+            all: level.all,
+            covered: nest.covered(z),
+            solid: level.solid.clone(),
+        });
+        Space {
+            anchor: nest.anchor,
+            finest: nest.finest,
+            levels: nest.levels,
+            zones: zones.collect(),
+            axis: study.stand.axis,
+            up: study.stand.up,
+            speed: study.air.velocity,
+            size: study.stand.size,
+        }
+    }
 }
 
 /// Points per side of a report cell or face its mean is taken over.
@@ -2360,6 +2724,57 @@ impl Flow<'_> {
         v
     }
 
+    /// Whether the finest cells throughout the cube of side `size` about `x` are zone `z`'s own.
+    fn is_plain(&self, z: usize, x: [f64; 3], size: f64) -> bool {
+        let cells = |z: usize| {
+            let h = self.spacing(z);
+            Block {
+                lo: [0, 1, 2].map(|a| ((x[a] - 0.5 * size - self.nest.anchor[a]) / h).floor() as i64),
+                hi: [0, 1, 2].map(|a| ((x[a] + 0.5 * size - self.nest.anchor[a]) / h).ceil() as i64),
+            }
+        };
+        let within = |b: &Block, own: &Block| (0..3).all(|a| b.lo[a] >= own.lo[a] && b.hi[a] <= own.hi[a]);
+        self.tunnel.zones.get(z).is_some_and(|l| within(&cells(z), &l.own))
+            && self.tunnel.inner.get(z).into_iter().flatten().all(|f| self.tunnel.zones.get(*f).is_some_and(|l| cells(*f).apart(&l.own) >= 0))
+    }
+
+    /// Density and velocity over the cube of side `size` about `x`: the mean of the finest cells
+    /// at points spread evenly over it (air standing still in the bodies), or, where those are
+    /// coarser than it, the flow between their centres.
+    fn over_cell(&self, x: [f64; 3], size: f64) -> [f64; 4] {
+        let home = self.zone_at(x);
+        let plain = self.is_plain(home, x, size);
+        if self.spacing(home) >= AVERAGED * size {
+            return self.between(home, x);
+        }
+        let (mut v, mut air, mut points) = ([0.0; 4], 0.0, 0.0);
+        for o in 0..SPREAD * SPREAD * SPREAD {
+            let at = [o % SPREAD, (o / SPREAD) % SPREAD, o / (SPREAD * SPREAD)];
+            let y = [0, 1, 2].map(|a| x[a] + ((at[a] as f64 + 0.5) / SPREAD as f64 - 0.5) * size);
+            // Next to the edge of a level the points lie in several zones, each read in its own.
+            let z = if plain { home } else { self.zone_at(y) };
+            let h = self.spacing(z);
+            let p = [0, 1, 2].map(|a| ((y[a] - self.nest.anchor[a]) / h).floor() as i64);
+            let Some(zone) = self.tunnel.zones.get(z).filter(|l| l.all.holds(p)) else { continue };
+            points += 1.0;
+            if zone.is_solid(p) {
+                continue;
+            }
+            if let Some(s) = self.value(z, p) {
+                air += 1.0;
+                for a in 0..4 {
+                    v[a] += s[a];
+                }
+            }
+        }
+        // The density over the fluid's share, the velocity over the whole cell.
+        v[0] /= f64::max(air, 1.0);
+        for u in &mut v[1..] {
+            *u /= f64::max(points, 1.0);
+        }
+        v
+    }
+
     /// The flow on the report grid (m/s and Pa): the mean over each of its cells where the level
     /// there is as fine (air standing still in the bodies), else between the coarser cells' centres.
     fn on_cells(&self, report: &Grid, solid: &[bool], air: &Air) -> (Vec<[f32; 3]>, Vec<f32>) {
@@ -2373,68 +2788,17 @@ impl Flow<'_> {
                     continue;
                 }
                 let x = report.centre(c);
-                let z = self.zone_at(x);
-                let h = self.spacing(z);
-                let mut v = [0.0; 4];
-                if h < AVERAGED * report.spacing {
-                    // The level's cells at points spread evenly over the report's cell.
-                    let mut weight = 0.0;
-                    for o in 0..SPREAD * SPREAD * SPREAD {
-                        let at = [o % SPREAD, (o / SPREAD) % SPREAD, o / (SPREAD * SPREAD)];
-                        let p = [0, 1, 2].map(|a| {
-                            let y = x[a] + ((at[a] as f64 + 0.5) / SPREAD as f64 - 0.5) * report.spacing;
-                            ((y - self.nest.anchor[a]) / h).floor() as i64
-                        });
-                        let Some(s) = self.value(z, p) else { continue };
-                        weight += 1.0;
-                        for a in 0..4 {
-                            v[a] += s[a];
-                        }
-                    }
-                    // The density over the fluid's share, the velocity over the whole cell.
-                    v[0] /= f64::max(weight, 1.0);
-                    for u in &mut v[1..] {
-                        *u /= (SPREAD * SPREAD * SPREAD) as f64;
-                    }
-                } else {
-                    v = self.between(z, x);
-                }
+                let v = self.over_cell(x, report.spacing);
                 out.push(([1, 2, 3].map(|a| (v[a] * self.to_speed) as f32), (v[0] * to_pressure + air.outlet_pressure) as f32));
             }
             out
         });
         parts.into_iter().flatten().unzip()
     }
-
-    /// The mean velocity through every cell face of the report box's sides (m/s, up the side's
-    /// axis).
-    fn through_faces(&self, report: &Grid) -> OpenFaces {
-        let mut out = OpenFaces::default();
-        for (side, velocity) in BoxFace::ALL.into_iter().zip(&mut out.0) {
-            let axis = side.axis();
-            let [u, v] = OpenFaces::across(axis);
-            let mut x = report.origin;
-            if side.is_max() {
-                x[axis] += report.cells[axis] as f64 * report.spacing;
-            }
-            *velocity = parallel::map(report.cells[u] * report.cells[v], |i| {
-                let mut sum = 0.0;
-                for o in 0..SPREAD * SPREAD {
-                    let mut x = x;
-                    for (a, (cell, point)) in [(u, (i % report.cells[u], o % SPREAD)), (v, (i / report.cells[u], o / SPREAD))] {
-                        x[a] += (cell as f64 + (point as f64 + 0.5) / SPREAD as f64) * report.spacing;
-                    }
-                    sum += self.between(self.zone_at(x), x)[1 + axis];
-                }
-                sum / (SPREAD * SPREAD) as f64 * self.to_speed
-            });
-        }
-        out
-    }
 }
 
 /// A sphere about the origin on `2 rings²` quadrilaterals, its face an exact one.
-fn sphere(radius: f64, rings: u32) -> WireGeometry {
+pub(super) fn sphere(radius: f64, rings: u32) -> WireGeometry {
     let around = 2 * rings;
     let mut positions_m = vec![[0.0, 0.0, radius], [0.0, 0.0, -radius]];
     let mut triangles = Vec::new();
@@ -2536,7 +2900,7 @@ mod tests {
     /// One solid block of `size` with a corner at the origin.
     fn stand(size: [f64; 3], axis: usize, up: bool) -> Stand {
         let thin = size.into_iter().fold(f64::INFINITY, f64::min);
-        Stand::of_parts(vec![Part { lo: [0.0; 3], hi: size, thin, gap: f64::INFINITY }], [0.0; 3], size, axis, up)
+        Stand::of_parts(vec![Part { lo: [0.0; 3], hi: size, thin, gap: f64::INFINITY, body: 0 }], [0.0; 3], size, axis, up)
     }
 
     /// Every one of `parts` as its triangles, moved by its offset, in an air stream along +X.
@@ -2584,17 +2948,35 @@ mod tests {
         (0..6).for_each(|a| same(back.p[a][0], m.p[a][0]));
         let push = [0.001, 0.0, -0.002];
         let mut tau = [0.0];
-        collide(&mut f, Relax { tau: 0.8, subgrid: 0.0 }, push, &mut tau);
+        collide(&mut f, Relax { tau: 0.8, subgrid: 0.0, renew: 0.0 }, push, &mut tau, &mut [[0.0]; 6]);
         let after = moments(&f);
         same(after.rho[0], m.rho[0]);
         (0..3).for_each(|a| same(after.u[a][0], m.u[a][0] + push[a]));
         (0..6).for_each(|a| same(after.p[a][0], -0.25 * m.p[a][0]));
-        // The subgrid model's two forms agree: τ from the stress before the collision and from
-        // the strain rate behind it.
-        let relax = Relax { tau: 0.51, subgrid: (18.0 * 2f64.sqrt() * 0.17 * 0.17) as Real };
-        let strain = [0.01, -0.02, 0.01, 0.005, 0.0, 0.003];
-        let t = relax.tau_of_strain(strain);
-        same(relax.tau_of_stress(0.0, strain.map(|s| -(2.0 / 3.0) * t * s)), t);
+    }
+
+    /// The subgrid model's eddies grow with the strain a flow has beyond its mean one: a sudden
+    /// shear gets all of Smagorinsky's, 3 C_s² √2 |S|, and one that stands, as in a boundary
+    /// layer at rest, ends without any.
+    #[test]
+    fn a_shear_that_stands_makes_no_eddies() {
+        let relax = Relax { tau: 0.51, subgrid: (18.0 * 2f64.sqrt() * 0.17 * 0.17) as Real, renew: 0.05 };
+        let strain: [Real; 6] = [0.01, -0.02, 0.01, 0.005, 0.0, 0.003];
+        let size = (6e-4 + 2.0 * 34e-6 as Real).sqrt();
+        let full = relax.subgrid * size / 6.0;
+        let mut mean = [0.0; 6];
+        let mut tau = relax.tau + full;
+        let stress = |tau: Real| strain.map(|s| -(2.0 / 3.0) * tau * s);
+        for step in 0..400 {
+            let next = relax.tau_of_stress(0.0, stress(tau), &mut mean);
+            if step == 0 {
+                assert!((next - tau).abs() < 1e-6, "{next} {tau}");
+            }
+            assert!(next >= relax.tau && next <= tau + 1e-6, "step {step}: {next} after {tau}");
+            tau = next;
+        }
+        assert!(tau - relax.tau < 1e-3 * full, "{tau}");
+        assert!(mean.iter().zip(strain).all(|(m, s)| (m - s).abs() < 1e-4), "{mean:?}");
     }
 
     /// Every level lies inside the next with cells to spare, starts and ends on whole cells of it
@@ -2604,7 +2986,7 @@ mod tests {
     fn the_levels_nest_around_the_bodies_and_reach_open_air() {
         for (axis, up) in [(0, true), (1, false), (2, true)] {
             let s = stand([0.02; 3], axis, up);
-            let nest = Nest::plan(&s, [-0.06; 3], 0.02 / 12.0, true);
+            let nest = Nest::plan(&s, [-0.06; 3], 0.02 / 12.0, true, MOST_CELLS);
             assert!((0.02 / nest.finest - 32.0).abs() < 1e-9);
             assert_eq!(nest.zones.len(), 4);
             for (z, w) in nest.zones.windows(2).enumerate() {
@@ -2632,18 +3014,18 @@ mod tests {
     fn a_slender_bar_gets_cells_across_its_thin_side_and_air_by_its_length() {
         let s = stand([0.02, 0.2, 0.02], 0, true);
         let size = (0.2f64 * 0.02).sqrt();
-        let nest = Nest::plan(&s, [0.0; 3], size / 12.0, true);
+        let nest = Nest::plan(&s, [0.0; 3], size / 12.0, true, MOST_CELLS);
         let across = 0.02 / nest.finest;
         assert!((12.0..=16.0).contains(&across), "{across} cells");
         assert!(nest.work_per_size(&s) <= THIN_WORK);
         // Four spans of air on every side.
         assert!(nest.extent()[1] >= 9.0 * 0.2 && nest.extent()[2] >= 8.0 * 0.2, "{:?}", nest.extent());
-        let given = Nest::plan(&s, [0.0; 3], size / 12.0, false);
+        let given = Nest::plan(&s, [0.0; 3], size / 12.0, false, MOST_CELLS);
         assert!((size / given.finest - 32.0).abs() < 1e-9);
-        let huge = Nest::plan(&s, [0.0; 3], size / 400.0, false);
+        let huge = Nest::plan(&s, [0.0; 3], size / 400.0, false, MOST_CELLS);
         assert!(huge.finest > size / 400.0 / CELLS_PER_CELL && huge.cells() <= MOST_CELLS && huge.cells() > MOST_CELLS / 2, "{}", huge.cells());
         // No proportions overflow the counts of cells and work.
-        let needle = Nest::plan(&stand([1e6, 1e-6, 1e-6], 0, true), [0.0; 3], 1e-7, false);
+        let needle = Nest::plan(&stand([1e6, 1e-6, 1e-6], 0, true), [0.0; 3], 1e-7, false, MOST_CELLS);
         assert!(needle.cells() <= MOST_CELLS && needle.work() >= needle.cells());
         let endless = Block { lo: [i64::MIN / 2; 3], hi: [i64::MAX / 2; 3] };
         assert_eq!(endless.cells(), usize::MAX);
@@ -2667,8 +3049,8 @@ mod tests {
         let across = (0.02 * 0.02f64).sqrt() / two.size();
         assert!((across - 1.0).abs() < 0.02, "one ball's frontal size, not both's: {}", two.size());
         assert!((two.width / 0.02 - 1.0).abs() < 0.02, "one ball's diameter: {}", two.width);
-        let one = Nest::plan(&bodies(&[(ball.clone(), [0.0; 3])]), [0.0; 3], two.size() / 12.0, true);
-        let nest = Nest::plan(&two, [0.0; 3], two.size() / 12.0, true);
+        let one = Nest::plan(&bodies(&[(ball.clone(), [0.0; 3])]), [0.0; 3], two.size() / 12.0, true, MOST_CELLS);
+        let nest = Nest::plan(&two, [0.0; 3], two.size() / 12.0, true, MOST_CELLS);
         for p in 0..2 {
             let cells = two.parts[p].size(0) / nest.part_spacing(p);
             assert!((31.9..=64.0).contains(&cells), "{cells}");
@@ -2676,7 +3058,7 @@ mod tests {
         assert!(nest.cells() < 5 * one.cells(), "{} against {}", nest.cells(), one.cells());
         assert_eq!(nest.zones.iter().filter(|z| z.walls).count(), 2);
         let small = bodies(&[(ball.clone(), [0.0; 3]), (sphere(0.0025, 12), [0.0, 0.1, 0.0])]);
-        let mixed = Nest::plan(&small, [0.0; 3], small.size() / 12.0, true);
+        let mixed = Nest::plan(&small, [0.0; 3], small.size() / 12.0, true, MOST_CELLS);
         assert_eq!(mixed.part_levels[1], mixed.part_levels[0] + 2);
         for n in [&nest, &mixed] {
             for (z, a) in n.zones.iter().enumerate().skip(1) {
@@ -2689,7 +3071,27 @@ mod tests {
         // Side by side with little between, they share one.
         let close = bodies(&[(ball.clone(), [0.0; 3]), (ball, [0.0, 0.021, 0.0])]);
         assert!((close.width / 0.041 - 1.0).abs() < 0.02, "the pair's width: {}", close.width);
-        assert_eq!(Nest::plan(&close, [0.0; 3], close.size() / 12.0, true).zones.iter().filter(|z| z.walls).count(), 1);
+        assert_eq!(Nest::plan(&close, [0.0; 3], close.size() / 12.0, true, MOST_CELLS).zones.iter().filter(|z| z.walls).count(), 1);
+    }
+
+    /// A small part beside a large one gives way first: the large one keeps the cells it gets
+    /// alone, and the note names the small one and the cells it is left with.
+    #[test]
+    fn a_small_part_does_not_coarsen_a_large_one() {
+        let ball = sphere(0.01, 24);
+        let alone = bodies(&[(ball.clone(), [0.0; 3])]);
+        let alone = alone.parts[0].thin / Nest::plan(&alone, [0.0; 3], alone.size() / 12.0, true, MOST_CELLS).part_spacing(0);
+        for ratio in [4.0, 30.0, 100.0, 1000.0] {
+            let pair = bodies(&[(ball.clone(), [0.0; 3]), (sphere(0.01 / ratio, 24), [0.0, 0.03, 0.0])]);
+            let nest = Nest::plan(&pair, [0.0; 3], pair.size() / 12.0, true, MOST_CELLS);
+            let main = pair.parts[0].thin / nest.part_spacing(0);
+            assert!(main >= 0.999 * alone, "1:{ratio}: {main} cells across the large sphere, {alone} when it stands alone");
+            let mut told = study(pair, 0.02 / 12.0, false);
+            told.names = vec![Some("Housing".into()), Some("Pin".into())];
+            let note = told.notes(false, 300.0).into_iter().find(|n| n.starts_with("Body 'Pin' is"));
+            assert_eq!(note.is_some(), ratio > 10.0, "1:{ratio}: {note:?}");
+            assert!(note.iter().all(|n| n.contains("where 16 are needed") && n.contains("study it by itself")), "{note:?}");
+        }
     }
 
     /// Sections and gaps come from the bodies' own surfaces: a frame's bars and not its box, a
@@ -2751,7 +3153,7 @@ mod tests {
         let two = bodies(&[(ball.clone(), [0.0; 3]), (ball, [0.0, 0.2, 0.2])]);
         let far = study(two, 0.02 / 12.0, false).accuracy_note(false, 550.0);
         assert!(far.contains("Unproven for several bodies apart: only single compact bodies were checked") && !far.contains(CHECKED_NOTE), "{far}");
-        let sparse = Part { lo: [0.0; 3], hi: [0.004, 0.1, 0.1], thin: 0.002, gap: 0.09 };
+        let sparse = Part { lo: [0.0; 3], hi: [0.004, 0.1, 0.1], thin: 0.002, gap: 0.09, body: 0 };
         let sparse = Stand::of_parts(vec![sparse], sparse.lo, sparse.hi, 0, true);
         let open = study(sparse, 0.1 / 12.0, true).accuracy_note(false, 300.0);
         assert!(open.starts_with("Drag accuracy: 0.6 cells across the thinnest section exposed to the air (2 mm)"), "{open}");
@@ -2766,6 +3168,35 @@ mod tests {
         bar.least_cell = 0.0053;
         let bar = bar.accuracy_note(false, 300.0);
         assert!(bar.contains("16 cells across it take a cell size of 3.33 mm, and the smallest this study takes is about 5.3 mm"), "{bar}");
+    }
+
+    /// The note on cooling: single compact bodies on enough cells quote the spheres checked, fast
+    /// ones as an estimate; everything else is unproven.
+    #[test]
+    fn the_cooling_note_quotes_only_what_was_checked() {
+        let cube = |cell: f64| study(stand([0.02; 3], 0, true), cell, cell != 0.02 / 12.0);
+        for (note, says) in [
+            (cube(0.02 / 12.0).cooling_note(false, 200.0), COOLED_NOTE),
+            (cube(0.02 / 12.0).cooling_note(false, 885.0), COOLED_COARSE_NOTE),
+            (cube(0.02 / 12.0).cooling_note(false, 1200.0), COOLED_COARSE_NOTE),
+            (cube(0.02 / 12.0).cooling_note(true, 2639.0), COOLED_FAST_NOTE),
+            (cube(0.02 / 12.0).cooling_note(true, 2e4), COOLED_HOT_NOTE),
+            (cube(0.02 / 12.0).cooling_note(false, 2639.0), COOLED_HOT_NOTE),
+            (cube(0.02 / 12.0).cooling_note(true, 200.0), "unproven at this speed"),
+            (cube(0.02 / 12.0).cooling_note(false, 1.0), "unproven at this speed"),
+            (cube(0.02 / 6.0).cooling_note(false, 200.0), "unproven for this shape or grid"),
+            (study(stand([0.4, 0.005, 0.005], 0, true), 0.001, false).cooling_note(false, 200.0), "unproven for this shape or grid"),
+        ] {
+            assert!(note.starts_with(&format!("Cooling accuracy: {says}")), "{note}");
+        }
+        // Few cells across a section are named, with what to do about them.
+        let mut sheet = study(stand([0.02, 0.02, 0.001], 0, true), 0.02 / 12.0, true);
+        sheet.names = vec![Some("Fin".into())];
+        let note = sheet.cooling_note(true, 2000.0);
+        assert!(
+            note.contains("and body 'Fin' has 1.6 across its thinnest section (1 mm). Use a cell size of 0.888 mm or less for 3 cells"),
+            "{note}"
+        );
     }
 
     /// A gap under three cells is reported with the size that opens it, which does; a cell size
@@ -2813,6 +3244,21 @@ mod tests {
         near(steps([0.4, 0.005, 0.005]), 2.5 * 0.1);
     }
 
+    /// However slow the air, it reaches its speed well within the default step limit: a creeping
+    /// flow's start is timed by its viscosity, not by the time the air takes to pass.
+    #[test]
+    fn slow_air_reaches_its_speed_within_the_default_steps() {
+        for reynolds in [1e-3, 0.05, 0.19, 1.0, 20.0] {
+            let mut s = study(stand([0.02; 3], 0, true), 0.02 / 12.0, false);
+            s.air.velocity = reynolds * s.air.viscosity / 0.02;
+            let ramp = s.ramp_steps();
+            assert!(ramp <= 4000.0, "Re {reynolds}: {ramp} steps to reach full speed");
+            assert_eq!(s.slow_start_note(ramp as u64), None);
+            let early = s.slow_start_note(ramp as u64 / 2).unwrap();
+            assert!(early.contains("it had reached 50 % of the speed") && early.contains("Raise the step limit to"), "{early}");
+        }
+    }
+
     /// An unsteady wake settles on its drag and its side force, each by its own tolerance.
     #[test]
     fn a_wake_settles_on_its_drag_and_its_side_force() {
@@ -2826,7 +3272,7 @@ mod tests {
     /// shedding wake's blocks; the warning says over how long.
     #[test]
     fn forces_and_flow_are_means_over_the_same_windows() {
-        let field = |v: f32| Field { sums: vec![vec![[v; 4]]], samples: 1.0, windows: 1 };
+        let field = |v: f32| Field { sums: vec![vec![[v; 4]]], samples: 1.0, windows: 1, warmth: None };
         let push = |v: f64| Push { forces: vec![[2.0 * v, 0.0, 0.0]], steps: 2.0 };
         let windows: Vec<Push> = (0..30).map(|k| push(f64::from(k))).collect();
         let last: VecDeque<Field> = [27.0, 28.0, 29.0].map(field).into();
@@ -2867,7 +3313,7 @@ mod tests {
             part_levels: Vec::new(),
         };
         for smagorinsky in [0.0, 0.17] {
-            let (mut t, _) = Tunnel::new(&nest, &[], 0, true, 0.05, smagorinsky).unwrap();
+            let (mut t, _) = Tunnel::new(&nest, &[], 0, true, 0.05, smagorinsky, 0.01).unwrap();
             for step in 0..60 {
                 let speed = |s: u32| 0.04 * (f64::from(s) / 20.0).min(1.0);
                 let stream = speed(step + 1) as Real;
@@ -2903,13 +3349,62 @@ mod tests {
         )
     }
 
+    /// The rule for a link's far half is exact in a population that varies evenly along it, joins
+    /// the halfway rule at its middle, and takes no more off than it may.
+    #[test]
+    fn the_far_half_of_a_link_is_interpolated_with_small_weights() {
+        for share in [0.5, 0.55, 0.61, 0.62, 0.8, 1.0] {
+            let weights = [far_half(share, 1.0, 0.0, 0.0), far_half(share, 0.0, 1.0, 0.0), far_half(share, 0.0, 0.0, 1.0)];
+            assert!((weights.iter().sum::<f64>() - 1.0).abs() < 1e-12, "{share}: {weights:?}");
+            assert!(weights[0] > 0.0 && weights[1] >= 0.0 && weights[2] <= 0.0 && weights[2] >= -FAR_WEIGHT - 1e-12, "{share}: {weights:?}");
+            // Along the path into the wall and back the three leave from 0, 2 share and
+            // 2 share + 1 cells on, and what arrives set out a cell before the second.
+            let line = |x: f64| 3.0 - 0.7 * x;
+            let got = far_half(share, line(0.0), line(2.0 * share), line(2.0 * share + 1.0));
+            assert!((got - line(2.0 * share - 1.0)).abs() < 1e-12, "{share}: {got}");
+        }
+        assert!((far_half(0.5, 1.0, 5.0, 7.0) - 1.0).abs() < 1e-12);
+    }
+
+    /// Air of little viscosity along a wall that rows of cells touch by one slanted link each, near
+    /// that link's far end, stays smooth: a square bar turned by 45°, 0.9 to 0.95 of a link from
+    /// the last cells. (With the quadratic rule there the speed ran away within 400 steps, also on
+    /// a sphere at Re 885 whose display triangles put it a little off the cells' symmetry.)
+    #[test]
+    fn a_slanted_wall_in_thin_air_makes_no_noise() {
+        let half = 9.1;
+        let g = block(28.0, 1.0, 1.0);
+        let (lo, hi) = g.positions_m.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])));
+        let turned = |p: &[f64; 3]| {
+            let [y, z] = [p[1], p[2]].map(|v| half * ((v - lo) / (hi - lo) - 0.5));
+            [p[0] + 0.0103, 0.018 + 1e-3 * (y - z), 0.018 + 1e-3 * (y + z)]
+        };
+        let points: Vec<[f64; 3]> = g.positions_m.iter().map(turned).collect();
+        let surface = BoundarySurface::new(&points, &g.triangles, &g.tri_face, &fieldcraft_mesh::surface::SurfaceOptions::default()).unwrap();
+        let bar = Obstacle { body: "bar".into(), exact: vec![None; 6], surface, faces: Vec::new() };
+        let zones = vec![Zone { own: Block { lo: [0; 3], hi: [48, 36, 36] }, level: 0, parent: 0, walls: true }];
+        let nest = Nest { anchor: [0.0; 3], finest: 0.001, levels: 1, zones, part_levels: vec![0] };
+        let (mut t, _) = Tunnel::new(&nest, &[bar], 0, true, 0.0043, 0.0, 0.0).unwrap();
+        assert!(t.zones[0].links.iter().any(|l| l.q > 6 && l.share > 0.9));
+        let speed = |s: u32| 0.04 * (f64::from(s) / 200.0).min(1.0);
+        for step in 0..500 {
+            t.step([speed(step + 1) as Real, 0.0, 0.0], [(speed(step + 1) - speed(step)) as Real, 0.0, 0.0]);
+        }
+        let mut now = vec![[0.0; 4]; t.zones[0].sums.len()];
+        t.zones[0].read(1.0 / 0.04, 0.0, &mut now);
+        // Squeezed between the bar and the tunnel, air goes up to 1.7 times as fast.
+        let fastest =
+            now.iter().map(|v| v[..3].iter().map(|u| f64::from(*u).powi(2)).sum::<f64>().sqrt()).fold(0.0, |m, v| if v <= m { m } else { v });
+        assert!(fastest > 1.2 && fastest < 1.9, "{fastest}");
+    }
+
     /// Where bodies overlap, a wall lies on the outermost of their surfaces, whichever body comes
     /// first; a cancelled study stops while its walls are laid.
     #[test]
     fn overlapping_bodies_put_the_wall_on_the_outer_surface() {
         let (nest, mut bodies) = overlapping();
         let shares = |bodies: &[Obstacle]| {
-            let (t, _) = Tunnel::new(&nest, bodies, 0, true, 0.05, 0.0).unwrap();
+            let (t, _) = Tunnel::new(&nest, bodies, 0, true, 0.05, 0.0, 0.0).unwrap();
             let mut all: Vec<f32> = t.zones[1].links.iter().filter(|l| usize::from(l.q) <= 6).map(|l| l.share).collect();
             all.sort_unstable_by(f32::total_cmp);
             all
@@ -2922,15 +3417,50 @@ mod tests {
         assert!(first.iter().all(|s| (s - 0.8).abs() < 1e-3 || (s - 0.2).abs() < 1e-3), "{first:?}");
         let cancel = progress::Progress::new();
         cancel.cancel();
-        let out = progress::scoped(Some(cancel), || Tunnel::new(&nest, &bodies, 0, true, 0.05, 0.0).map(|_| ()));
+        let out = progress::scoped(Some(cancel), || Tunnel::new(&nest, &bodies, 0, true, 0.05, 0.0, 0.0).map(|_| ()));
         assert!(matches!(out, Err(WorkerError::Model(_))), "{out:?}");
     }
 
-    /// Results cells as fine as a level or half as fine again read it by averages or between its
-    /// centres, decided well clear of rounding, and give a uniform stream back either way, also
-    /// through their box's faces.
+    /// Results cells around a much finer zone, and across its edge, read the air there whole: the
+    /// levels' cells that a finer box covers hold nothing and are not read.
     #[test]
-    fn the_results_read_every_level_and_the_faces_alike() {
+    fn the_results_keep_the_air_around_much_finer_zones() {
+        let zones = vec![
+            Zone { own: Block { lo: [-8; 3], hi: [8; 3] }, level: 0, parent: 0, walls: false },
+            Zone { own: Block { lo: [-10; 3], hi: [10; 3] }, level: 1, parent: 0, walls: false },
+            Zone { own: Block { lo: [-12; 3], hi: [12; 3] }, level: 2, parent: 1, walls: false },
+            Zone { own: Block { lo: [-14; 3], hi: [14; 3] }, level: 3, parent: 2, walls: false },
+        ];
+        let nest = Nest { anchor: [0.0; 3], finest: 0.125, levels: 4, zones, part_levels: Vec::new() };
+        let (mut tunnel, _) = Tunnel::new(&nest, &[], 0, true, 0.05, 0.0, 0.0).unwrap();
+        for _ in 0..3 {
+            tunnel.step([0.04, 0.0, 0.0], [0.0; 3]);
+        }
+        // What a run leaves in the sums: the stream, and nothing in the cells it never steps.
+        for (z, level) in tunnel.zones.iter_mut().enumerate() {
+            let covered: Vec<Block> = nest.covered(z).iter().map(|b| b.grown(-1)).collect();
+            for c in 0..level.sums.len() {
+                let p = level.place(c);
+                level.sums[c] = if covered.iter().any(|b| b.holds(p)) { [0.0; 4] } else { [0.3, 0.04, -0.02, 0.01] };
+            }
+        }
+        let mean = tunnel.take_field(1.0);
+        let flow = Flow { tunnel: &tunnel, nest: &nest, mean: &mean, to_speed: 10.0 };
+        let air = Air { velocity: 0.4, viscosity: 1.0, density: 3.0, outlet_pressure: 0.0, max_steps: 1, smagorinsky: 0.0, tolerance: 1.0 };
+        for spacing in [0.45, 0.6, 1.0, 1.3] {
+            for start in [-7.0, -6.9, -6.7, -6.6] {
+                let report = Grid { origin: [start; 3], spacing, cells: [(13.0 / spacing) as usize; 3] };
+                let (velocity, _) = flow.on_cells(&report, &vec![false; report.len()], &air);
+                let least = velocity.iter().map(|v| f64::from(v[0])).fold(f64::INFINITY, f64::min);
+                assert!((least / 0.4 - 1.0).abs() < 1e-4, "cells of {spacing}: the slowest reads {:.0} % of the stream", 100.0 * least / 0.4);
+            }
+        }
+    }
+
+    /// Results cells as fine as a level or half as fine again read it by averages or between its
+    /// centres, decided well clear of rounding, and give a uniform stream back either way.
+    #[test]
+    fn the_results_read_every_level_alike() {
         for ratio in [0.75, 1.5, 3.0] {
             assert!((ratio / AVERAGED - 1.0f64).abs() > 0.2);
         }
@@ -2939,7 +3469,7 @@ mod tests {
             Zone { own: Block { lo: [-6; 3], hi: [6; 3] }, level: 1, parent: 0, walls: false },
         ];
         let nest = Nest { anchor: [0.0; 3], finest: 1.0, levels: 2, zones, part_levels: Vec::new() };
-        let (mut tunnel, _) = Tunnel::new(&nest, &[], 0, true, 0.05, 0.0).unwrap();
+        let (mut tunnel, _) = Tunnel::new(&nest, &[], 0, true, 0.05, 0.0, 0.0).unwrap();
         for level in &mut tunnel.zones {
             level.sums.fill([0.3, 0.04, -0.02, 0.01]);
         }
@@ -2954,10 +3484,6 @@ mod tests {
                 (0..3).for_each(|a| same(f64::from(v[a]), [0.4, -0.2, 0.1][a]));
             }
             pressure.into_iter().for_each(|p| same(f64::from(p), 30.0));
-            for (side, v) in BoxFace::ALL.into_iter().zip(flow.through_faces(&report).0) {
-                assert_eq!(v.len(), report.cells[0] * report.cells[0]);
-                v.into_iter().for_each(|v| same(v, [0.4, -0.2, 0.1][side.axis()]));
-            }
         }
     }
 }

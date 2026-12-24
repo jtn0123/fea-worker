@@ -7,9 +7,10 @@
 //! - **External flow** (`WireFlowMode::External`): a wind tunnel around the bodies, every body an
 //!   obstacle. It has its own solver on nested grids ([`tunnel`]), fine at the bodies and reaching
 //!   far enough to stand for open air. The study's cell size (`cell_size_m`) is not that solver's:
-//!   it is the size of the one uniform grid the results are given on and the heat is solved on,
-//!   and the solver's own cells at the bodies are 8/3 times finer (32 across a compact body that
-//!   an automatic size gives 12, and an automatic size may give thin sections finer ones still).
+//!   it is the size of the one uniform grid the results are given on, and the solver's own cells
+//!   at the bodies, on which the heat is solved too, are 8/3 times finer (32 across a compact
+//!   body that an automatic size gives 12, and an automatic size may give thin sections finer
+//!   ones still).
 //!   The results' box reaches 3 D upstream, 3 D downstream and 2 D to every side of the bodies,
 //!   snapped to whole cells; D is the frontal size of the largest body, or of the largest group
 //!   standing close together (the square root of the area their bounding box shows the flow).
@@ -53,17 +54,19 @@
 //! cancels the start-up pressure wave's fundamental), so no start-up wave rings through the box
 //! and the air's density stays within 2 % of its rest value while it is set moving.
 //!
-//! Heat (CHT) is solved by a monolithic cell-centered finite-volume advection–diffusion solver
-//! ([`cht::solve_cht`]) coupled to the isothermal LBM velocity field:
+//! Heat (CHT) never changes the flow, which is solved at one temperature with the air's real
+//! conductivity. In a wind tunnel it is solved on the tunnel's own cells, halved again next to the
+//! walls where the film of warm air is thin ([`heat`]): once, in the mean flow, when that stands
+//! still, and stepped along with the flow in a wake that sheds, whose eddies carry heat no mean
+//! flow knows of.
+//!
+//! In internal flow a monolithic cell-centered finite-volume advection–diffusion solver
+//! ([`cht::solve_cht`]) takes the velocity on the flow's cells:
 //! - The LBM flow solve always runs isothermally (no artificial thermal diffusivity boost and no
 //!   solid heat-capacity scaling).
 //! - Steady (or second-half time-averaged, for LES) cell-centered fluid velocities are projected
 //!   onto staggered MAC faces via a D-ILU(0)-preconditioned CG Poisson solve so every fluid cell
 //!   satisfies discrete mass conservation `Σ F_f = 0` to `< 1e-10`.
-//!   Out of a wind tunnel the projection takes the tunnel's own flow through every side of the
-//!   results' box, not closed sides and an even inlet; what those faces together let in more than
-//!   out leaves evenly through the outlet. Air that comes in through a side is at the inlet's
-//!   temperature.
 //! - Solid and fluid energy equations are assembled monolithically over `fluid ∪ conducting_solid`
 //!   using real fluid conductivity `k_f` (plus Smagorinsky eddy conductivity `k_t` when LES is
 //!   active), harmonic-mean face conductances across solid–fluid interfaces, and the Patankar
@@ -115,6 +118,9 @@
 #![forbid(unsafe_code)]
 
 mod cht;
+mod heat;
+mod multigrid;
+mod octree;
 mod tunnel;
 
 pub use tunnel::drag_accuracy_oracle;
@@ -1783,16 +1789,21 @@ struct Built {
     body_cell: Vec<i32>,
 }
 
-/// Extract the steady (or second-half time-averaged, when `averaged == true`) cell-centered
-/// velocity field from a converged or stopped LBM result.
-fn extract_steady_velocity(result: &FluidResult, averaged: bool) -> Result<Vec<[f64; 3]>, WorkerError> {
-    let last = result.frames.last().ok_or_else(|| WorkerError::Internal("the flow solve wrote no frame".into()))?;
-    let reason = result.steady.as_ref().map(|s| s.reason);
-    if reason == Some(StopReason::Diverged) || last.velocity.iter().any(|v| !v.iter().all(|x| x.is_finite())) {
+/// That a flow which ended for `reason` with the velocities `velocity` is one: asked before any
+/// heat is solved in it.
+fn check_flow(reason: Option<StopReason>, velocity: &[[f32; 3]]) -> Result<(), WorkerError> {
+    if reason == Some(StopReason::Diverged) || velocity.iter().flatten().any(|v| !v.is_finite()) {
         return Err(WorkerError::NotConverged {
             message: "the flow diverged before it became steady. Give a smaller cell size or a slower inlet velocity.".into(),
         });
     }
+    Ok(())
+}
+
+/// Extract the steady (or second-half time-averaged, when `averaged == true`) cell-centered
+/// velocity field from a converged or stopped LBM result.
+fn extract_steady_velocity(result: &FluidResult, averaged: bool) -> Result<Vec<[f64; 3]>, WorkerError> {
+    let last = result.frames.last().ok_or_else(|| WorkerError::Internal("the flow solve wrote no frame".into()))?;
     let n = result.grid.len();
     if averaged {
         let late: Vec<&fieldcraft_lbm::Frame> = result.frames.iter().filter(|f| f.time >= 0.5 * last.time).collect();
@@ -1894,6 +1905,9 @@ fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOu
     };
     let (plan, length) = fit_grid(&p, lo, hi, &bodies, &named, stand.as_ref())?;
     let mut tunnel = stand.map(|stand| tunnel::Study::new(&p, &plan, stand));
+    if let Some(study) = tunnel.as_mut() {
+        study.names = bodies.iter().map(|b| b.id.clone()).collect();
+    }
     let lattice = choose_lattice(&p, tunnel.as_ref().map_or(plan.spacing, |t| t.nest.wall_spacing()), &mut warnings)?;
     if let Some(study) = tunnel.as_mut().filter(|_| lattice.les) {
         study.air.smagorinsky = SMAGORINSKY;
@@ -1916,14 +1930,22 @@ fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOu
     } else {
         FLOW_PROGRESS_LO
     };
-    let (result, open) = crate::progress::Relay::new(WireStage::Solving, "Solving the flow (lattice Boltzmann)", flow_lo, flow_hi)
+    let (result, heating) = crate::progress::Relay::new(WireStage::Solving, "Solving the flow (lattice Boltzmann)", flow_lo, flow_hi)
         .label(&flow_label)
         .run(progress, || {
             crate::with_job_threads(job, || match &tunnel {
                 Some(study) => {
                     let solid: Vec<bool> = built.body_cell.iter().map(|b| *b >= 0).collect();
-                    let (result, open) = tunnel::solve(study, &built.obstacles, &plan.grid(), &solid)?;
-                    Ok::<_, WorkerError>((result, Some(open)))
+                    let air = heat::Air {
+                        density: p.density,
+                        viscosity: p.viscosity,
+                        conductivity: p.conductivity,
+                        specific_heat: p.specific_heat,
+                        inlet: p.inlet_temp_c,
+                    };
+                    let heated = tunnel::Heated { bodies: &built.conducting_bodies, air };
+                    let (result, heating) = tunnel::solve(study, &built.obstacles, &plan.grid(), &solid, p.thermal.then_some(&heated))?;
+                    Ok::<_, WorkerError>((result, heating))
                 }
                 None => Ok((solve_fluid(&built.model, Some(STEP), &built.obstacles, &Limits::default()).map_err(lbm_error)?, None)),
             })
@@ -1933,32 +1955,36 @@ fn solve_cfd_inner(job: &WireJob, progress: ProgressSink<'_>) -> Result<(SolveOu
         built.window_steps = (report.window / result.stats.time_step).round() as u64;
         (built.averaged, built.monitors) = (true, Vec::new());
     }
+    if let Some(last) = result.frames.last() {
+        check_flow(result.steady.as_ref().map(|s| s.reason), &last.velocity)?;
+    }
     let cht_out = if p.thermal {
         progress(WireStage::Solving, "Solving conjugate heat transfer (FVM)", HEAT_PROGRESS_LO);
-        let velocity = extract_steady_velocity(&result, built.averaged)?;
-        let n = result.grid.len();
-        let fluid: Vec<bool> = (0..n).map(|c| !result.solid.get(c).copied().unwrap_or(true)).collect();
-        let inlet_velocity = p.inlet_dir().map(|d| d * p.velocity * built.area_scale);
-        let input = cht::ChtInput {
-            grid: &result.grid,
-            fluid: &fluid,
-            velocity: &velocity,
-            bodies: &built.conducting_bodies,
-            inlet: p.inlet,
-            outlet: p.outlet,
-            inlet_velocity,
-            open: open.as_ref(),
-            density: p.density,
-            viscosity: p.viscosity,
-            conductivity: p.conductivity,
-            specific_heat: p.specific_heat,
-            inlet_temp_c: p.inlet_temp_c,
-            les: built.les,
-            char_length: tunnel.as_ref().map_or(built.length, |t| built.length.min(t.size())),
+        let relay = crate::progress::Relay::new(WireStage::Solving, "Solving conjugate heat transfer (FVM)", HEAT_PROGRESS_LO, SOLVE_PROGRESS_HI)
+            .label(&cht::heat_label);
+        let out = if let Some(heating) = &heating {
+            relay.run(progress, || crate::with_job_threads(job, || heating.finish(&result.grid, &result.solid)))??
+        } else {
+            let velocity = extract_steady_velocity(&result, built.averaged)?;
+            let fluid: Vec<bool> = (0..result.grid.len()).map(|c| !result.solid.get(c).copied().unwrap_or(true)).collect();
+            let input = cht::ChtInput {
+                grid: &result.grid,
+                fluid: &fluid,
+                velocity: &velocity,
+                bodies: &built.conducting_bodies,
+                inlet: p.inlet,
+                outlet: p.outlet,
+                inlet_velocity: p.inlet_dir().map(|d| d * p.velocity * built.area_scale),
+                density: p.density,
+                viscosity: p.viscosity,
+                conductivity: p.conductivity,
+                specific_heat: p.specific_heat,
+                inlet_temp_c: p.inlet_temp_c,
+                les: built.les,
+                char_length: built.length,
+            };
+            relay.run(progress, || cht::solve_cht(&input))??
         };
-        let out = crate::progress::Relay::new(WireStage::Solving, "Solving conjugate heat transfer (FVM)", HEAT_PROGRESS_LO, SOLVE_PROGRESS_HI)
-            .label(&cht::heat_label)
-            .run(progress, || cht::solve_cht(&input))??;
         warnings.extend(out.warnings.iter().cloned());
         Some(out)
     } else {
@@ -2062,10 +2088,11 @@ fn build_model(
         let mut mine = vec![false; n];
         mark_inside(&b.surface, &b.exact, &grid, &mut mine)?;
         if !mine.contains(&true) {
+            let what = b.id.as_ref().map_or_else(|| "a body".to_string(), |id| format!("body '{id}'"));
             return Err(WorkerError::invalid_hint(
-                Some("geometry"),
-                format!("a body is thinner than one cell ({:.3} mm) and would not block the flow", plan.spacing * 1e3),
-                "Give a smaller cell size.",
+                Some(b.id.as_deref().unwrap_or("geometry")),
+                format!("{what} is thinner than one cell ({:.3} mm) and would not block the flow", plan.spacing * 1e3),
+                "Give a smaller cell size, or leave a body that small out and study it by itself.",
             ));
         }
         Ok(mine)
@@ -2140,9 +2167,11 @@ fn build_model(
                         let share = if total_volume > 0.0 { b.volume.abs() / total_volume } else { 0.0 };
                         conducting_bodies.push(cht::ConductingBody {
                             name: b.id.clone(),
+                            obstacle: obstacles.len(),
                             cells: mask,
                             conductivity_w_m_k: k,
                             power_w: p.power * share,
+                            volume_m3: b.volume.abs(),
                         });
                         conducting.push(b.name.clone());
                     }
@@ -2447,10 +2476,6 @@ fn post_process(
     let frame_index = result.frames.len().checked_sub(1).ok_or_else(|| WorkerError::Internal("the flow solve wrote no frame".into()))?;
     let frame = result.frames.get(frame_index).ok_or_else(|| WorkerError::Internal("the flow solve wrote no frame".into()))?;
     let reason = result.steady.as_ref().map(|s| s.reason);
-    let hint = "Give a smaller cell size or a slower inlet velocity.";
-    if reason == Some(StopReason::Diverged) || frame.velocity.iter().any(|v| !v.iter().all(|x| x.is_finite())) {
-        return Err(WorkerError::NotConverged { message: format!("the flow diverged before it became steady. {hint}") });
-    }
     let grid = &result.grid;
     let n = grid.len();
     let fluid: Vec<bool> = (0..n).map(|c| !result.solid.get(c).copied().unwrap_or(true)).collect();
@@ -2526,8 +2551,8 @@ fn post_process(
         let solid = (0..n).filter(|c| conducting[*c]).filter_map(t).filter(|v| v.is_finite()).fold(f64::NEG_INFINITY, f64::max);
         (
             range.0.is_finite().then_some(range.0),
-            range.1.is_finite().then_some(range.1),
-            (!built.conducting.is_empty() && solid.is_finite()).then_some(solid),
+            range.1.is_finite().then_some(cht.hottest_c.map_or(range.1, |t| t.max(range.1))),
+            cht.hottest_c.or((!built.conducting.is_empty() && solid.is_finite()).then_some(solid)),
         )
     } else {
         (None, None, None)
@@ -3205,8 +3230,9 @@ pub const DUCT_MM: [f64; 3] = [100.0, 20.0, 20.0];
 pub const DUCT_VELOCITY: f64 = 0.1;
 pub const DUCT_CELL_M: f64 = 0.00125;
 /// Gate 15's step limits. The release `self-test` gives each gate room to reach its steady
-/// stop (the duct settles near 9000 steps, the cube's wake at 7000 of its coarsest level's); a
-/// debug build, where the unit tests run `self-test` unoptimized, keeps cheap limits, and its gates
+/// stop (the duct settles near 9000 steps; the cube's restless wake, whose means wander by a few per
+/// cent, met the rule before step 14,000 in one run, not by then in a second and at 24,750 in a
+/// third); a debug build, where the unit tests run `self-test` unoptimized, keeps cheap limits, and its gates
 /// check instead that the run reports it did not converge.
 pub const DUCT_STEPS: u32 = if cfg!(debug_assertions) { 3000 } else { 15_000 };
 /// Gate 15 (2): a 20 mm aluminium cube in a 2 m/s stream at 20 °C, generating 5 W.
@@ -3214,7 +3240,7 @@ pub const BLOCK_MM: f64 = 20.0;
 pub const BLOCK_VELOCITY: f64 = 2.0;
 pub const BLOCK_POWER_W: f64 = 5.0;
 pub const BLOCK_INLET_C: f64 = 20.0;
-pub const BLOCK_STEPS: u32 = if cfg!(debug_assertions) { 250 } else { 14_000 };
+pub const BLOCK_STEPS: u32 = if cfg!(debug_assertions) { 250 } else { 30_000 };
 
 /// Air at 20 °C, flowing along +X at `velocity`.
 fn air_flow(mode: WireFlowMode, velocity: f64, cell_size_m: f64, max_steps: u32, thermal: bool, power: f64) -> WireAnalysisType {
@@ -3475,7 +3501,7 @@ pub fn cfd_heated_block_oracle() -> OracleResult<Vec<Check>> {
         checks.push(Check::at_most("regression guard, not an accuracy check: drag coefficient ≤ 1.230", cd, CUBE_DRAG_BAND.1));
     }
     checks.extend([
-        Check::at_least("solid temperature rise (K) ≥ 25 (real-air forced convection, ~55 K)", solid_rise, 25.0),
+        Check::at_least("solid temperature rise (K) ≥ 25 (real-air forced convection, 94 to 101 K)", solid_rise, 25.0),
         Check::at_most("solid temperature rise (K) ≤ 120 (well below still-air ceiling)", solid_rise, 120.0_f64.min(ceiling)),
         Check::at_least("peak solid − peak temperature (K) ≥ −1e-6 (the cube is the hottest)", solid - hottest, -1e-6),
         Check::at_least("lowest temperature (°C) ≥ T_inlet − 1e-6 (M-matrix zero undershoot)", coldest, BLOCK_INLET_C - 1e-6),
@@ -3693,6 +3719,18 @@ mod tests {
             assert_eq!(covered[c], u32::from(blocked[c]), "cell {:?}", grid.coords(c));
         }
         assert!(boxes.len() < blocked.iter().filter(|b| **b).count());
+    }
+
+    #[test]
+    fn a_flow_that_blew_up_is_refused_before_its_heat() {
+        let good = [[0.1f32, 0.0, -0.2]; 3];
+        for reason in [None, Some(StopReason::Steady), Some(StopReason::MaxTime)] {
+            check_flow(reason, &good).unwrap();
+            let e = check_flow(reason, &[good[0], [0.0, f32::NAN, 0.0]]).unwrap_err();
+            assert!(e.to_string().contains("the flow diverged"), "{e}");
+        }
+        let e = check_flow(Some(StopReason::Diverged), &good).unwrap_err();
+        assert!(e.to_string().contains("Give a smaller cell size"), "{e}");
     }
 
     #[test]
@@ -5117,6 +5155,12 @@ mod tests {
         tunnel.bodies = vec![wire_body("Left", block(0.0)), wire_body("Right", block(0.0215))];
         let w = warnings(&tunnel);
         assert!(has(&w, "Unproven for several bodies apart") && has(&w, "narrowest gap between the bodies' surfaces, 1.5 mm, is 1.0 of"), "{w:?}");
+        assert!(has(&w, "Cooling accuracy: unproven for this shape or grid"), "{w:?}");
+        // A body no cell of the results lies in is refused by its name.
+        tunnel.bodies =
+            vec![wire_body("Left", block(0.0)), wire_body("Pin", translate_geometry(crate::build_box_geometry_mm(0.5, 0.5, 0.5), [0.0, 0.05, 0.0]))];
+        let refused = solve(&tunnel).err().unwrap().to_string();
+        assert!(refused.contains("body 'Pin' is thinner than one cell (4.000 mm)"), "{refused}");
         let duct = |velocity: f64| {
             let mut job = duct_job();
             set(&mut job.analysis, |p| {
