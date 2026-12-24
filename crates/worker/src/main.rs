@@ -794,9 +794,10 @@ impl FieldCraftBackend {
     }
 }
 
-/// Solver limits and the thread cap of a job.
+/// Solver limits and the thread cap of a job. Without a cap of its own, a job's factorization may
+/// take what [`factor_entries_for_memory`] allows on this computer.
 fn solver_limits(job: &WireJob) -> (Limits, usize) {
-    let mut limits = Limits::default();
+    let mut limits = Limits { max_factor_entries: factor_entries_for_memory(physical_memory_bytes()), ..Limits::default() };
     if let Some(max_dofs) = job.limits.max_dofs {
         limits.max_dofs = max_dofs;
     }
@@ -3526,6 +3527,30 @@ fn run_self_tests() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Entries a factorization may hold on a computer with `memory` bytes: a seventh of the
+/// memory, since a solve was measured to peak at 3.2 times the factor's own size (20 GB for the 6 GB
+/// factor of a thin-walled printed case at the automatic mesh), so this stays near half the
+/// computer. Never less than the solver's own limit, which is also the answer when the memory is
+/// not known.
+fn factor_entries_for_memory(memory: Option<u64>) -> usize {
+    let share = memory.map_or(0, |bytes| bytes / 7 / std::mem::size_of::<f64>() as u64);
+    usize::try_from(share).unwrap_or(usize::MAX).max(Limits::MAX_FACTOR_ENTRIES)
+}
+
+/// The computer's installed memory, where the system tells it without unsafe code. Asked once.
+fn physical_memory_bytes() -> Option<u64> {
+    static MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MEMORY.get_or_init(|| {
+        if cfg!(target_os = "macos") {
+            let out = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+            return String::from_utf8_lossy(&out.stdout).trim().parse().ok();
+        }
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let total = info.lines().find_map(|line| line.strip_prefix("MemTotal:"))?;
+        total.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)
+    })
+}
+
 /// Default thread cap: on Apple Silicon use non-Efficiency cores (P-cores / Super cores),
 /// leaving headroom when >4 cores are available so the parent CAD UI remains responsive.
 fn default_worker_threads() -> usize {
@@ -4126,6 +4151,20 @@ mod tests {
         assert!(avg.max_val > 0.0 && unavg.max_val > 0.0);
         let rel = (unavg.max_val - avg.max_val).abs() / avg.max_val;
         assert!(rel < 0.5, "unaveraged peak {} vs averaged {}", unavg.max_val, avg.max_val);
+    }
+
+    #[test]
+    fn the_factor_cap_follows_the_memory_of_the_computer() {
+        assert_eq!(factor_entries_for_memory(None), Limits::MAX_FACTOR_ENTRIES);
+        assert_eq!(factor_entries_for_memory(Some(8 << 30)), Limits::MAX_FACTOR_ENTRIES);
+        assert_eq!(factor_entries_for_memory(Some(56 << 30)), 1 << 30);
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!(physical_memory_bytes().is_some_and(|bytes| bytes > 1 << 30), "{:?}", physical_memory_bytes());
+        }
+        // A job's own cap still rules.
+        let mut job = axial_bar_job();
+        job.limits.max_factor_entries = Some(10);
+        assert_eq!(solver_limits(&job).0.max_factor_entries, 10);
     }
 
     #[test]

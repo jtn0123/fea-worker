@@ -152,6 +152,8 @@ pub struct Elements {
     pub mass: Vec<f64>,
     /// The increment at rest, before the study's scale.
     pub rest_increment: f64,
+    /// What the smallest elements were made heavier by.
+    pub added_mass: Option<AddedMass>,
 }
 
 /// `s · F⁻ᵀ · factor` for a symmetric `s` (tensor components).
@@ -295,6 +297,35 @@ impl Quadratic {
     }
 }
 
+/// Mass added to the smallest elements so that the whole mesh can take a longer time increment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AddedMass {
+    /// The elements made heavier.
+    pub elements: usize,
+    /// The added mass over the mass of the mesh without it.
+    pub share: f64,
+}
+
+/// The longest stable increment, at most `wanted`, that elements of the stable increments and masses
+/// in `elements` reach with `share` of their whole mass added: raising an element to the increment
+/// `T` from its own `t` takes `(T/t)² − 1` times its mass.
+pub fn increment_for_added_mass(mut elements: Vec<(f64, f64)>, wanted: f64, share: f64) -> f64 {
+    elements.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let budget = share * elements.iter().map(|e| e.1).sum::<f64>();
+    // The elements below `T` need `T² Σ m/t² − Σ m`.
+    let (mut inertia, mut mass) = (0.0, 0.0);
+    let mut above = elements.iter().skip(1).map(|e| e.0);
+    for (t, m) in &elements {
+        inertia += m / (t * t);
+        mass += m;
+        let reached = ((budget + mass) / inertia).sqrt();
+        if above.next().is_none_or(|next| reached <= next) {
+            return reached.min(wanted);
+        }
+    }
+    0.0
+}
+
 /// The memory (bytes) of one element with `samples` stress samples: its geometry and state.
 pub fn element_bytes(samples: usize) -> usize {
     size_of::<Quadratic>() * samples / G
@@ -307,13 +338,18 @@ impl Elements {
         if !same(&system.labels, mesh.points.len()) || !same(&system.elements, mesh.elements.len()) {
             return Err(WorkerError::Internal("the drop test mesh has nodes outside its elements".into()));
         }
-        let rest_increment =
-            system.tets.iter().filter_map(|t| system.materials.get(t.material).map(|m| t.length / m.wave_speed)).fold(f64::INFINITY, f64::min);
+        let rest_increment = system
+            .tets
+            .iter()
+            .filter_map(|t| system.materials.get(t.material).map(|m| t.length * t.mass_factor.sqrt() / m.wave_speed))
+            .fold(f64::INFINITY, f64::min);
         let adjacency = Adjacency::new(mesh.points.len(), &mesh.elements);
         let recovery = Recovery::linear(mesh, &adjacency);
         let mass = system.mass.clone();
+        let added = system.mass_scaling.as_ref().filter(|m| m.elements > 0);
+        let added_mass = added.map(|m| AddedMass { elements: m.elements, share: m.fraction / (1.0 - m.fraction) });
         let (state, workspace) = (State::new(&system), Box::new(Workspace::new(&system)));
-        Ok(Self { kernel: Kernel::Linear { system: Box::new(system), state, workspace }, adjacency, recovery, mass, rest_increment })
+        Ok(Self { kernel: Kernel::Linear { system: Box::new(system), state, workspace }, adjacency, recovery, mass, rest_increment, added_mass })
     }
 
     /// Quadratic elements with one material per body: `bodies` gives each body's mesh elements.
@@ -384,7 +420,56 @@ impl Elements {
             return Err(internal("the drop test mesh has nodes or elements outside its bodies".into()));
         }
         let adjacency = Adjacency::new(mesh.points.len(), &mesh.elements);
-        Ok(Self { kernel: Kernel::Quadratic { elements, materials, nonlinear }, adjacency, recovery: Recovery::Extrapolated, mass, rest_increment })
+        Ok(Self {
+            kernel: Kernel::Quadratic { elements, materials, nonlinear },
+            adjacency,
+            recovery: Recovery::Extrapolated,
+            mass,
+            rest_increment,
+            added_mass: None,
+        })
+    }
+
+    /// The stable increment at rest and the mass of every element, without mass scaling.
+    fn rest(&self) -> Vec<(f64, f64)> {
+        match &self.kernel {
+            Kernel::Linear { system, .. } => {
+                system.tets.iter().filter_map(|t| system.materials.get(t.material).map(|m| (t.length / m.wave_speed, t.mass.iter().sum()))).collect()
+            }
+            Kernel::Quadratic { elements, materials, .. } => elements
+                .iter()
+                .filter_map(|e| materials.get(e.material as usize).map(|m| (2.0 / e.omega2.sqrt(), m.density * e.volume.iter().sum::<f64>())))
+                .collect(),
+        }
+    }
+
+    /// The stable increment that the elements reach with `share` of their mass added, at most `wanted`.
+    pub fn increment_within(&self, wanted: f64, share: f64) -> f64 {
+        increment_for_added_mass(self.rest(), wanted, share)
+    }
+
+    /// Makes the quadratic elements whose stable increment is below `increment` heavier, up to it.
+    /// (Linear elements are FieldCraft's, which has a setting for the same.)
+    pub fn add_mass(&mut self, increment: f64) {
+        let Kernel::Quadratic { elements, materials, .. } = &mut self.kernel else { return };
+        let before: f64 = self.mass.iter().sum();
+        let (mut count, mut added) = (0, 0.0);
+        for e in elements {
+            let factor = 0.25 * increment * increment * e.omega2;
+            let Some(material) = materials.get(e.material as usize).filter(|_| factor > 1.0) else { continue };
+            let extra = (factor - 1.0) * material.density * e.volume.iter().sum::<f64>();
+            for (i, &n) in e.nodes.iter().enumerate() {
+                if let Some(slot) = self.mass.get_mut(n as usize) {
+                    *slot += extra * if i < 4 { CORNER_MASS } else { (1.0 - 4.0 * CORNER_MASS) / 6.0 };
+                }
+            }
+            // Its frequency falls with the root of its mass; the stress it carries does not change.
+            e.omega2 /= factor;
+            count += 1;
+            added += extra;
+        }
+        self.rest_increment = self.rest_increment.max(increment);
+        self.added_mass = (count > 0).then_some(AddedMass { elements: count, share: added / before });
     }
 
     /// Stress samples of one element.
@@ -753,6 +838,38 @@ mod tests {
         let material = Material { elastic: Some(Elastic::Isotropic { young: YOUNG, poisson: 0.0 }), density: Some(7850.0), ..Material::default() };
         let elements = Elements::quadratic(&mesh, &[(0..1, &material)], nonlinear).unwrap();
         (points, elements)
+    }
+
+    /// Elements of increments 1, 2 and 4 with equal masses: reaching 2 takes three times the first
+    /// one's mass, and no share of mass takes the mesh past the increment asked for.
+    #[test]
+    fn added_mass_buys_the_increment_it_pays_for() {
+        let elements = vec![(4.0, 1.0), (1.0, 1.0), (2.0, 1.0)];
+        let reached = |wanted: f64, share: f64| increment_for_added_mass(elements.clone(), wanted, share);
+        assert!((reached(100.0, 1.0) - 2.0).abs() < 1e-12);
+        // T² (1 + 1/4) − 2 = 5.8125 at T = 2.5.
+        assert!((reached(100.0, 5.8125 / 3.0) - 2.5).abs() < 1e-12);
+        assert!((reached(1.5, 1.0) - 1.5).abs() < 1e-12);
+        assert!((reached(100.0, 0.0) - 1.0).abs() < 1e-12);
+    }
+
+    /// The added mass goes to the nodes, and the critical increment the element reports rises with it.
+    #[test]
+    fn a_heavier_element_takes_the_longer_increment() {
+        let (_, mut elements) = one_element();
+        let before = (elements.rest_increment, elements.mass.iter().sum::<f64>());
+        let critical = |elements: &mut Elements| {
+            let (still, bulk) = (vec![0.0; 30], BulkViscosity { linear: 0.0, quadratic: 0.0 });
+            let motion = Motion { u: &still, du: &still, v: &still, dt: 1e-9, time: 0.0, bulk: &bulk };
+            elements.forces(&motion, &mut Forces::zeros(30)).unwrap()
+        };
+        assert!((critical(&mut elements) / before.0 - 1.0).abs() < 1e-9);
+        elements.add_mass(2.0 * before.0);
+        let added = elements.added_mass.unwrap();
+        assert_eq!(added.elements, 1);
+        assert!((added.share - 3.0).abs() < 1e-9, "{added:?}");
+        assert!((elements.mass.iter().sum::<f64>() / before.1 - 4.0).abs() < 1e-9);
+        assert!((critical(&mut elements) / before.0 - 2.0).abs() < 1e-9);
     }
 
     /// Moves the element to `u` from `before` and returns its nodal forces.

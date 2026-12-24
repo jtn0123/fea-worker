@@ -149,11 +149,11 @@ const MESH_HINT: &str = "The mesher could not build valid elements; simplify tin
 const LIMIT_HINT: &str = "The model is too large for the solver's size limit; use a larger element size or switch to linear elements.";
 /// What to try when a drop test would take too long or too much memory.
 const DROP_LIMIT_HINT: &str = "Shorten the simulated duration to the impact itself, or use a larger element size.";
-const FACTOR_HINT: &str = "The solver needs more memory than allowed; use a larger element size or switch to linear elements to reduce mesh density.";
+const FACTOR_HINT: &str = "The solver needs more memory than allowed. In a thin-walled part the wall thickness sets the mesh, so lower Through-thickness layers first, then a larger element size; linear elements need far less memory but read bending stress low.";
 /// What to try when a nonlinear static step does not converge.
 pub const NOT_CONVERGED_HINT: &str =
     "Try a smaller initial load step, enable Line Search, increase Max Steps, or check contact and support constraints.";
-const SINGULAR_HINT: &str = "Part of the model can move without straining: add supports, or join bodies that are not connected.";
+const SINGULAR_HINT: &str = "Part of the model can move without straining: add supports, or join bodies that are not connected. A tie holds only where its faces overlap within its position tolerance.";
 
 fn mesh_code(e: &fieldcraft_mesh::Error) -> (WireErrorCode, Option<&'static str>) {
     use fieldcraft_mesh::{Error, Kind};

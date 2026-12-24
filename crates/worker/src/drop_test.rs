@@ -71,7 +71,7 @@ use fieldcraft_explicit::integrate::BALANCE_TOLERANCE;
 use fieldcraft_explicit::system::{NODE_DOFS, System};
 use fieldcraft_explicit::{Energies, Limits as ExplicitLimits};
 use fieldcraft_mesh::size::LocalSize;
-use fieldcraft_model::{ExplicitDynamic, Friction, InitialVelocity, Load, Procedure, RigidWall, Set};
+use fieldcraft_model::{ExplicitDynamic, Friction, InitialVelocity, Load, MassScaling, Procedure, RigidWall, Set};
 use fx_sim_wire::{
     FIELD_PLASTIC_STRAIN, FieldLocation, PROTOCOL_VERSION, SurfaceFrame, WireAnalysisType, WireBodySummary, WireConstraint, WireDropHistoryPoint,
     WireDropSummary, WireDropVelocityMode, WireJob, WireLoad, WireMaterial, WireResultSummary, WireStage, WireSurfaceField, WireVolumeField,
@@ -79,7 +79,7 @@ use fx_sim_wire::{
 
 use crate::assembly::Assembly;
 use crate::drop_contact::{self, Budget, ELEMENT_VOLUME, Flat, PAD_ELEMENTS, Patch, Refinement, Strike, Unresolved};
-use crate::drop_elements::{self, Elements, Forces};
+use crate::drop_elements::{self, AddedMass, Elements, Forces};
 use crate::drop_swing::Swing;
 use crate::drop_window::{self, DropFrame, Instant, NodalFrame, Observer, StressPeak};
 use crate::errors::WorkerError;
@@ -105,6 +105,12 @@ pub const MAX_DROP_INCREMENTS: u64 = 2_000_000;
 /// finer elements, a quarter of the increment): a 25 mm cube over 2 ms needs 1.3e10. Each of its nine
 /// runs has this cap to itself.
 pub const MAX_ELEMENT_UPDATES: f64 = 2e10;
+/// A drop test with more element updates than this (a quarter of an hour, see
+/// [`MAX_ELEMENT_UPDATES`]) gets its smallest elements made heavier, since the smallest one sets the
+/// time increment of the whole mesh and a detailed part has a few far smaller than the rest: only as
+/// much as brings the run to this size, and at most [`MAX_ADDED_MASS`] of the part's mass.
+const LONG_RUN_UPDATES: f64 = 2e9;
+const MAX_ADDED_MASS: f64 = 5e-3;
 /// Cap on the memory a drop test may need for its elements, averaging window and frames (bytes).
 pub const MAX_DROP_MEMORY: f64 = 4e9;
 /// Output frames of a drop test (`FXSF`).
@@ -1142,6 +1148,16 @@ fn rebound_note(run: &DropRun, speed: Option<f64>) -> Option<String> {
     ))
 }
 
+/// What a long run's shortcut did.
+fn added_mass_note(added: AddedMass) -> String {
+    format!(
+        "To finish sooner, the {} smallest elements were made heavier, which added {:.2}% to the mass of the model and lets the whole mesh take longer \
+time steps",
+        added.elements,
+        100.0 * added.share
+    )
+}
+
 /// The warning when the elements around the peak stress of some bodies disagree about it: `doubtful`
 /// has each body's name in a warning and by how much.
 fn stress_spread_warning(doubtful: &[(String, f64)], quadratic: bool) -> Option<String> {
@@ -1453,16 +1469,14 @@ struct Floor {
 impl Floor {
     /// Keeps every node above the floor over an increment of length `dt`: a node that would end it
     /// below lands on the plane instead (the kinematic wall of `fieldcraft_explicit`, for a node
-    /// free in every direction), with Coulomb friction from the same impulse. Marks the bodies
-    /// touched and returns the work of friction.
-    fn stop(&self, xyz: &[[f64; 3]], u: &[f64], v: &mut [f64], dt: f64, mass: &[f64], touched: &mut impl FnMut(usize)) -> f64 {
+    /// free in every direction), with Coulomb friction from the same impulse. Marks the nodes touched.
+    fn stop(&self, xyz: &[[f64; 3]], u: &[f64], v: &mut [f64], dt: f64, touched: &mut impl FnMut(usize)) {
         if dt <= 0.0 {
-            return 0.0;
+            return;
         }
         let n = self.normal;
-        let mut dissipated = 0.0;
-        let nodes = xyz.iter().zip(u.as_chunks::<NODE_DOFS>().0).zip(v.as_chunks_mut::<NODE_DOFS>().0).zip(mass);
-        for (node, (((x, u), v), mass)) in nodes.enumerate() {
+        let nodes = xyz.iter().zip(u.as_chunks::<NODE_DOFS>().0).zip(v.as_chunks_mut::<NODE_DOFS>().0);
+        for (node, ((x, u), v)) in nodes.enumerate() {
             let gap: f64 = (0..3).map(|k| (x[k] + u[k] - self.point[k]) * n[k]).sum();
             let normal: f64 = (0..3).map(|k| v[k] * n[k]).sum();
             if gap + dt * normal >= 0.0 {
@@ -1474,10 +1488,8 @@ impl Floor {
             let speed = vec3_norm(slip);
             let keep = if self.friction == 0.0 || speed == 0.0 { 1.0 } else { (1.0 - self.friction * impulse / speed).max(0.0) };
             *v = std::array::from_fn(|k| landing * n[k] + keep * slip[k]);
-            dissipated += 0.5 * mass * speed * speed * (1.0 - keep * keep);
             touched(node);
         }
-        dissipated
     }
 }
 
@@ -1579,6 +1591,8 @@ struct DropRun {
     time: f64,
     completed: bool,
     total_mass: f64,
+    /// What a long run's smallest elements were made heavier by.
+    added_mass: Option<AddedMass>,
     energy: Energies,
     initial_kinetic: f64,
     peak_contact_force_n: f64,
@@ -1709,7 +1723,7 @@ size or fewer frames",
 }
 
 /// The elements of the job's mesh with the loads on their nodes: quadratic ones here, linear ones
-/// from FieldCraft.
+/// from FieldCraft. Those of a long run may be heavier than their material ([`LONG_RUN_UPDATES`]).
 fn elements_and_loads(
     s: &DropSettings,
     model: &fieldcraft_model::Model,
@@ -1722,9 +1736,20 @@ fn elements_and_loads(
     let Procedure::ExplicitDynamic(settings) = &step.procedure else {
         return Err(WorkerError::Internal("the drop test step is not explicit".into()));
     };
+    // The increment to raise the elements to, when the run is long and that is worth doing.
+    let longer_increment = |elements: &Elements| {
+        let wanted = elements.element_count() as f64 * settings.end_time / (settings.dt_scale.min(MAX_DT_SCALE) * LONG_RUN_UPDATES);
+        (wanted > elements.rest_increment).then(|| elements.increment_within(wanted, MAX_ADDED_MASS)).filter(|t| *t > elements.rest_increment)
+    };
     if qmesh.kind != fieldcraft_model::ElementKind::Tet10 {
         let system = System::new(model, &resolved, step, settings, limits).map_err(explicit_error)?;
         let (external, warnings) = (system.external.clone(), system.warnings.clone());
+        let elements = Elements::linear(system, qmesh)?;
+        let Some(increment) = longer_increment(&elements) else { return Ok((elements, external, warnings)) };
+        let scaling = MassScaling { target_increment: settings.dt_scale * increment, set: None };
+        let heavier = ExplicitDynamic { mass_scaling: Some(scaling), ..settings.clone() };
+        let system = System::new(model, &resolved, step, &heavier, limits).map_err(explicit_error)?;
+        let external = system.external.clone();
         return Ok((Elements::linear(system, qmesh)?, external, warnings));
     }
     let mut bodies = Vec::with_capacity(layout.elem_ranges.len());
@@ -1735,7 +1760,10 @@ fn elements_and_loads(
         });
         bodies.push((range.clone(), material.ok_or_else(|| WorkerError::Internal("a body without a material".into()))?));
     }
-    let elements = Elements::quadratic(qmesh, &bodies, s.nonlinear_geometry)?;
+    let mut elements = Elements::quadratic(qmesh, &bodies, s.nonlinear_geometry)?;
+    if let Some(increment) = longer_increment(&elements) {
+        elements.add_mass(increment);
+    }
     // Gravity acts on the lumped masses, so that a falling body carries no stress; the other loads
     // are the static ones.
     let mut others = step.clone();
@@ -1840,10 +1868,17 @@ fn integrate_drop_streaming(
         };
         (all, part)
     };
-    // Work of the floor over a step from velocities `a` to `stopped`.
-    let floor_work = |free: &[f64], a: &[f64], stopped: &[f64]| -> f64 {
+    // Work of the floor over a step from velocities `a` to `stopped`: in all, and what friction took
+    // of it (a node that sticks takes nothing).
+    let floor_work = |free: &[f64], a: &[f64], stopped: &[f64]| -> (f64, f64) {
         let nodes = free.as_chunks::<NODE_DOFS>().0.iter().zip(stopped.as_chunks::<NODE_DOFS>().0).zip(a.as_chunks::<NODE_DOFS>().0).zip(&mass);
-        nodes.map(|(((f, c), a), m)| 0.5 * m * (0..3).map(|k| (c[k] - f[k]) * (a[k] + c[k])).sum::<f64>()).sum()
+        let along = |v: [f64; 3]| (0..3).map(|k| v[k] * n_unit[k]).sum::<f64>();
+        let work = nodes.map(|(((f, c), a), m)| {
+            let (push, way): ([f64; 3], [f64; 3]) = (std::array::from_fn(|k| c[k] - f[k]), std::array::from_fn(|k| a[k] + c[k]));
+            let all = 0.5 * m * (0..3).map(|k| push[k] * way[k]).sum::<f64>();
+            (all, 0.5 * m * along(push) * along(way) - all)
+        });
+        work.fold((0.0, 0.0), |(all, friction), w| (all + w.0, friction + w.1))
     };
     let body_of = |node: usize| node_ranges.iter().position(|r| r.contains(&node));
 
@@ -1871,8 +1906,9 @@ fn integrate_drop_streaming(
             *flag = true;
         }
     };
-    let friction = floor.stop(&qmesh.points, &u, &mut v_half, dt_half, &mass, &mut touched);
-    let mut energy = Energies { kinetic: initial_kinetic, constraint: floor_work(&free, &v0, &v_half), friction, ..Energies::default() };
+    floor.stop(&qmesh.points, &u, &mut v_half, dt_half, &mut touched);
+    let (constraint, friction) = floor_work(&free, &v0, &v_half);
+    let mut energy = Energies { kinetic: initial_kinetic, constraint, friction, ..Energies::default() };
 
     let mut windowed_force = WindowedPeakTracker::new(window);
     let mut contact_tracker = ContactTracker { pause: window, ..ContactTracker::default() };
@@ -1940,7 +1976,7 @@ fn integrate_drop_streaming(
                 *flag = true;
             }
         };
-        energy.friction += floor.stop(&qmesh.points, &u, &mut v_new, dt_next, &mass, &mut touched);
+        floor.stop(&qmesh.points, &u, &mut v_new, dt_next, &mut touched);
 
         let weight = 0.5 * dt_half / dt_n;
         let [mut internal, mut viscous, mut loads] = [0.0; 3];
@@ -1956,7 +1992,9 @@ fn integrate_drop_streaming(
         energy.internal += 0.5 * internal;
         energy.viscous += 0.5 * viscous;
         energy.external += loads;
-        energy.constraint += floor_work(&free, &v_half, &v_new);
+        let (floor_took, friction) = floor_work(&free, &v_half, &v_new);
+        energy.constraint += floor_took;
+        energy.friction += friction;
         energy.kinetic = kinetic(&v_now);
         energy.balance = energy.kinetic + energy.internal + energy.viscous - energy.external - energy.constraint - initial_kinetic;
         if !(energy.balance.is_finite() && !crit.is_nan()) {
@@ -2025,6 +2063,7 @@ fn integrate_drop_streaming(
         time: t,
         completed,
         total_mass,
+        added_mass: elements.added_mass,
         energy,
         initial_kinetic,
         peak_contact_force_n: windowed_force.peak(),
@@ -2261,6 +2300,7 @@ tracked at every time step {scope} instead, and the peak-stress frame is added t
     said.warn(Doubt::Run, next_blow_warning(&run, name));
     said.warn(Doubt::Run, late);
     said.notes.extend(rebound_note(&run, observed_impact_speed_m_s));
+    said.notes.extend(run.added_mass.map(added_mass_note));
     said.notes.push(if quadratic { QUADRATIC_NOTE } else { LINEAR_NOTE }.into());
 
     // Frames: at most `frames`, evenly thinned, keeping the first, the last, and the peak frame.
@@ -3806,6 +3846,22 @@ mod tests {
         assert!(elastic_above_yield_warning(&plastic, 400e6).is_none(), "a plastic material yields");
         let no_yield = WireMaterial { yield_pa: None, ..steel };
         assert!(elastic_above_yield_warning(&no_yield, 400e6).is_none(), "no yield strength to compare");
+    }
+
+    /// Friction can take no more than the energy of the sliding: a node that sticks to the floor loses
+    /// nothing to it, however often the floor stops it again.
+    #[test]
+    fn friction_takes_no_more_than_the_sliding_had() {
+        let mut job = edit(|s| {
+            s.floor_friction = 1.0;
+            s.initial_velocity_m_s = [0.3, 0.0, -ORACLE_SPEED_M_S];
+        });
+        job.mesh.quadratic = true;
+        let out = FieldCraftBackend.solve(&job, &mut no_progress()).expect("drop test solves");
+        let note = out.summary.notes.iter().find(|n| n.contains("and friction")).expect("a note on the energy");
+        let share: f64 = note.split("and friction ").nth(1).and_then(|n| n.split('%').next()).and_then(|n| n.parse().ok()).expect("a percentage");
+        let sliding = 100.0 * (0.3 / ORACLE_SPEED_M_S).powi(2);
+        assert!(share > 0.0 && share < sliding, "friction {share}% of the blow, sliding had {sliding}%");
     }
 
     #[test]
