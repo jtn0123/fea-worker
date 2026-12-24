@@ -37,8 +37,9 @@ jobs:
       - name: Wire protocol builds for wasm32
         run: cargo build --locked -p fx-sim-wire --target wasm32-unknown-unknown
 
-  # The slow tests in parts, side by side. "Other tests" runs whatever the named parts leave out,
-  # by the same names, so every test runs in exactly one part.
+  # The slow tests in parts, side by side. "Other tests" runs whatever the named parts leave out, by
+  # the same names, so every test runs in exactly one part. The two tests it skips by their whole
+  # names run the self-test and its airflow checks again, which the "Self-test" part runs.
   tests:
     name: ${{ matrix.part.name }} (Linux)
     runs-on: ubuntu-latest
@@ -49,7 +50,7 @@ jobs:
         part:
           - { name: Airflow tests, run: "cargo test --locked --release -- cfd::" }
           - { name: Contact tests, run: "cargo test --locked --release -- seating:: nonlinear::" }
-          - { name: Other tests, run: "cargo test --locked --release -- --skip cfd:: --skip seating:: --skip nonlinear::" }
+          - { name: Other tests, run: "cargo test --locked --release -- --skip cfd:: --skip seating:: --skip nonlinear:: --skip constrained_bar_and_curved_cylinder_pass_self_test --skip cfd_duct_and_heated_block_pass_gate_15" }
           - { name: Self-test, run: "cargo run --locked --release -- self-test" }
     steps:
       - uses: actions/checkout@v4
@@ -63,41 +64,40 @@ jobs:
           shared-key: tests
           save-if: ${{ matrix.part.name == 'Other tests' }}
 
+      # The tests run four at a time, so each solves on one thread. The self-test's checks run one
+      # after another, and one contact test takes most of its part's time: there the solver
+      # chooses (0).
       - name: ${{ matrix.part.name }}
+        env:
+          FIELDCRAFT_THREADS: ${{ (matrix.part.name == 'Self-test' || matrix.part.name == 'Contact tests') && '0' || '1' }}
         run: ${{ matrix.part.run }}
 
-  # The same parts one after another: asked for several Macs at once, GitHub gave this
-  # repository one, and failed the jobs that had waited 15 minutes for theirs.
+  # All of it in one job: GitHub often has no Mac free for this repository, and fails every job
+  # that has waited 15 minutes for one.
   tests-macos:
-    name: ${{ matrix.part.name }} (macOS Apple Silicon)
+    name: Tests and self-test (macOS Apple Silicon)
     runs-on: macos-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        part:
-          - { name: Airflow tests, run: "cargo test --locked --release -- cfd::" }
-          - { name: Contact tests, run: "cargo test --locked --release -- seating:: nonlinear::" }
-          - { name: Other tests, run: "cargo test --locked --release -- --skip cfd:: --skip seating:: --skip nonlinear::" }
-          - { name: Self-test, run: "cargo run --locked --release -- self-test" }
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      # One cache per system: the parts build the same crates.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: tests
-          save-if: ${{ matrix.part.name == 'Other tests' }}
 
-      - name: ${{ matrix.part.name }}
-        run: ${{ matrix.part.run }}
+      - name: Tests
+        env:
+          FIELDCRAFT_THREADS: 1
+        run: cargo test --locked --release -- --skip constrained_bar_and_curved_cylinder_pass_self_test --skip cfd_duct_and_heated_block_pass_gate_15
+
+      - name: Self-test
+        if: ${{ !cancelled() }}
+        run: cargo run --locked --release -- self-test
 
       - name: Verify worker version JSON
-        if: matrix.part.name == 'Self-test'
         run: |
           out="$(./target/release/fea-worker version --json)"
           printf '%s\n' "$out"

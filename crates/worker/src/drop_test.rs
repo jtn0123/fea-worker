@@ -90,6 +90,15 @@ use crate::{
     validate_common, vec3_norm, volume_field, vtu, worker_info,
 };
 
+/// The threads worth using on an impact of `elements` elements, of the `most` allowed. A run is
+/// thousands of short steps, and handing out a step costs more than it gains on a small mesh:
+/// 405 elements ran fastest on 2 threads, 1371 on 6, 6097 on 6 (17 took twice as long on 1371),
+/// 24 000 nearly so on 12 and 98 000 on all 17. The result does not depend on them.
+fn useful_threads(elements: usize, most: usize) -> usize {
+    let few = elements.div_ceil(256).min(6);
+    most.min(few.max(elements / 2000)).max(1)
+}
+
 /// Name of the FieldCraft explicit dynamic step of a drop test.
 pub const DROP_STEP: &str = "drop";
 /// Name of the set of every node (initial velocity and floor contact).
@@ -553,6 +562,7 @@ pub fn solve_drop_test_job(job: &WireJob, prepared: Prepared, progress: Progress
     progress(WireStage::Solving, "Integrating the impact in time", 0.5);
     let solve_start = time::Instant::now();
     let (limits, threads) = solver_limits(job);
+    let threads = useful_threads(qmesh.elements.len(), threads);
     let explicit_limits = ExplicitLimits { max_increments: MAX_DROP_INCREMENTS, max_dofs: limits.max_dofs, ..ExplicitLimits::default() };
     let run = crate::progress::Relay::new(WireStage::Solving, "Integrating the impact in time", 0.5, 0.85)
         .label(&|st| time_progress_label("Impact time", st))
@@ -3044,6 +3054,14 @@ mod tests {
             nonlinear_geometry: true,
         };
         job
+    }
+
+    /// Small meshes run on few threads, large ones on all, and the job's own cap holds.
+    #[test]
+    fn small_drops_use_few_threads() {
+        let used = [0, 405, 1371, 6097, 24_188, 98_425].map(|n| useful_threads(n, 17));
+        assert_eq!(used, [1, 2, 6, 6, 12, 17]);
+        assert_eq!(useful_threads(98_425, 4), 4);
     }
 
     /// A ball on a rigid floor: Hertz's quasi-static impact gives the force

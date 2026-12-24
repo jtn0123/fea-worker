@@ -3553,7 +3553,11 @@ fn physical_memory_bytes() -> Option<u64> {
 
 /// Default thread cap: on Apple Silicon use non-Efficiency cores (P-cores / Super cores),
 /// leaving headroom when >4 cores are available so the parent CAD UI remains responsive.
+/// `FIELDCRAFT_THREADS` sets another number, as when many tests run side by side.
 fn default_worker_threads() -> usize {
+    if let Some(n) = std::env::var(fieldcraft_parallel::ENV).ok().and_then(|v| fieldcraft_parallel::parse_threads(&v)) {
+        return n;
+    }
     #[cfg(target_os = "macos")]
     {
         let sysctl = |key: &str| -> Option<String> {
