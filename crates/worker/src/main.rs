@@ -5,6 +5,7 @@ mod consistent;
 mod diagnostics;
 mod drop_contact;
 mod drop_elements;
+mod drop_swing;
 mod drop_test;
 mod drop_window;
 mod errors;
@@ -2471,6 +2472,7 @@ fn static_results(
         mesh_elapsed_ms,
         solve_elapsed_ms,
         warnings,
+        notes: Vec::new(),
         surface_field_file: Some("surface_field.bin".into()),
         surface_max_von_mises_pa,
         stress_is_nodal_averaged: true,

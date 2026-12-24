@@ -95,6 +95,8 @@ pub struct StressPeak {
     pub node: usize,
     /// How far the elements around the node disagree about it, as a share of it.
     pub spread: f64,
+    /// The end of its averaging window (s).
+    pub at: f64,
 }
 
 /// Averages the stresses and floor force of a run over a sliding window.
@@ -273,7 +275,7 @@ impl Observer {
         let mut risen = false;
         for (range, peak) in self.bodies.iter().zip(&mut self.peaks) {
             if let Some((node, value)) = highest(elements, &mean, &bounds, &yielded, range, peak.von_mises) {
-                *peak = StressPeak { von_mises: value, node, spread: elements.stress_at(node, &mean, &yielded).1 / value };
+                *peak = StressPeak { von_mises: value, node, spread: elements.stress_at(node, &mean, &yielded).1 / value, at: at.time };
                 risen |= value > before;
             }
         }

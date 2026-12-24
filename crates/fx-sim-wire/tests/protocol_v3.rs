@@ -139,6 +139,7 @@ fn golden_bundle() -> GoldenBundle {
             "Peak von Mises stress is inside the part (10.5000 MPa), 5.0% above the highest surface value (10.0000 MPa); the surface contour does not show it"
                 .into(),
         ],
+        notes: Vec::new(),
         surface_field_file: Some("surface_field.bin".into()),
         surface_max_von_mises_pa: 10e6,
         stress_is_nodal_averaged: true,

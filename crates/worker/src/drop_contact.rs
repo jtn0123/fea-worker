@@ -24,15 +24,30 @@ const SAME_HEIGHT: f64 = 1e-6;
 const SMOOTH_COS: f64 = 0.8;
 /// The elements at the contact, as shares of the patch's half width: at a point, along a line, and
 /// at a sharp corner, where only the floor force can be resolved.
-const POINT_SIZE: f64 = 0.3;
+pub const POINT_SIZE: f64 = 0.3;
 const LINE_SIZE: f64 = 2.0;
 const CORNER_SIZE: f64 = 0.5;
 /// The fine zone reaches this many half widths around the contact.
 const REACH: f64 = 1.5;
+/// A flat face counts as level while the line of contact runs over it faster than half as fast as a
+/// wave: until then every part of it meets the floor as a flat landing, in a wave of its own.
+const NEARLY_LEVEL: f64 = 2.0;
+/// The tilt (rad) of a flat that counts as none.
+const LEVEL: f64 = 1e-6;
+/// A wave runs no farther than this share of the way of the line of contact while each part of a
+/// tilted flat still gives the force of a level one: its corrections go with the square.
+const LIKE_LEVEL: f64 = 0.25;
+/// A rounded surface touches along a line while the line rises by no more than this many times the
+/// depth to which the blow presses it.
+const NEARLY_LEVEL_LINE: f64 = 10.0;
 /// A line of contact gets at most this many elements along it.
 const LINE_ELEMENTS: f64 = 150.0;
-/// Elements this many times larger than those do not resolve the patch.
+/// Elements this many times larger than those do not resolve the patch: along a line and at a corner
+/// not the force, at a point not the stress.
 const RESOLVED: f64 = 2.0;
+pub const POINT_RESOLVED: f64 = 1.5;
+/// The elements along a line, as a share of its half width, that resolve the stress there too.
+const LINE_STRESS_SIZE: f64 = 0.45;
 /// The mesh at a contact is sized so that the run takes no more than about this many increments.
 const REFINED_INCREMENTS: f64 = 100_000.0;
 /// The time increment, before the study's scale, of a quadratic mesh of element size `h` is about
@@ -73,10 +88,24 @@ pub enum Strike {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Flat {
     pub triangles: Vec<[V3; 3]>,
+    /// Out of the body.
+    pub normal: V3,
+    /// The angle between it and the floor (rad).
+    pub tilt: f64,
     /// Parts of its area with the thickness of the body over them.
-    walls: Vec<(f64, f64)>,
+    walls: Vec<Wall>,
     /// Four times its area over its perimeter: the side of a square.
     pub width: f64,
+}
+
+/// A part of a flat.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Wall {
+    area: f64,
+    /// The thickness of the body over it.
+    thickness: f64,
+    /// Its height over the lowest part.
+    height: f64,
 }
 
 /// Whether a sharp inner corner of `g` runs within `reach` of `p`: an edge where two facets meet at
@@ -98,11 +127,42 @@ pub fn inner_corner_near(g: &WireGeometry, p: V3, reach: f64) -> bool {
         facets.iter().skip(k + 1).filter(|(_, nb)| dot(*na, *nb) < SMOOTH_COS).any(|(b, _)| {
             let shared: Vec<V3> = a.iter().copied().filter(|q| b.iter().any(|r| at_one_point(*q, *r))).collect();
             let [from, to] = shared.as_slice() else { return false };
-            let edge = Patch { from: *from, to: *to, half_width: 0.0, fineness: 1.0 };
+            let edge = Patch { from: *from, to: *to, half_width: 0.0, fineness: 1.0, coarsest: 1.0 };
             let inside = b.iter().any(|r| dot(minus(*r, *from), *na) > same);
             inside && edge.distance(p) <= reach
         })
     })
+}
+
+/// How wide the facets of `g` within `reach` of `p` are that stand for a curved surface (m): the longest
+/// way across one from an edge in which it meets its neighbour at a small angle. `None` if all is flat
+/// or sharp there.
+pub fn facets_near(g: &WireGeometry, p: V3, reach: f64) -> Option<f64> {
+    let point = |i: u32| g.positions_m.get(i as usize).copied();
+    let facets = || g.triangles.iter().filter_map(|t| Some([point(t[0])?, point(t[1])?, point(t[2])?]));
+    let normal = |[a, b, c]: &[V3; 3]| unit(cross(minus(*b, *a), minus(*c, *a)));
+    let apart = |[a, b, c]: &[V3; 3]| vec3_norm(minus(closest_on_triangle(p, *a, *b, *c), p));
+    let nearest = facets().map(|t| apart(&t)).fold(f64::INFINITY, f64::min);
+    let close: Vec<[V3; 3]> = facets().filter(|t| apart(t) <= reach.max(nearest * (1.0 + 1e-9))).collect();
+    let mut widest: Option<f64> = None;
+    for other in facets() {
+        for t in close.iter().filter(|t| **t != other) {
+            let Some((na, nb)) = normal(t).zip(normal(&other)) else { continue };
+            let turn = vec3_norm(cross(na, nb)).atan2(dot(na, nb));
+            if !(1e-6..SMOOTH_COS.acos()).contains(&turn) {
+                continue;
+            }
+            for (a, b, c) in [(t[0], t[1], t[2]), (t[1], t[2], t[0]), (t[2], t[0], t[1])] {
+                let long = vec3_norm(minus(b, a));
+                let there = |q: V3| other.iter().any(|v| vec3_norm(minus(*v, q)) <= 1e-6 * long);
+                let across = vec3_norm(cross(minus(b, a), minus(c, a))) / long;
+                if there(a) && there(b) && widest.is_none_or(|w| across > w) {
+                    widest = Some(across);
+                }
+            }
+        }
+    }
+    widest
 }
 
 /// An estimated contact patch: around a point, or along a line.
@@ -115,6 +175,8 @@ pub struct Patch {
     pub half_width: f64,
     /// The size of its elements as a share of the half width.
     fineness: f64,
+    /// The size of its elements, as a share of the half width, above which it is not resolved.
+    coarsest: f64,
 }
 
 fn dot(a: V3, b: V3) -> f64 {
@@ -155,12 +217,9 @@ fn lowest_of(a: &WireAnalyticSurface, n: V3, points: &[V3]) -> Option<Lowest> {
         }
         WireAnalyticSurface::Cylinder { origin_m, axis, radius_m } => {
             let axis = unit(axis)?;
-            if dot(axis, n).abs() > 1e-6 {
-                return None;
-            }
             let at = points.iter().map(|&p| dot(minus(p, origin_m), axis));
             let (lo, hi) = at.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| (lo.min(t), hi.max(t)));
-            let foot = along(origin_m, -radius_m, n);
+            let foot = along(origin_m, -radius_m, unit(along(n, -dot(axis, n), axis))?);
             (lo < hi).then(|| Lowest { from: along(foot, lo, axis), to: along(foot, hi, axis), radii: [radius_m, f64::INFINITY] })
         }
         WireAnalyticSurface::Torus { center_m, axis, major_m, minor_m } => {
@@ -344,7 +403,7 @@ fn feet(g: &WireGeometry, heights: &[f64], ceiling: f64, same: f64) -> Vec<Foot>
 
 /// The thickness of `g` over points of a flat of `triangles` along `n`: parts of its area with the
 /// distance to the next facet above them.
-fn walls(g: &WireGeometry, triangles: &[[V3; 3]], n: V3, same: f64) -> Vec<(f64, f64)> {
+fn walls(g: &WireGeometry, triangles: &[[V3; 3]], n: V3, same: f64) -> Vec<Wall> {
     // The facets over the flat, as edge functions in the plane.
     let Some(e1) = unit(cross(n, if n[0].abs() < 0.6 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] })) else { return Vec::new() };
     let e2 = cross(n, e1);
@@ -379,13 +438,42 @@ fn walls(g: &WireGeometry, triangles: &[[V3; 3]], n: V3, same: f64) -> Vec<(f64,
                     });
                     let wall = up.filter(|h| *h > 10.0 * same).fold(f64::INFINITY, f64::min);
                     if wall.is_finite() {
-                        out.push((share, wall));
+                        out.push(Wall { area: share, thickness: wall, height: p[2] });
                     }
                 }
             }
         }
     }
+    let low = out.iter().map(|w| w.height).fold(f64::INFINITY, f64::min);
+    out.iter_mut().for_each(|w| w.height -= low);
     out
+}
+
+/// The `heights` of `g`'s vertices with every flat face that is level but for a `tilt` (rad) put at its
+/// lowest.
+fn levelled(g: &WireGeometry, n: V3, mut heights: Vec<f64>, tilt: f64) -> Vec<f64> {
+    let point = |i: u32| g.positions_m.get(i as usize).copied();
+    // Per CAD face: whether all its facets are that level and face the floor, and its lowest vertex.
+    let mut faces: BTreeMap<u32, (bool, f64)> = BTreeMap::new();
+    for (t, face) in g.triangles.iter().zip(&g.tri_face) {
+        let [Some(a), Some(b), Some(c)] = [point(t[0]), point(t[1]), point(t[2])] else { continue };
+        let Some(m) = unit(cross(minus(b, a), minus(c, a))) else { continue };
+        let curved = !matches!(g.faces.get(*face as usize).and_then(|f| f.analytic.as_ref()), None | Some(WireAnalyticSurface::Plane { .. }));
+        let level = !curved && dot(m, n) < 0.0 && vec3_norm(cross(m, n)) <= tilt;
+        let low = [a, b, c].map(|p| dot(p, n)).into_iter().fold(f64::INFINITY, f64::min);
+        let entry = faces.entry(*face).or_insert((true, f64::INFINITY));
+        *entry = (entry.0 && level, entry.1.min(low));
+    }
+    for (t, face) in g.triangles.iter().zip(&g.tri_face) {
+        if let Some((true, low)) = faces.get(face) {
+            for v in t {
+                if let Some(h) = heights.get_mut(*v as usize) {
+                    *h = h.min(*low);
+                }
+            }
+        }
+    }
+    heights
 }
 
 /// The places where a body of geometry `g` and `material` meets the floor of normal `n`, reaching it
@@ -417,6 +505,11 @@ pub fn strikes(g: &WireGeometry, material: &WireMaterial, speed: f64, n: V3) -> 
             g.triangles.iter().zip(&g.tri_face).filter(|(_, t)| **t as usize == f).filter_map(|(t, _)| corners(t)).collect();
         let points: Vec<V3> = triangles.iter().flatten().copied().collect();
         let Some(at) = lowest_of(analytic, n, &points) else { continue };
+        // A line that rises too far touches at its end instead.
+        let rise = dot(minus(at.to, at.from), n).abs();
+        if rise > same && rise > NEARLY_LEVEL_LINE * blow.on_rounded(&at).powi(2) / at.radii[0] {
+            continue;
+        }
         // The face covers that line if its nearest facet is no farther than a facet's sagitta.
         let middle = along(at.from, 0.5, minus(at.to, at.from));
         let covered = triangles.iter().any(|t| {
@@ -429,13 +522,14 @@ pub fn strikes(g: &WireGeometry, material: &WireMaterial, speed: f64, n: V3) -> 
         let near = |a: V3, b: V3| vec3_norm(minus(a, b)) <= 10.0 * same;
         let twin = |b: &Lowest| (near(at.from, b.from) && near(at.to, b.to)) || (near(at.from, b.to) && near(at.to, b.from));
         if covered && !rounded.iter().any(|(_, b, _)| twin(b)) {
-            rounded.push((dot(middle, n), at, f));
+            rounded.push((dot(at.from, n).min(dot(at.to, n)), at, f));
         }
     }
 
     // How far the lowest place gives lets others touch: at least as far as the body moves while a
     // wave crosses it.
     let crossing = speed * size / (blow.modulus / density).sqrt();
+    let heights = levelled(g, n, heights, NEARLY_LEVEL * crossing / size);
     let mut ceiling = low + same;
     let mut places = Vec::new();
     for _ in 0..2 {
@@ -477,21 +571,29 @@ impl Place {
                     sides.iter().filter(|(a, b)| !inside(*a, *b)).map(|(a, b)| vec3_norm(minus(*a, *b))).sum()
                 };
                 let width = if rim > 0.0 { 4.0 * triangles.iter().map(area).sum::<f64>() / rim } else { size };
-                (Strike::Face(Flat { triangles, walls, width }), 0.0)
+                let normal = triangles.iter().find_map(|t| unit(cross(minus(t[1], t[0]), minus(t[2], t[0])))).unwrap_or(n.map(|c| -c));
+                let tilt = vec3_norm(cross(normal, n));
+                (Strike::Face(Flat { triangles, normal, tilt, walls, width }), 0.0)
             }
             Place::Rounded(at) => {
                 let half_width = blow.on_rounded(&at);
-                let fineness = if at.from == at.to { POINT_SIZE } else { LINE_SIZE };
-                (Strike::Rounded(Patch { from: at.from, to: at.to, half_width, fineness }), half_width * half_width / at.radii[0])
+                let (fineness, times) = if at.from == at.to { (POINT_SIZE, POINT_RESOLVED) } else { (LINE_SIZE, RESOLVED) };
+                (
+                    Strike::Rounded(Patch { from: at.from, to: at.to, half_width, fineness, coarsest: times * fineness }),
+                    half_width * half_width / at.radii[0],
+                )
             }
             Place::Freeform(p) => (Strike::Freeform(p), 0.0),
             Place::Sharp(from, to, slope) if from == to => {
                 let half_width = blow.on_corner(slope).min(0.25 * size);
-                (Strike::Corner(Patch { from, to, half_width, fineness: CORNER_SIZE }), FRAC_PI_2 * half_width / slope.max(1e-3))
+                (
+                    Strike::Corner(Patch { from, to, half_width, fineness: CORNER_SIZE, coarsest: RESOLVED * CORNER_SIZE }),
+                    FRAC_PI_2 * half_width / slope.max(1e-3),
+                )
             }
             Place::Sharp(from, to, slope) => {
                 let half_width = blow.on_edge(slope, vec3_norm(minus(to, from))).map_or(0.0, |b| b.min(0.25 * size));
-                (Strike::Edge(Patch { from, to, half_width, fineness: LINE_SIZE }), half_width / slope.max(1e-3))
+                (Strike::Edge(Patch { from, to, half_width, fineness: LINE_SIZE, coarsest: RESOLVED * LINE_SIZE }), half_width / slope.max(1e-3))
             }
         }
     }
@@ -619,12 +721,21 @@ impl Strike {
         }
     }
 
+    /// The distance of `p` from the place, for a flat from its plane.
+    pub fn distance(&self, p: V3) -> f64 {
+        match self {
+            Strike::Face(flat) => flat.distance(p),
+            Strike::Rounded(patch) | Strike::Corner(patch) | Strike::Edge(patch) => patch.distance(p),
+            Strike::Freeform(at) => vec3_norm(minus(p, *at)),
+        }
+    }
+
     /// Whether the study meant `p`, a point of the body as it was meshed, to touch the floor here;
     /// `slack` is the size of the elements around it.
-    pub fn covers(&self, p: V3, n: V3, slack: f64) -> bool {
+    pub fn covers(&self, p: V3, slack: f64) -> bool {
         match self {
             // Every flat, not only this one: a point on the same level lands with it.
-            Strike::Face(flat) => flat.triangles.first().is_some_and(|t| dot(minus(p, t[0]), n).abs() <= 1e-3 * slack),
+            Strike::Face(flat) => flat.distance(p) <= 1e-3 * slack,
             Strike::Rounded(patch) | Strike::Corner(patch) | Strike::Edge(patch) => patch.distance(p) <= RESOLVED * patch.half_width.max(slack),
             Strike::Freeform(at) => vec3_norm(minus(p, *at)) <= 3.0 * slack,
         }
@@ -639,24 +750,49 @@ impl Flat {
     /// The thickness of the body over the thinnest quarter of the flat.
     pub fn wall(&self) -> f64 {
         let mut walls = self.walls.clone();
-        walls.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let total: f64 = walls.iter().map(|w| w.0).sum();
+        walls.sort_by(|a, b| a.thickness.total_cmp(&b.thickness));
+        let total: f64 = walls.iter().map(|w| w.area).sum();
         let mut sum = 0.0;
-        for (area, wall) in walls {
-            sum += area;
+        for wall in walls {
+            sum += wall.area;
             if sum >= 0.25 * total {
-                return wall;
+                return wall.thickness;
             }
         }
         f64::INFINITY
     }
 
-    /// The area that a plane wave keeps on the floor, averaged over the time in which it runs `path`:
-    /// the echo from the top of a wall lifts it off after twice its thickness.
-    pub fn pressed_area(&self, path: f64) -> f64 {
-        let total: f64 = self.walls.iter().map(|w| w.0).sum();
-        let pressed: f64 = self.walls.iter().map(|(a, wall)| a * (2.0 * wall / path).min(1.0)).sum();
-        if total > 0.0 { self.area() * pressed / total } else { self.area() }
+    /// The distance of `p` from the plane of the flat.
+    pub fn distance(&self, p: V3) -> f64 {
+        self.triangles.first().map_or(f64::INFINITY, |t| dot(minus(p, t[0]), self.normal).abs())
+    }
+
+    /// The largest area that a plane wave keeps on the floor on average over the time in which it runs
+    /// `path`. A part of the flat meets the floor when the wave, `ratio` times faster than the body
+    /// comes down, has run `ratio` times its height, and the echo from the top of the wall lifts it off
+    /// after twice the thickness.
+    pub fn pressed_area(&self, path: f64, ratio: f64) -> f64 {
+        let total: f64 = self.walls.iter().map(|w| w.area).sum();
+        if self.walls.is_empty() || total <= 0.0 {
+            return self.area();
+        }
+        let spans: Vec<(f64, f64, f64)> = self.walls.iter().map(|w| (w.area, ratio * w.height, ratio * w.height + 2.0 * w.thickness)).collect();
+        // The mean rises until a part comes in and falls once one has left: the best window starts as
+        // some part lands or ends as some part lifts off.
+        let starts = spans.iter().flat_map(|(_, on, off)| [*on, off - path]);
+        let pressed = |from: f64| spans.iter().map(|(a, on, off)| a * ((off.min(from + path) - on.max(from)) / path).max(0.0)).sum::<f64>();
+        self.area() * starts.map(pressed).fold(0.0, f64::max) / total
+    }
+
+    /// Whether it lands all at once.
+    pub fn is_level(&self) -> bool {
+        self.tilt <= LEVEL
+    }
+
+    /// Whether the line of contact runs over the flat so much faster than a wave that every part of it
+    /// lands as if the whole were level: waves `ratio` times faster than the body comes down.
+    pub fn outruns_waves(&self, ratio: f64) -> bool {
+        self.tilt * ratio <= LIKE_LEVEL
     }
 
     /// Elements small enough for the wall over the flat and across it, where the run can afford
@@ -692,14 +828,29 @@ impl Patch {
         vec3_norm(minus(p, along(self.from, at, line)))
     }
 
+    /// The size of element it is meant to have.
+    pub fn wanted_size(&self) -> f64 {
+        self.fineness * self.half_width
+    }
+
+    /// The size of element above which it is not resolved.
+    pub fn coarsest_size(&self) -> f64 {
+        self.coarsest * self.half_width
+    }
+
+    /// The size of element that resolves the stress of a line of contact.
+    pub fn stress_size(&self) -> f64 {
+        LINE_STRESS_SIZE * self.half_width
+    }
+
     /// The mesh the patch needs, as far as the run can afford it.
     fn refinement(&self, budget: Budget) -> Refinement {
         let length = vec3_norm(minus(self.to, self.from));
-        let fine = self.fineness * self.half_width;
+        let fine = self.wanted_size();
         let affordable = budget.time_s * budget.wave_speed / (INCREMENT_SHARE * REFINED_INCREMENTS);
         let along_line = length / LINE_ELEMENTS;
         let size = (budget.coarseness * fine).max(affordable).max(along_line);
-        let coarsest = RESOLVED * fine;
+        let coarsest = self.coarsest_size();
         let radius = REACH * self.half_width;
         Refinement {
             region: Some(if length > 0.0 {
@@ -772,6 +923,75 @@ pub mod tests {
         let mut places = strikes(g, material, speed, n);
         assert_eq!(places.len(), 1, "{places:?}");
         places.remove(0)
+    }
+
+    /// The union of `boxes` (corners in mm) that share whole or parts of faces, as a closed surface: the
+    /// outside of the cells of the grid their sides make, each box with CAD faces of its own.
+    pub fn blocks(boxes: &[[f64; 6]]) -> WireGeometry {
+        let grid: [Vec<f64>; 3] = std::array::from_fn(|k| {
+            let mut at: Vec<f64> = boxes.iter().flat_map(|b| [b[k], b[k + 3]]).collect();
+            at.sort_by(f64::total_cmp);
+            at.dedup();
+            at
+        });
+        let owner = |cell: [isize; 3]| {
+            let mut middle = [0.0; 3];
+            for k in 0..3 {
+                let i = usize::try_from(cell[k]).ok()?;
+                middle[k] = 0.5 * (grid[k].get(i)? + grid[k].get(i + 1)?);
+            }
+            boxes.iter().position(|b| (0..3).all(|k| b[k] < middle[k] && middle[k] < b[k + 3]))
+        };
+        let (mut points, mut triangles, mut tri_face, mut names) = (BTreeMap::new(), Vec::new(), Vec::new(), BTreeMap::new());
+        let cells = |k: usize| 0..grid[k].len() as isize - 1;
+        for (x, y, z) in cells(0).flat_map(|x| cells(1).flat_map(move |y| cells(2).map(move |z| (x, y, z)))) {
+            let cell = [x, y, z];
+            let Some(of) = owner(cell) else { continue };
+            for (axis, side) in (0..3).flat_map(|axis| [(axis, 0), (axis, 1)]) {
+                let mut beyond = cell;
+                beyond[axis] += 2 * side - 1;
+                if owner(beyond).is_some() {
+                    continue;
+                }
+                let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+                let mut corner = |du: isize, dw: isize| -> u32 {
+                    let mut at = cell;
+                    at[axis] += side;
+                    at[u] += du;
+                    at[w] += dw;
+                    let next = points.len() as u32;
+                    *points.entry(at).or_insert(next)
+                };
+                let [a, b, c, d] = [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)];
+                triangles.extend(if side == 1 { [[a, b, c], [a, c, d]] } else { [[a, c, b], [a, d, c]] });
+                let next = names.len() as u32;
+                let face = *names.entry((of, axis, side, cell[axis])).or_insert(next);
+                tri_face.extend([face; 2]);
+            }
+        }
+        let mut positions_m = vec![[0.0; 3]; points.len()];
+        for (at, i) in points {
+            positions_m[i as usize] = std::array::from_fn(|k| 1e-3 * grid[k][at[k] as usize]);
+        }
+        let mut faces = vec![None; names.len()];
+        for ((of, axis, side, at), i) in names {
+            let (mut point_m, mut normal) = ([0.0; 3], [0.0; 3]);
+            (point_m[axis], normal[axis]) = (1e-3 * grid[axis][(at + side) as usize], (2 * side - 1) as f64);
+            let analytic = Some(WireAnalyticSurface::Plane { point_m, normal });
+            faces[i as usize] = Some(WireFace { persistent_name: format!("{of}/{axis}/{side}/{at}"), inferred: false, cad_area_m2: None, analytic });
+        }
+        let volume = triangles.iter().map(|t: &[u32; 3]| {
+            let [a, b, c] = t.map(|i| positions_m[i as usize]);
+            dot(a, cross(b, c)) / 6.0
+        });
+        WireGeometry {
+            cad_volume_m3: Some(volume.sum()),
+            positions_m,
+            triangles,
+            tri_face,
+            faces: faces.into_iter().flatten().collect(),
+            weld_distance_m: 1e-9,
+        }
     }
 
     /// Several parts side by side as one: each moved by its offset.
@@ -856,6 +1076,18 @@ pub mod tests {
             cad_volume_m3: Some(PI * radius * radius * length),
             weld_distance_m: 1e-9,
         }
+    }
+
+    /// The facets that stand for a curved surface are measured across the edges at which it turns: along a
+    /// roller they may be long. Flat and sharp places have none.
+    #[test]
+    fn the_facets_of_a_curved_surface_are_measured() {
+        let (radius, sides) = (0.006, 48u32);
+        let of = |g: &WireGeometry, p: V3| facets_near(g, p, 1e-4);
+        let across = of(&roller(radius, 0.025, sides, false, None), [0.0, 0.01, -radius]).unwrap();
+        assert!((across / (2.0 * radius * (PI / f64::from(sides)).sin()) - 1.0).abs() < 1e-6, "{across}");
+        let cube = crate::build_box_geometry_mm(20.0, 20.0, 20.0);
+        assert!(of(&cube, [0.01, 0.01, 0.0]).is_none() && of(&cube, [0.0; 3]).is_none());
     }
 
     /// A roller lands on its curved side whether a vertex or a flat facet of its tessellation is at
@@ -951,7 +1183,7 @@ pub mod tests {
         let up = [0.0, 0.0, 1.0];
         let Strike::Face(plate) = strike(&crate::build_box_geometry_mm(60.0, 40.0, 2.0), &steel(), 2.0, up) else { panic!("not flat") };
         assert!((plate.wall() - 0.002).abs() < 1e-12 && (plate.width - 0.048).abs() < 1e-12 && (plate.area() - 0.0024).abs() < 1e-12);
-        assert!((plate.pressed_area(0.003) / 0.0024 - 1.0).abs() < 1e-9 && (plate.pressed_area(0.008) / 0.0012 - 1.0).abs() < 1e-9);
+        assert!((plate.pressed_area(0.003, 1000.0) / 0.0024 - 1.0).abs() < 1e-9 && (plate.pressed_area(0.008, 1000.0) / 0.0012 - 1.0).abs() < 1e-9);
         // Under a top that rises from 2 to 10 mm a quarter of the flat has less than 4 mm over it.
         let mut wedge = crate::build_box_geometry_mm(60.0, 40.0, 10.0);
         wedge.positions_m.iter_mut().filter(|p| p[0] == 0.0 && p[2] > 0.0).for_each(|p| p[2] = 0.002);
@@ -983,16 +1215,16 @@ pub mod tests {
     /// would resolve it when it cannot.
     #[test]
     fn a_patch_too_small_for_the_run_names_a_duration_that_resolves_it() {
-        let patch = Patch { from: [0.0; 3], to: [0.0; 3], half_width: 1e-4, fineness: POINT_SIZE };
+        let patch = Patch { from: [0.0; 3], to: [0.0; 3], half_width: 1e-4, fineness: POINT_SIZE, coarsest: POINT_RESOLVED * POINT_SIZE };
         let budget = |time_s: f64| Budget { coarseness: 1.0, mesh_size: 1e-3, wall_elements: WALL_ELEMENTS, time_s, wave_speed: 5900.0 };
         let short = patch.refinement(budget(50e-6));
         assert!((short.size - POINT_SIZE * 1e-4).abs() < 1e-12 && short.unresolved.is_none(), "{short:?}");
         let long = patch.refinement(budget(2e-3));
         let Some(Unresolved::Duration(share)) = long.unresolved else { panic!("{long:?}") };
-        assert!(long.size > RESOLVED * POINT_SIZE * 1e-4 && share < 1.0, "{long:?}");
+        assert!(long.size > patch.coarsest_size() && share < 1.0, "{long:?}");
         assert!(patch.refinement(budget(0.999 * share * 2e-3)).unresolved.is_none());
         // Along a line of 1 m elements for a patch that narrow are too many, in the shortest run too.
-        let line = Patch { to: [1.0, 0.0, 0.0], fineness: LINE_SIZE, ..patch };
+        let line = Patch { to: [1.0, 0.0, 0.0], fineness: LINE_SIZE, coarsest: RESOLVED * LINE_SIZE, ..patch };
         for time_s in [1e-6, 2e-3] {
             assert_eq!(line.refinement(budget(time_s)).unresolved, Some(Unresolved::Length));
         }

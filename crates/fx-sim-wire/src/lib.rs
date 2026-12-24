@@ -1345,6 +1345,9 @@ pub struct WireResultSummary {
     pub mesh_elapsed_ms: u64,
     pub solve_elapsed_ms: u64,
     pub warnings: Vec<String>,
+    /// Remarks that do not question a result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Optional relative path to the binary exterior surface result field (`surface_field.bin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_field_file: Option<String>,

@@ -149,6 +149,7 @@ pub fn solve_modal_job(job: &WireJob, prepared: Prepared, progress: ProgressSink
         mesh_elapsed_ms,
         solve_elapsed_ms,
         warnings,
+        notes: Vec::new(),
         surface_field_file: Some("surface_field.bin".into()),
         surface_max_von_mises_pa: 0.0,
         stress_is_nodal_averaged: false,

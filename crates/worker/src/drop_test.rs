@@ -34,20 +34,26 @@
 //!   ([`contact_mesh_warning`]);
 //! - a flat landing with too few elements through the wall over it or across it, whose force reads
 //!   low ([`flat_warning`]);
+//! - the stress of a wave that crosses a wall with fewer than three elements through it
+//!   ([`wave_stress_warning`]);
+//! - a flat face that lands a hair off level, whose force depends strongly on the angle
+//!   ([`tilt_warning`]);
 //! - a peak that comes from a place the mesh was not made for, such as a second blow
 //!   ([`elsewhere_warning`]);
-//! - a peak where a rounded surface touches along a line: the force is sound, the stress only
-//!   within about a quarter ([`line_warning`]);
+//! - a peak where a rounded surface touches along a line: the force is sound, the stress off by a
+//!   quarter or more ([`line_warning`]);
 //! - a peak stress at a sharp inner corner ([`inner_corner_warning`]);
 //! - elements that disagree about the peak stress ([`stress_spread_warning`]);
-//! - stress spikes shorter than the averaging window ([`spike_warning`]);
+//! - a stress spike shorter than the averaging window that alone passes the yield strength
+//!   ([`spike_remark`]);
 //! - bodies whose own averaging windows differ widely ([`window_warning`]);
-//! - a run that ends while the part still presses on the floor, or comes down for another blow
-//!   ([`next_blow_warning`]).
+//! - a run that ends while the part still presses on the floor, comes down for another blow
+//!   ([`next_blow_warning`]) or carries a stress that may still rise ([`late_peak_warning`]).
 //!
 //! These are judged for each body and each place it lands on, and name the body when there are
-//! several. Two notes go with every result: how fast the part left the floor and what energy the
-//! model's floor took ([`rebound_note`]), and that quadratic elements were used. A drop too large to finish is
+//! several, and listed with the gravest first ([`Doubt`]). What does not question a result is a note:
+//! how fast the part left the floor and what energy the model's floor took ([`rebound_note`]), spikes
+//! below the yield strength, frames too far apart to show the impact, and which elements were used. A drop too large to finish is
 //! refused before it starts: [`MAX_DROP_INCREMENTS`], [`MAX_ELEMENT_UPDATES`], [`MAX_DROP_MEMORY`].
 //!
 //! Results: `surface_field.bin` (`FXSF` v2) has up to `frames` frames (plus the peak-stress frame
@@ -74,6 +80,7 @@ use fx_sim_wire::{
 use crate::assembly::Assembly;
 use crate::drop_contact::{self, Budget, ELEMENT_VOLUME, Flat, PAD_ELEMENTS, Patch, Refinement, Strike, Unresolved};
 use crate::drop_elements::{self, Elements, Forces};
+use crate::drop_swing::Swing;
 use crate::drop_window::{self, DropFrame, Instant, NodalFrame, Observer, StressPeak};
 use crate::errors::WorkerError;
 use crate::oracles::{self, Check, OracleResult};
@@ -108,8 +115,8 @@ pub const MAX_DURATION_S: f64 = 1.0;
 pub const MAX_FLOOR_FRICTION: f64 = 2.0;
 /// Largest drop height (m) and clearance (m).
 pub const MAX_DROP_HEIGHT_M: f64 = 1_000.0;
-/// Increments between progress reports (matching `fieldcraft_explicit::integrate`).
-const PROGRESS_EVERY: u64 = 64;
+/// Time between progress reports, when a run also learns that it was told to stop.
+const PROGRESS_EVERY: time::Duration = time::Duration::from_millis(200);
 /// Relative tolerance for comparing integration times against scheduled boundaries.
 const SAME_TIME: f64 = 1e-12;
 /// The stable time increment of a run falling below this share of its first one means an element
@@ -154,9 +161,29 @@ const SPIKE_WARN: f64 = 0.1;
 /// A body whose centre still comes down at more than this share of the speed of the impact when the run
 /// ends has another blow before it.
 const NEXT_BLOW_SPEED: f64 = 0.02;
-/// Goes with every result on quadratic elements: older versions used linear ones without saying so.
+/// Goes with every result on quadratic elements: older versions used linear ones without saying so, and
+/// reported the highest value of any single time step.
 const QUADRATIC_NOTE: &str = "This drop test used quadratic elements, as the study's mesh settings ask. Earlier versions used linear elements \
-whatever the setting said, so a study run again gives other numbers, usually closer ones, and takes three to four times as long";
+whatever the setting said, and gave the highest stress and force of any single time step instead of a mean over a short time. A study run again \
+gives other numbers, usually closer ones, and takes two to seven times as long";
+/// Goes with every result on linear elements.
+const LINEAR_NOTE: &str = "The peak stress and floor force are means over a short time set by the part. Earlier versions gave the highest of any \
+single time step, which depended on the mesh, so a study run again gives other numbers, usually lower ones. This drop test used linear elements, \
+as the study's mesh settings ask; quadratic ones are more accurate";
+/// A stress that is still this share of the peak as the run ends may be on its way to a higher one.
+const STILL_HIGH: f64 = 0.9;
+/// Quadratic elements through a wall that resolve the stress of a wave that crosses it.
+const STRESS_WALL_ELEMENTS: f64 = 3.0;
+/// A flat that lands a little off level is told once its force is lower than the level one by this.
+const TILT_LOSS_WARN: f64 = 0.05;
+/// Facets up to this share of the half width `a` of a contact give a curved surface's force and stress:
+/// facets `e` wide stay `e²/8R` off a surface that is pressed in by `a²/R`, here 3% of it. At 1.07 half
+/// widths a ball gave 8% too much force and 20% too much stress, at 2.1 a stress 2.2 times too high.
+const FACETS_ACROSS: f64 = 0.5;
+/// Times in a run at which the bend of the bodies is read.
+const BENDS_READ: f64 = 1000.0;
+/// The mesh at a contact may be coarser than the size asked for by this factor: the mesher grades it.
+const MESHED: f64 = 1.2;
 /// Bodies whose averaging windows differ by more than this factor are reported: the shortest is
 /// used for all of them.
 const WINDOWS_DIFFER: f64 = 1.5;
@@ -169,6 +196,39 @@ const LINEAR_WALL_ELEMENTS: f64 = 3.0;
 const ELSEWHERE_WARN: f64 = 0.1;
 /// The floor taking more than this share of the impact's energy is a doubt about the rebound.
 const FLOOR_LOSS_WARN: f64 = 0.05;
+
+/// What a warning says may be wrong, the gravest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Doubt {
+    /// The run has not seen the whole impact.
+    Run,
+    /// The floor force, and the stress with it.
+    Force,
+    /// The peak stress or the safety factor.
+    Stress,
+    /// The mesh or the settings, whatever that does to the results.
+    Setup,
+}
+
+/// What a result says beside its numbers.
+#[derive(Default)]
+struct Remarks {
+    warnings: Vec<(Doubt, String)>,
+    /// Remarks that do not question a result.
+    notes: Vec<String>,
+}
+
+impl Remarks {
+    fn warn(&mut self, doubt: Doubt, messages: impl IntoIterator<Item = String>) {
+        self.warnings.extend(messages.into_iter().map(|m| (doubt, m)));
+    }
+
+    /// The warnings, the gravest first, and the notes.
+    fn lists(mut self) -> (Vec<String>, Vec<String>) {
+        self.warnings.sort_by_key(|(doubt, _)| *doubt);
+        (self.warnings.into_iter().map(|(_, m)| m).collect(), self.notes)
+    }
+}
 
 /// The settings of a drop test.
 #[derive(Debug, Clone, PartialEq)]
@@ -688,16 +748,24 @@ one has a radius), or read the stress away from it"
     )
 }
 
-/// The warning for a peak stress at a rounded surface that touches the floor along a line. The mesh
-/// there is sized for the force: elements fit for the stress would be too many. On the validation
-/// cylinders the force was within 1% from one mesh to the next and the stress within 25%.
-fn line_warning(of_body: &str, half_width_m: f64) -> String {
-    format!(
-        "The peak stress{of_body} is where a rounded surface touches the floor along a line, over a strip only about {:.3} mm wide. The elements \
-there are fine enough for the floor force but not for the stress: take it as within about a quarter, and add a finer mesh on that face (+ Refine \
-Face in the Mesh section) and compare for a closer one",
-        2e3 * half_width_m
-    )
+/// The warning for a peak stress at a rounded surface that touches the floor along a line, with
+/// elements of `size` there. The mesh there is sized for the force: elements fit for the stress would be
+/// too many. On the validation cylinders the force was within 1% from one mesh to the next and the
+/// stress within 25%. With elements of 0.4 half widths a steel roller of 10 by 3 mm gave 1.58
+/// times Hertz's stress of a long roller at its ends, where the material is free to give way sideways, and
+/// 1.03 times half way between them.
+fn line_warning(of_body: &str, patch: &Patch, size: f64) -> Option<String> {
+    (size > MESHED * patch.stress_size()).then(|| {
+        format!(
+            "The peak stress{of_body} is where a rounded surface touches the floor along a line, over a strip only about {:.3} mm wide. The \
+elements there are about {:.3} mm, fine enough for the floor force but not for the stress. Along the strip it may be off by a quarter. At an \
+end of the strip, or when the strip lies at an angle to the floor, the stress is far higher, about 1.6 times at the square end of a level roller, \
+and such a mesh can miss that. For a closer value, add a mesh of about {:.3} mm on that strip {REFINE_CONTACT}",
+            2e3 * patch.half_width,
+            1e3 * size,
+            0.9e3 * patch.stress_size()
+        )
+    })
 }
 
 /// Whether mesh node `node` is within [`PEAK_NEAR_CONTACT_SIZES`] element sizes, or half widths, of
@@ -717,74 +785,187 @@ fn longest_edge_at(qmesh: &fieldcraft_mesh::tet::QualityMesh, node: usize) -> f6
 /// A duration (s) in milliseconds that is no longer than it, to three digits.
 fn no_longer_ms(duration_s: f64) -> String {
     let ms = 1e3 * duration_s;
+    if !(ms.is_finite() && ms >= 1e-9) {
+        return "0".into();
+    }
     let step = 10f64.powf(ms.log10().floor() - 2.0);
-    let digits = (-step.log10().round()).max(0.0) as usize;
+    let digits = (-step.log10().round()).clamp(0.0, 12.0) as usize;
     format!("{:.digits$}", (ms / step * (1.0 + 1e-9)).floor() * step)
 }
 
-/// The warning when the mesh does not resolve a place where a body (`of_body` names it) lands in a
-/// run of `duration_s`, whose impact needs the first `needed_s` of it.
-fn contact_mesh_warning(of_body: &str, strike: &Strike, refinement: Option<&Refinement>, (duration_s, needed_s): (f64, f64)) -> Option<String> {
-    match (strike, refinement) {
-        (Strike::Rounded(patch) | Strike::Corner(patch) | Strike::Edge(patch), Some(Refinement { size, unresolved: Some(why), .. })) => {
+/// How to refine around a contact. A mesh size belongs to a whole face, and a ball or a roller has one
+/// face that is far larger than its contact: on all of it such elements would be too many for the caps.
+const REFINE_CONTACT: &str = "(+ Refine Face in the Mesh section; if the face is much larger than the contact, first divide it with Split Face so that \
+only the part around the contact gets this mesh)";
+
+/// The size of the elements around a place, and what the run needs of its duration.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    /// The mean size of the elements at the contact (m).
+    size: f64,
+    /// The smaller half width of the contact as the run had it (m), for a surface whose shape gives none.
+    half_width: f64,
+    duration_s: f64,
+    /// A run shorter than this would lose the peak of the floor force; of the stress as well.
+    force_s: f64,
+    stress_s: f64,
+}
+
+impl Seen {
+    /// What to do about a mesh that a run of this `duration_s` (if there is one short enough) would refine
+    /// by itself: shorten the run if that keeps both peaks, else do as `refine` says for those it loses.
+    fn advice(&self, duration_s: Option<f64>, refine: &str) -> String {
+        let Some(d) = duration_s.filter(|d| *d >= self.force_s) else { return format!("To resolve it, {refine}") };
+        let ms = no_longer_ms(d);
+        if d >= self.stress_s {
+            format!("Shorten the simulated duration to about {ms} ms, which refines the mesh there automatically")
+        } else {
+            format!(
+                "The highest stress comes {:.3} ms into the run, too late for a run that could afford smaller ones. For the floor force, run the first \
+{ms} ms in a study of its own, which refines the mesh there automatically; for the stress, {refine}",
+                1e3 * self.stress_s
+            )
+        }
+    }
+}
+
+/// The warning when the mesh does not resolve a place where a body (`of_body` names it) lands.
+fn contact_mesh_warning(of_body: &str, strike: &Strike, refinement: Option<&Refinement>, seen: Seen) -> Option<String> {
+    match strike {
+        Strike::Rounded(patch) | Strike::Corner(patch) | Strike::Edge(patch)
+            if patch.half_width > 0.0 && seen.size > MESHED * patch.coarsest_size() =>
+        {
             let small = format!(
                 "The surface{of_body} that strikes the floor touches it over a patch only about {:.3} mm wide, and the elements there are about \
-{:.3} mm: the floor force and the stress at the contact are not reliable",
+{:.3} mm: the floor force and the stress at the contact are not reliable. ",
                 2e3 * patch.half_width,
-                1e3 * size
+                1e3 * seen.size
             );
-            Some(match why {
-                Unresolved::Duration(share) if share * duration_s < needed_s => format!(
-                    "{small}. The impact lasts too long for the automatic mesh to afford smaller ones: add a finer mesh on that face (+ Refine Face \
-in the Mesh section) and compare"
+            let finer = format!("add a mesh of about {:.3} mm around the contact {REFINE_CONTACT}", 1e3 * patch.wanted_size());
+            Some(match refinement.and_then(|r| r.unresolved) {
+                Some(Unresolved::Length) => format!(
+                    "{small}A line of contact this long needs too many smaller ones, however short the run: drop a shorter piece of the part, with its \
+share of the mass, or {finer} and compare"
                 ),
-                Unresolved::Duration(share) => format!(
-                    "{small}; a run this long cannot afford smaller ones. Shorten the simulated duration to about {} ms, which refines the contact \
-automatically",
-                    no_longer_ms(share * duration_s)
-                ),
-                Unresolved::Length => format!(
-                    "{small}; a line of contact this long would need too many smaller ones, however short the run. Drop a shorter piece of the \
-part, with its share of the mass, or add a finer mesh on that face (+ Refine Face in the Mesh section) and compare"
-                ),
+                why => {
+                    let shorter = why.and_then(|w| if let Unresolved::Duration(share) = w { Some(share * seen.duration_s) } else { None });
+                    format!("{small}{}", seen.advice(shorter, &finer))
+                }
             })
         }
-        (Strike::Edge(patch), _) if patch.half_width > 0.0 => Some(format!(
+        Strike::Edge(patch) if patch.half_width > 0.0 => Some(format!(
             "A sharp edge{of_body} strikes the floor first: the plastic strain there gathers in the few elements along it and changes with the mesh \
 size; model the edge with its real radius for a value that settles"
         )),
-        (Strike::Edge(_), _) => Some(format!(
+        Strike::Edge(_) => Some(format!(
             "A sharp edge{of_body} strikes the floor first. A sharp edge touches a rigid floor along a line of no width, so the stress there has \
-no finite limit and keeps rising as the mesh is refined, and the floor force reads high and falls slowly with it; model the edge with its real \
-radius for values that settle"
+no finite limit and keeps rising as the mesh is refined, and the floor force changes slowly with it; model the edge with its real radius for \
+values that settle"
         )),
-        (Strike::Freeform(_), _) => Some(format!(
-            "The curved surface{of_body} that strikes the floor is not a sphere, cylinder or torus, so the size of its contact patch is not known and \
-the mesh there was not refined for it: the floor force and the stress at the contact may depend on the mesh; add a finer mesh on that face \
-(+ Refine Face in the Mesh section) and compare"
-        )),
+        Strike::Freeform(_) if seen.size > MESHED * drop_contact::POINT_RESOLVED * drop_contact::POINT_SIZE * seen.half_width => {
+            let wide = if seen.half_width > 0.5 * seen.size {
+                format!("It touched over about {:.3} mm", 2e3 * seen.half_width)
+            } else {
+                "It touched through hardly more than one mesh node".into()
+            };
+            Some(format!(
+                "The curved surface{of_body} that strikes the floor is not a sphere, cylinder or torus, so the mesh there was not refined for it. \
+{wide}, and the elements there are about {:.3} mm: the floor force and the stress at the contact may depend on the mesh. Add a mesh of about \
+{:.3} mm around the contact {REFINE_CONTACT} and compare",
+                1e3 * seen.size,
+                1e3 * (drop_contact::POINT_SIZE * seen.half_width).max(seen.size / 4.0)
+            ))
+        }
         _ => None,
     }
 }
 
+/// The warning when a curved surface whose shape the study does not carry touched the floor over a patch of
+/// this `half_width` (m) with too few of the flat facets, `across` wide, that stand for it. The mesh follows
+/// them, so a finer one settles on the values of a body with facets.
+fn facet_warning(of_body: &str, across: Option<f64>, half_width: f64) -> Option<String> {
+    let across = across.filter(|a| *a > FACETS_ACROSS * half_width)?;
+    let wanted = 0.8 * FACETS_ACROSS * half_width;
+    Some(format!(
+        "The curved surface{of_body} that strikes the floor is not a sphere, cylinder or torus, so the solver knows it only as flat facets, about \
+{:.3} mm across there, and it touched over about {:.3} mm. The floor force and the stress are those of the facets and their edges, however fine \
+the mesh is, and may be far off. Give the part a sphere, cylinder or torus there, or solve again with a chord tolerance about {:.0} times smaller \
+(`tolerance_absolute_mm` or `tolerance_relative` of `sim.solve`), which makes the facets there about {:.3} mm",
+        1e3 * across,
+        2e3 * half_width,
+        (across / wanted).powi(2).ceil(),
+        1e3 * wanted
+    ))
+}
+
+/// The mean size of the elements of a body (mesh elements `range`) that have a corner within `reach` of
+/// a place, at least of those nearest to it: `distance` gives how far a point is from the place.
+fn element_size_at(qmesh: &fieldcraft_mesh::tet::QualityMesh, range: &Range<usize>, reach: f64, distance: impl Fn([f64; 3]) -> f64) -> Option<f64> {
+    let elements = || {
+        qmesh.elements.get(range.clone()).unwrap_or_default().iter().filter_map(|c| {
+            let corner = |k: usize| qmesh.points.get(*c.get(k)? as usize).copied();
+            Some([corner(0)?, corner(1)?, corner(2)?, corner(3)?])
+        })
+    };
+    let far = |c: &[[f64; 3]; 4]| c.iter().map(|p| distance(*p)).fold(f64::INFINITY, f64::min);
+    let nearest = elements().map(|c| far(&c)).fold(f64::INFINITY, f64::min);
+    let within = reach.max(nearest * (1.0 + 1e-9));
+    let (volume, count) = elements().filter(|c| far(c) <= within).fold((0.0, 0usize), |(v, n), c| (v + tet_volume(&c), n + 1));
+    (count > 0).then(|| (volume / count as f64 / ELEMENT_VOLUME).cbrt())
+}
+
+fn tet_volume([p, q, r, s]: &[[f64; 3]; 4]) -> f64 {
+    let edge = |a: &[f64; 3]| -> [f64; 3] { std::array::from_fn(|k| a[k] - p[k]) };
+    let ([a, b, c], [d, e, f], [g, h, i]) = (edge(q), edge(r), edge(s));
+    (a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)).abs() / 6.0
+}
+
+/// The mesh nodes of a body (mesh nodes `range`) that touched the floor in the `first_blow` and are
+/// nearer to `strike` than to its other `places`.
+fn touched_nearest(
+    qmesh: &fieldcraft_mesh::tet::QualityMesh,
+    range: Option<&Range<usize>>,
+    first_blow: &[bool],
+    strike: &Strike,
+    places: &[Landing],
+) -> Vec<[f64; 3]> {
+    let touched = range.into_iter().flat_map(|r| r.clone()).filter(|i| first_blow.get(*i).copied().unwrap_or(false));
+    let points = touched.filter_map(|i| qmesh.points.get(i).copied());
+    points.filter(|p| places.iter().all(|(other, _)| strike.distance(*p) <= other.distance(*p))).collect()
+}
+
+/// The smaller half width of an even patch with the points `touched`, seen along `n`: twice the least
+/// spread of its points about their middle, which is right for an ellipse.
+fn least_half_width(touched: &[[f64; 3]], n: [f64; 3]) -> f64 {
+    let count = touched.len().max(1) as f64;
+    let middle: [f64; 3] = std::array::from_fn(|k| touched.iter().map(|p| p[k]).sum::<f64>() / count);
+    let e1 = if n[0].abs() < 0.6 { [0.0, n[2], -n[1]] } else { [-n[2], 0.0, n[0]] };
+    let e1 = e1.map(|c| c / vec3_norm(e1));
+    let e2 = [n[1] * e1[2] - n[2] * e1[1], n[2] * e1[0] - n[0] * e1[2], n[0] * e1[1] - n[1] * e1[0]];
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    for p in touched {
+        let along = |e: [f64; 3]| (0..3).map(|k| (p[k] - middle[k]) * e[k]).sum::<f64>();
+        let (x, y) = (along(e1), along(e2));
+        (xx, xy, yy) = (xx + x * x / count, xy + x * y / count, yy + y * y / count);
+    }
+    let least = 0.5 * (xx + yy) - (0.25 * (xx - yy).powi(2) + xy * xy).sqrt();
+    2.0 * least.max(0.0).sqrt()
+}
+
 /// The mean size of the elements that lie on `flat`, one of the landings of the body with the mesh
 /// elements `range`: the side of a tetrahedron of a good mesh with their mean volume.
-fn element_size_on(qmesh: &fieldcraft_mesh::tet::QualityMesh, range: &Range<usize>, flat: &Flat, n: [f64; 3]) -> Option<f64> {
+fn element_size_on(qmesh: &fieldcraft_mesh::tet::QualityMesh, range: &Range<usize>, flat: &Flat) -> Option<f64> {
     let point = |i: u32| qmesh.points.get(i as usize).copied();
-    let along = |p: [f64; 3]| (0..3).map(|k| p[k] * n[k]).sum::<f64>();
-    let level = along(flat.triangles.first()?[0]);
     let tolerance = floor_tolerance(&qmesh.points);
     let (mut volume, mut count) = (0.0, 0usize);
     for face in qmesh.boundary.iter().filter(|f| range.contains(&(f.tet as usize))) {
         let Some(corners) = qmesh.elements.get(face.tet as usize).and_then(|c| c.get(..4)) else { continue };
-        let on = |(k, i): (usize, &u32)| k == usize::from(face.opposite) || point(*i).is_some_and(|p| (along(p) - level).abs() <= tolerance);
+        let on = |(k, i): (usize, &u32)| k == usize::from(face.opposite) || point(*i).is_some_and(|p| flat.distance(p) <= tolerance);
         if !corners.iter().enumerate().all(on) {
             continue;
         }
         if let [Some(p), Some(q), Some(r), Some(s)] = [corners[0], corners[1], corners[2], corners[3]].map(point) {
-            let edge = |a: [f64; 3]| -> [f64; 3] { std::array::from_fn(|k| a[k] - p[k]) };
-            let ([a, b, c], [d, e, f], [g, h, i]) = (edge(q), edge(r), edge(s));
-            volume += (a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)).abs() / 6.0;
+            volume += tet_volume(&[p, q, r, s]);
             count += 1;
         }
     }
@@ -802,7 +983,8 @@ struct PlaneWave {
 /// The warning when a body (`of_body` names it) lands flat on a wall or a small pad that elements of
 /// size `h` do not resolve. A wave through fewer than [`wall_elements`] is smeared over a time as
 /// long as the wall stays on the floor, so its force reads low.
-fn flat_warning(of_body: &str, flat: &Flat, (h, quadratic): (f64, bool), wave: Option<PlaneWave>, shorten: Option<f64>) -> Option<String> {
+fn flat_warning(of_body: &str, flat: &Flat, quadratic: bool, wave: Option<PlaneWave>, shorten: Option<f64>, seen: Seen) -> Option<String> {
+    let h = seen.size;
     let needed = wall_elements(quadratic);
     let (wall, width) = (flat.wall(), flat.width);
     let thin = wall < ENOUGH_ELEMENTS * needed * h;
@@ -810,12 +992,16 @@ fn flat_warning(of_body: &str, flat: &Flat, (h, quadratic): (f64, bool), wave: O
     if !thin && !small {
         return None;
     }
+    // A face that comes down over a longer time than the wave stays in the wall gives the same force
+    // however the mesh smears the wave.
+    let low = flat.is_level() || wave.as_ref().is_some_and(|w| w.given_n < w.force_n);
     let what = if thin {
         format!(
             "The part{of_body} lands flat on a wall about {:.3} mm thick with only about {:.1} elements through it ({needed} are needed): the mesh \
-smears the pressure wave, and the peak floor force reads low",
+smears the pressure wave, and the peak floor force {}",
             1e3 * wall,
-            wall / h
+            wall / h,
+            if low { "reads low" } else { "may depend on the mesh" }
         )
     } else {
         format!(
@@ -827,19 +1013,51 @@ force and the stress there may depend on the mesh",
     };
     let theory = wave.filter(|w| thin && w.given_n < w.force_n).map_or(String::new(), |w| {
         format!(
-            ". It lies between the {} given here and the {} of a plane wave (ρ c v A), up to {:.0}% higher",
+            ". It lies between the {} given here and the {} of a plane wave (ρ c v A, the most an elastic plate can give), up to {:.0}% higher",
             force_label(w.given_n),
             force_label(w.force_n),
             100.0 * (w.force_n / w.given_n - 1.0)
         )
     });
     let size = (wall / needed).min(width / PAD_ELEMENTS);
-    let advice = match shorten {
-        _ if !quadratic => "switch the study to quadratic elements, or ".into(),
-        Some(d) => format!("shorten the simulated duration to about {} ms, which refines the mesh there automatically, or ", no_longer_ms(d)),
-        None => String::new(),
-    };
-    Some(format!("{what}{theory}. The peak stress is not reliable either; {advice}use a mesh size of about {:.2} mm on that face", 1e3 * size))
+    let finer = format!("use a mesh size of about {:.2} mm on that face", 1e3 * size);
+    let advice = if quadratic { seen.advice(shorten, &finer) } else { format!("Switch the study to quadratic elements, or {finer}") };
+    Some(format!("{what}{theory}. The peak stress is not reliable either. {advice}"))
+}
+
+/// The warning when the peak stress of a body is that of the wave from its flat landing, and the wall it
+/// crosses has too few quadratic elements of `size` through it for the stress though enough for the
+/// force. Two gave stresses 17 to 24% above a finite-difference solution, three 3%.
+fn wave_stress_warning(of_body: &str, flat: &Flat, size: f64) -> Option<String> {
+    let wall = flat.wall();
+    (wall < ENOUGH_ELEMENTS * STRESS_WALL_ELEMENTS * size).then(|| {
+        format!(
+            "The peak stress{of_body} comes as the pressure wave of the landing crosses a wall about {:.3} mm thick with only about {:.1} elements \
+through it: enough for the floor force, but the stress may read up to about a quarter high. Use a mesh of about {:.2} mm on that face for the stress",
+            1e3 * wall,
+            wall / size,
+            1e3 * wall / STRESS_WALL_ELEMENTS
+        )
+    })
+}
+
+/// The warning when a flat face lands almost but not quite level, and the floor force falls more than
+/// [`TILT_LOSS_WARN`] short of the `level` one of a plane wave (N): a part that lands level all at
+/// once may give many times the force of one that is off by a hair.
+fn tilt_warning(of_body: &str, flat: &Flat, given_n: f64, level: Option<f64>) -> Option<String> {
+    if flat.is_level() || level.is_some_and(|l| given_n >= (1.0 - TILT_LOSS_WARN) * l) {
+        return None;
+    }
+    let degrees = flat.tilt.to_degrees();
+    let digits = (2.0 - degrees.log10().floor()).clamp(0.0, 9.0) as usize;
+    let much = level.map_or_else(
+        || "exactly level it may be many times higher".into(),
+        |l| format!("{} here, and up to {} (a plane wave, ρ c v A) if it lands exactly level", force_label(given_n), force_label(l)),
+    );
+    Some(format!(
+        "The flat face{of_body} that strikes the floor is {degrees:.digits$}° off level, so one side touches first and the contact runs across it. \
+The floor force depends strongly on so small an angle, and on the mesh: {much}. Make the face level with the floor, or compare a few angles"
+    ))
 }
 
 /// A force with at least three digits.
@@ -917,14 +1135,16 @@ fn stress_spread_warning(doubtful: &[(String, f64)], quadratic: bool) -> Option<
     ))
 }
 
-/// The warning when the mean stress of a body of `material` over an eighth of the averaging window
-/// (`spike`, Pa) exceeds its reported `peak` (Pa).
-fn spike_warning(of_body: &str, window_s: f64, (spike, peak): (f64, f64), material: &WireMaterial) -> Option<String> {
+/// The remark when the mean stress of a body of `material` over an eighth of the averaging window
+/// (`spike`, Pa) exceeds its reported `peak` (Pa), and whether it questions a result. Every flat landing
+/// has such a spike: a wave front is shorter than any window that belongs to the part. It questions
+/// the result only when it alone passes the yield strength.
+fn spike_remark(of_body: &str, window_s: f64, (spike, peak): (f64, f64), material: &WireMaterial) -> Option<(bool, String)> {
     if spike.is_nan() || spike <= (1.0 + SPIKE_WARN) * peak {
         return None;
     }
     let above = material.yield_pa.is_some_and(|y| peak <= y && y < spike);
-    Some(format!(
+    let said = format!(
         "The stress{of_body} is averaged over {:.2} µs, a time set by the part's size and sound speed: {:.0} MPa. Averaged over an eighth of that, \
 as a wave front passes, it reached about {:.0} MPa{}, and single instants may go higher; such short spikes depend on the mesh and on how squarely \
 the part lands",
@@ -932,7 +1152,8 @@ the part lands",
         peak * 1e-6,
         spike * 1e-6,
         if above { ", which is above the yield strength" } else { "" }
-    ))
+    );
+    Some((above, said))
 }
 
 /// The warning when the bodies of an assembly are too different in size or sound speed for one
@@ -957,6 +1178,27 @@ fn still_in_contact_warning(run: &DropRun) -> Option<String> {
         "The part was still pressing on the floor when the simulated time ended: the peak stress and floor force may come later; lengthen the \
 duration until the part has rebounded"
             .into()
+    })
+}
+
+/// The warning when some bodies had not swung back from the blow as the run ended, or their stress
+/// peaked in its last averaging window or was still nearly as high there: a higher one may follow.
+fn late_peak_warning(run: &DropRun, name: impl Fn(usize) -> String) -> Option<String> {
+    let late = |b: &usize| {
+        let (Some(peak), Some(last)) = (run.body_peak.get(*b), run.body_last.get(*b)) else { return false };
+        let struck = run.body_contacted.get(*b) == Some(&true) && peak.von_mises > 0.0;
+        let bends = run.swing.turned_at(*b).is_some_and(|t| t > run.time);
+        struck && (bends || peak.at >= run.time - run.window_s || *last >= STILL_HIGH * peak.von_mises)
+    };
+    let bodies: Vec<String> = (0..run.body_peak.len()).filter(late).map(name).collect();
+    (run.completed && !run.ended_in_contact && !bodies.is_empty()).then(|| {
+        let of = bodies.join(" and");
+        let back = (0..run.body_peak.len()).filter_map(|b| run.swing.turned_at(b)).fold(0.0, f64::max);
+        let least = if back > run.time { format!(" to at least {} ms and", no_longer_ms(1.01 * back)) } else { String::new() };
+        format!(
+            "The highest stress{of} may come later than the simulated time: as it ended, the part{of} had not swung back from the blow yet, or its stress was \
+at or near its highest; lengthen the duration{least} until the part has swung back"
+        )
     })
 }
 
@@ -1146,6 +1388,21 @@ impl ContactTracker {
     }
 }
 
+/// Says when [`PROGRESS_EVERY`] has passed. A count of increments would not do: one of a large mesh
+/// takes a thousand times as long as one of a small one.
+#[derive(Default)]
+struct Pulse(Option<time::Instant>);
+
+impl Pulse {
+    fn due(&mut self, now: time::Instant) -> bool {
+        let due = self.0.is_none_or(|last| now.duration_since(last) >= PROGRESS_EVERY);
+        if due {
+            self.0 = Some(now);
+        }
+        due
+    }
+}
+
 /// Times at a fixed interval: whether `t` has reached the next one.
 struct Schedule {
     interval: f64,
@@ -1214,7 +1471,7 @@ struct Elsewhere {
 }
 
 impl Elsewhere {
-    fn new(qmesh: &fieldcraft_mesh::tet::QualityMesh, bodies: &[Range<usize>], landings: &[Vec<Landing>], n: [f64; 3]) -> Self {
+    fn new(qmesh: &fieldcraft_mesh::tet::QualityMesh, bodies: &[Range<usize>], landings: &[Vec<Landing>]) -> Self {
         let points = qmesh.points.clone();
         let mut size = vec![0.0f64; points.len()];
         for c in &qmesh.elements {
@@ -1229,7 +1486,7 @@ impl Elsewhere {
         }
         let expected = points.iter().zip(&size).enumerate().map(|(i, (p, size))| {
             let places = bodies.iter().position(|r| r.contains(&i)).and_then(|b| landings.get(b));
-            places.is_none_or(|places| places.is_empty() || places.iter().any(|(strike, _)| strike.covers(*p, n, *size)))
+            places.is_none_or(|places| places.is_empty() || places.iter().any(|(strike, _)| strike.covers(*p, *size)))
         });
         let expected = expected.collect();
         Self {
@@ -1318,10 +1575,16 @@ struct DropRun {
     body_peak_elsewhere: Vec<Option<f64>>,
     body_contacted: Vec<bool>,
     body_peak: Vec<StressPeak>,
+    /// Highest stress of each body over the last window of the run (Pa).
+    body_last: Vec<f64>,
+    /// How the bodies bend after the blow.
+    swing: Swing,
+    /// The nodes that touched the floor in the first blow.
+    first_blow: Vec<bool>,
     /// Highest stress of each body over an eighth of the window (Pa).
     body_momentary: Vec<f64>,
     body_peak_disp: Vec<f64>,
-    warnings: Vec<String>,
+    warnings: Vec<(Doubt, String)>,
 }
 
 /// The averaging window of the stress and floor force that suits each body: `3 V / (A c_L)`
@@ -1484,7 +1747,8 @@ fn integrate_drop_streaming(
     (landings, gravity): (&[Vec<Landing>], f64),
 ) -> Result<DropRun, WorkerError> {
     check_memory(qmesh, s.frames)?;
-    let (mut elements, external, mut warnings) = elements_and_loads(s, model, qmesh, layout, limits)?;
+    let (mut elements, external, warnings) = elements_and_loads(s, model, qmesh, layout, limits)?;
+    let mut warnings: Vec<(Doubt, String)> = warnings.into_iter().map(|w| (Doubt::Setup, w)).collect();
     let step = model.step(DROP_STEP).ok_or_else(|| WorkerError::Internal("the drop test has no explicit step".into()))?;
     let Procedure::ExplicitDynamic(settings) = &step.procedure else {
         return Err(WorkerError::Internal("the drop test step is not explicit".into()));
@@ -1503,7 +1767,7 @@ fn integrate_drop_streaming(
     let windows = averaging_windows(qmesh, layout);
     let window = windows.iter().copied().filter(|w| w.is_finite() && *w > 0.0).reduce(f64::min);
     let window = window.ok_or_else(|| WorkerError::Internal("the drop test mesh has no volume".into()))?;
-    warnings.extend(window_warning(&windows, &layout.ids));
+    warnings.extend(window_warning(&windows, &layout.ids).map(|w| (Doubt::Force, w)));
 
     let mass = elements.mass.clone();
     let n = NODE_DOFS * mass.len();
@@ -1524,7 +1788,7 @@ fn integrate_drop_streaming(
     let mut body_contacted = vec![false; node_ranges.len()];
     let mut body_peak_disp_sq = vec![0.0f64; node_ranges.len()];
     let total_mass: f64 = mass.iter().sum();
-    let mut elsewhere = Elsewhere::new(qmesh, &node_ranges, landings, n_unit);
+    let mut elsewhere = Elsewhere::new(qmesh, &node_ranges, landings);
     let mut forces = Forces::zeros(n);
     let mut previous = Forces::zeros(n);
     let mut u = vec![0.0; n];
@@ -1566,12 +1830,19 @@ fn integrate_drop_streaming(
     let mut min_dt_s = initial_increment;
 
     let mut touching = false;
+    let mut first_blow = vec![false; mass.len()];
+    let touch = |node: usize, blows: &mut Vec<bool>| {
+        if let Some(t) = blows.get_mut(node) {
+            *t = true;
+        }
+    };
     let mut free = vec![0.0; n];
     accelerate(&external, &forces, &mass, &v0, 0.5 * dt_half, &mut free);
     let mut v_half = free.clone();
     let mut touched = |node: usize| {
         touching = true;
         elsewhere.touch(node, 0.0);
+        touch(node, &mut first_blow);
         if let Some(flag) = body_of(node).and_then(|b| body_contacted.get_mut(b)) {
             *flag = true;
         }
@@ -1593,21 +1864,24 @@ fn integrate_drop_streaming(
     observer.request_frame(Instant { time: 0.0, u: &u, energies: energy }, &elements);
     let mut stressed = !falls_freely;
 
+    let mut swing = Swing::new(&node_ranges);
+    let mut swing_due = Schedule { interval: end / BENDS_READ, next: 0.0 };
     let mut frames_due = Schedule { interval: settings.output_interval(), next: settings.output_interval() };
     let mut t = 0.0;
     let mut increments = 0u64;
     let mut v_now = v0;
     let mut completed = true;
     let mut v_new = vec![0.0; n];
+    let mut pulse = Pulse::default();
     fieldcraft_model::progress::stage("Time", Some(end), "");
     loop {
-        if increments.is_multiple_of(PROGRESS_EVERY) {
+        if pulse.due(time::Instant::now()) {
             fieldcraft_model::progress::count(t);
             fieldcraft_model::progress::check().map_err(|e| explicit_error(fieldcraft_explicit::Error::Model(e)))?;
         }
         if increments >= max_increments {
             completed = false;
-            warnings.push(format!("stopped at time {t:.6e} after {increments} increments (the cap); the step ends at {end:.6e}"));
+            warnings.push((Doubt::Run, format!("stopped at time {t:.6e} after {increments} increments (the cap); the step ends at {end:.6e}")));
             break;
         }
         for ((x, dx), v) in u.iter_mut().zip(du.iter_mut()).zip(&v_half) {
@@ -1631,9 +1905,13 @@ fn integrate_drop_streaming(
         let dt_n = 0.5 * (dt_half + dt_next);
         accelerate(&external, &forces, &mass, &v_half, dt_n, &mut free);
         v_new.clone_from(&free);
+        let first = contact_tracker.episode_count == 0;
         let mut touched = |node: usize| {
             touching = true;
             elsewhere.touch(node, t);
+            if first {
+                touch(node, &mut first_blow);
+            }
             if let Some(flag) = body_of(node).and_then(|b| body_contacted.get_mut(b)) {
                 *flag = true;
             }
@@ -1673,6 +1951,9 @@ fn integrate_drop_streaming(
                 *peak = peak.max(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
             }
         }
+        if stressed && (swing_due.due(t) || last) {
+            swing.follow(&qmesh.points, (&u, &forces.stress), &mass, &body_contacted, t);
+        }
         let now = Instant { time: t, u: &u, energies: energy };
         if frames_due.due(t) || last {
             observer.request_frame(now, &elements);
@@ -1700,10 +1981,15 @@ fn integrate_drop_streaming(
     contact_tracker.close_episode();
     let error = energy.relative_error(initial_kinetic);
     if error > BALANCE_TOLERANCE {
-        warnings.push(format!("the energy balance is off by {:.2}% of the largest energy (kinetic, internal or work)", 100.0 * error));
+        let off = format!("the energy balance is off by {:.2}% of the largest energy (kinetic, internal or work)", 100.0 * error);
+        warnings.push((Doubt::Force, off));
     }
     let body_peak_disp: Vec<f64> = body_peak_disp_sq.into_iter().map(f64::sqrt).collect();
     let Observer { frames, peak_frame, momentary: body_momentary, peaks: body_peak, .. } = observer;
+    // The last frame was asked for at the end of the run: its stress is the mean over the last window.
+    let last = frames.last().map(|f| f.nodal.von_mises.as_slice()).unwrap_or_default();
+    let highest_of = |r: &Range<usize>| last.get(r.clone()).unwrap_or_default().iter().copied().filter(|v| v.is_finite()).fold(0.0, f64::max);
+    let body_last = node_ranges.iter().map(highest_of).collect();
     Ok(DropRun {
         dof_count: n,
         frames,
@@ -1728,6 +2014,9 @@ fn integrate_drop_streaming(
         body_peak_elsewhere: elsewhere.peak_beside,
         body_contacted,
         body_peak,
+        body_last,
+        swing,
+        first_blow,
         body_momentary,
         body_peak_disp,
         warnings,
@@ -1744,29 +2033,30 @@ fn finish(
     landings: &[Vec<Landing>],
     mut run: DropRun,
     v0: [f64; 3],
-    mut warnings: Vec<String>,
+    warnings: Vec<String>,
     timing: (u64, u64, Option<f64>),
 ) -> Result<SolveOutput, WorkerError> {
     let (mesh_elapsed_ms, solve_elapsed_ms, cad_volume_error_rel) = timing;
     let n_unit = s.unit_normal().unwrap_or([0.0, 0.0, 1.0]);
     let n = qmesh.points.len();
-    warnings.append(&mut run.warnings);
+    let mut said = Remarks::default();
+    said.warn(Doubt::Setup, warnings);
+    said.warnings.append(&mut run.warnings);
     if !run.completed {
-        warnings.push(format!(
+        let stopped = format!(
             "The drop test stopped at its cap of {} time increments, at t = {:.4e} s of {:.4e} s; shorten the duration or coarsen the mesh",
             run.increments, run.time, s.duration_s
-        ));
+        );
+        said.warn(Doubt::Run, [stopped]);
     }
 
     let plastic = layout.materials.iter().any(|m| nonlinear::fieldcraft_plastic(&job.analysis, m).is_some());
     let peak_contact_force_n = run.peak_contact_force_n;
     let floor_contact_detected = run.contact.detected || peak_contact_force_n > 0.0;
     if !floor_contact_detected {
-        warnings.push(
-            "No floor contact occurred during the simulated interval: the part did not reach the floor; lengthen the duration, lower the floor \
-clearance, or direct the initial velocity toward the floor"
-                .into(),
-        );
+        let missed = "No floor contact occurred during the simulated interval: the part did not reach the floor; lengthen the duration, lower the \
+floor clearance, or direct the initial velocity toward the floor";
+        said.warn(Doubt::Run, [missed.into()]);
     }
     let mass = run.total_mass;
     let launch_speed_m_s = Some(vec3_norm(v0));
@@ -1774,7 +2064,7 @@ clearance, or direct the initial velocity toward the floor"
     let impact_velocity_m_s = observed_impact_speed_m_s.unwrap_or(0.0);
     let peak_deceleration_g = if mass > 0.0 { peak_contact_force_n / (mass * G0) } else { 0.0 };
     let min_dt_s = run.min_dt_s;
-    warnings.extend(time_step_collapse_warning(min_dt_s, run.initial_increment));
+    said.warn(Doubt::Stress, time_step_collapse_warning(min_dt_s, run.initial_increment));
 
     let mut nodal = std::mem::take(&mut run.frames);
     let frame_peak = nodal.iter().map(|f| f.nodal.max_von_mises()).fold(0.0, f64::max);
@@ -1792,7 +2082,7 @@ clearance, or direct the initial velocity toward the floor"
             };
             let scope =
                 if run.completed { "throughout the run".to_owned() } else { format!("up to t = {:.4e} s (stopped at the increment cap)", run.time) };
-            warnings.push(format!(
+            said.notes.push(format!(
                 "The output frames are {:.1} µs apart, longer than the impact ({impact_desc}): the peak stress, safety factor and floor force are \
 tracked at every time step {scope} instead, and the peak-stress frame is added to the frames",
                 frame_spacing * 1e6
@@ -1838,80 +2128,109 @@ tracked at every time step {scope} instead, and the peak-stress frame is added t
         // The struck body's material says whether the contact yields.
         let struck = layout.node_ranges.iter().position(|r| r.contains(&c.node)).unwrap_or(0);
         at_a_point = Some(struck);
-        warnings.extend(point_contact_warning(c.touching, yields(struck)));
+        said.warn(Doubt::Stress, point_contact_warning(c.touching, yields(struck)));
     }
     let quadratic = qmesh.kind == fieldcraft_model::ElementKind::Tet10;
     let name = |b: usize| if layout.is_multi() { layout.ids.get(b).map(|id| format!(" of body '{id}'")).unwrap_or_default() } else { String::new() };
-    // A run shortened to less than this would lose its peak.
-    let needed_s = if run.ended_in_contact { f64::INFINITY } else { run.peak_force_at };
+    let late = late_peak_warning(&run, name);
+    // A run that ends sooner after a peak could not show that it was one.
+    let settled = |at: f64| at + 1.25 * run.window_s;
+    let force_s = if run.ended_in_contact { f64::INFINITY } else { settled(run.peak_force_at) };
+    let swung = (0..run.body_peak.len()).filter_map(|b| run.swing.turned_at(b)).fold(0.0, f64::max);
+    let stress_s =
+        if late.is_some() { f64::INFINITY } else { settled(run.body_peak.iter().map(|p| p.at).fold(0.0, f64::max)).max(force_s).max(swung) };
     let mut doubtful = Vec::new();
     for (b, places) in landings.iter().enumerate() {
         let name = name(b);
-        // A body that never reached the floor has no contact to resolve.
-        let mut said: Vec<String> = Vec::new();
-        if run.body_contacted.get(b).copied().unwrap_or(false) {
-            let speed = dilatational_wave_speed(material(b)).unwrap_or(0.0);
-            let area_pressed: f64 =
-                places.iter().map(|(s, _)| if let Strike::Face(f) = s { f.pressed_area(speed * run.window_s) } else { 0.0 }).sum();
-            for (strike, refinement) in places {
-                said.extend(contact_mesh_warning(&name, strike, refinement.as_ref(), (s.duration_s, needed_s)));
-                if let Strike::Face(flat) = strike
-                    && let Some(range) = layout.elem_ranges.get(b)
-                    && let Some(h) = element_size_on(qmesh, range, flat, n_unit)
-                {
-                    let only_flat = !layout.is_multi() && places.iter().all(|(s, _)| matches!(s, Strike::Face(_)));
-                    let force_n = material(b).density_kg_m3.unwrap_or(0.0) * speed * impact_velocity_m_s * area_pressed;
-                    let wave = only_flat.then_some(PlaneWave { force_n, given_n: peak_contact_force_n });
-                    let shorten = refinement.as_ref().and_then(|r| match r.unresolved {
-                        Some(Unresolved::Duration(share)) => Some(share * s.duration_s).filter(|d| *d >= needed_s),
-                        _ => None,
-                    });
-                    said.extend(flat_warning(&name, flat, (h, quadratic), wave, shorten));
-                }
-            }
-        }
         let Some(peak) = run.body_peak.get(b) else { continue };
-        for (strike, refinement) in places {
+        let range = layout.elem_ranges.get(b).cloned().unwrap_or(0..0);
+        // A body that never reached the floor has no contact to resolve.
+        let struck = run.body_contacted.get(b).copied().unwrap_or(false);
+        let speed = dilatational_wave_speed(material(b)).unwrap_or(0.0);
+        let ratio = speed / impact_velocity_m_s.max(f64::MIN_POSITIVE);
+        // The floor force of plane waves in every flat, with the waves `ratio` times faster than the
+        // body; with a ratio of zero all of them land at once.
+        let wave_force = |ratio: f64| -> f64 {
+            let area = |strike: &Strike| if let Strike::Face(f) = strike { f.pressed_area(speed * run.window_s, ratio) } else { 0.0 };
+            let pressed: f64 = places.iter().map(|(strike, _)| area(strike)).sum();
+            material(b).density_kg_m3.unwrap_or(0.0) * speed * impact_velocity_m_s * pressed
+        };
+        let flats = || places.iter().map(|(s, _)| if let Strike::Face(f) = s { Some(f) } else { None });
+        let only_flat = !layout.is_multi() && flats().all(|f| f.is_some());
+        let theory_holds = only_flat && flats().flatten().all(|f| f.outruns_waves(ratio));
+        let mut of_places: Vec<(Doubt, String)> = Vec::new();
+        let geometry = if job.bodies.is_empty() { Some(&job.geometry) } else { job.bodies.get(b).map(|b| &b.geometry) };
+        for (strike, refinement) in places.iter().filter(|_| struck) {
+            let half_width = match strike {
+                Strike::Face(_) => 0.0,
+                Strike::Freeform(_) => least_half_width(&touched_nearest(qmesh, layout.node_ranges.get(b), &run.first_blow, strike, places), n_unit),
+                Strike::Rounded(patch) | Strike::Corner(patch) | Strike::Edge(patch) => patch.half_width,
+            };
+            let size = match strike {
+                Strike::Face(flat) => element_size_on(qmesh, &range, flat),
+                _ => element_size_at(qmesh, &range, half_width, |p| strike.distance(p)),
+            };
+            let Some(size) = size else { continue };
+            let seen = Seen { size, half_width, duration_s: s.duration_s, force_s, stress_s };
+            let facets = if let (Strike::Freeform(at), Some(g)) = (strike, geometry) { drop_contact::facets_near(g, *at, half_width) } else { None };
+            let facets = facet_warning(&name, facets, half_width.max(0.25 * size));
+            let unresolved = facets.or_else(|| contact_mesh_warning(&name, strike, refinement.as_ref(), seen));
+            let beside = |patch: &Patch| near(qmesh, peak.node, patch);
             match strike {
-                Strike::Corner(patch) if at_a_point != Some(b) && near(qmesh, peak.node, patch) => said.push(corner_warning(&name, yields(b))),
+                Strike::Corner(patch) if at_a_point != Some(b) && beside(patch) => {
+                    of_places.push((Doubt::Stress, corner_warning(&name, yields(b))));
+                }
                 // Of a line that was not resolved, not even the force is sound, and that has been said.
-                Strike::Rounded(patch)
-                    if patch.is_line() && refinement.as_ref().is_none_or(|r| r.unresolved.is_none()) && near(qmesh, peak.node, patch) =>
-                {
-                    said.push(line_warning(&name, patch.half_width));
+                Strike::Rounded(patch) if patch.is_line() && unresolved.is_none() && beside(patch) => {
+                    of_places.extend(line_warning(&name, patch, size).map(|w| (Doubt::Stress, w)));
+                }
+                Strike::Face(flat) => {
+                    let level = only_flat.then(|| wave_force(0.0));
+                    of_places.extend(tilt_warning(&name, flat, peak_contact_force_n, level).map(|w| (Doubt::Force, w)));
+                    let wave = theory_holds.then(|| PlaneWave { force_n: wave_force(ratio), given_n: peak_contact_force_n });
+                    let shorten = refinement.as_ref().and_then(|r| if let Some(Unresolved::Duration(d)) = r.unresolved { Some(d) } else { None });
+                    let w = flat_warning(&name, flat, quadratic, wave, shorten.map(|share| share * s.duration_s), seen);
+                    // The stress of the first wave, up to the return of its echo from the top.
+                    let echo = run.contact.first + 1.5 * (run.window_s + 2.0 * flat.wall() / speed);
+                    let thin = || (quadratic && peak.at <= echo).then(|| wave_stress_warning(&name, flat, size)).flatten();
+                    of_places.extend(w.map(|w| (Doubt::Force, w)).or_else(|| Some((Doubt::Stress, thin()?))));
                 }
                 _ => {}
             }
+            of_places.extend(unresolved.map(|w| (Doubt::Force, w)));
         }
-        let geometry = if job.bodies.is_empty() { Some(&job.geometry) } else { job.bodies.get(b).map(|b| &b.geometry) };
         if let (Some(g), Some(p)) = (geometry, qmesh.points.get(peak.node))
             && drop_contact::inner_corner_near(g, *p, longest_edge_at(qmesh, peak.node))
         {
-            said.push(inner_corner_warning(&name, yields(b)));
+            of_places.push((Doubt::Stress, inner_corner_warning(&name, yields(b))));
         }
         // Equal places have equal doubts.
-        for (k, w) in said.iter().enumerate() {
-            if !said.iter().take(k).any(|before| before == w) {
-                warnings.push(w.clone());
+        for w in of_places {
+            if !said.warnings.contains(&w) {
+                said.warnings.push(w);
             }
         }
         if peak.von_mises > 0.0 && peak.spread > STRESS_SPREAD_WARN {
             doubtful.push((name.clone(), peak.spread));
         }
         let spike = run.body_momentary.get(b).copied().unwrap_or(0.0);
-        warnings.extend(spike_warning(&name, run.window_s, (spike, peak.von_mises), material(b)));
+        match spike_remark(&name, run.window_s, (spike, peak.von_mises), material(b)) {
+            Some((true, w)) => said.warn(Doubt::Stress, [w]),
+            Some((false, note)) => said.notes.push(note),
+            None => {}
+        }
     }
-    warnings.extend(stress_spread_warning(&doubtful, quadratic));
+    said.warn(Doubt::Stress, stress_spread_warning(&doubtful, quadratic));
     let beside: Vec<(usize, f64)> = run.body_peak_elsewhere.iter().enumerate().filter_map(|(b, t)| t.map(|t| (b, t))).collect();
     let after = if run.elsewhere_share > ELSEWHERE_WARN { run.peak_force_at } else { beside.first().map_or(0.0, |(_, t)| *t) };
     let bodies: Vec<String> = beside.iter().map(|(b, _)| name(*b)).collect();
-    warnings.extend(elsewhere_warning(run.elsewhere_share, &bodies, (after - run.contact.first).max(0.0)));
-    warnings.extend(rebound_note(&run, observed_impact_speed_m_s));
-    if quadratic {
-        warnings.push(QUADRATIC_NOTE.into());
-    }
-    warnings.extend(still_in_contact_warning(&run));
-    warnings.extend(next_blow_warning(&run, name));
+    let doubt = if run.elsewhere_share > ELSEWHERE_WARN { Doubt::Force } else { Doubt::Stress };
+    said.warn(doubt, elsewhere_warning(run.elsewhere_share, &bodies, (after - run.contact.first).max(0.0)));
+    said.warn(Doubt::Run, still_in_contact_warning(&run));
+    said.warn(Doubt::Run, next_blow_warning(&run, name));
+    said.warn(Doubt::Run, late);
+    said.notes.extend(rebound_note(&run, observed_impact_speed_m_s));
+    said.notes.push(if quadratic { QUADRATIC_NOTE } else { LINEAR_NOTE }.into());
 
     // Frames: at most `frames`, evenly thinned, keeping the first, the last, and the peak frame.
     let surface = SurfaceMesh::new(qmesh);
@@ -1952,8 +2271,10 @@ tracked at every time step {scope} instead, and the peak-stress frame is added t
     if plastic && let Some(p) = &peak_frame.nodal.plastic_strain {
         volume_fields.push((FIELD_PLASTIC_STRAIN, p));
     }
+    let mut unwritten = Vec::new();
     let volume_field: Option<WireVolumeField> =
-        volume_field::or_warn(volume_field::build(qmesh, &peak_frame.nodal.displacement, &volume_fields), &mut warnings);
+        volume_field::or_warn(volume_field::build(qmesh, &peak_frame.nodal.displacement, &volume_fields), &mut unwritten);
+    said.warn(Doubt::Setup, unwritten);
     let volume_vtu = if job.export_volume_vtu {
         // The surface frames' own field keys: the volume export names them as the surface export
         // does, and writes the displacement's magnitude and components as the frames have them.
@@ -2021,23 +2342,25 @@ tracked at every time step {scope} instead, and the peak-stress frame is added t
             let entry = peaks.entry(m.name.as_str()).or_insert((m, b.max_von_mises_pa));
             entry.1 = max_preserving_nan(entry.1, b.max_von_mises_pa);
         }
-        warnings.extend(peaks.values().filter_map(|(m, peak)| elastic_above_yield_warning(m, *peak)));
+        said.warn(Doubt::Stress, peaks.values().filter_map(|(m, peak)| elastic_above_yield_warning(m, *peak)));
     } else {
-        warnings.extend(elastic_above_yield_warning(&job.material, peak_von_mises_pa));
+        said.warn(Doubt::Stress, elastic_above_yield_warning(&job.material, peak_von_mises_pa));
     }
 
     if floor_contact_detected && !uncontacted_bodies.is_empty() {
         for name in &uncontacted_bodies {
-            warnings.push(format!(
+            let missed = format!(
                 "Body '{name}' did not contact the floor during the simulated interval ({:.4e} s): its floor impact was not captured; lengthen the \
 duration if every body should strike the floor",
                 run.time
-            ));
+            );
+            said.warn(Doubt::Run, [missed]);
         }
     }
 
+    let mut withheld: Vec<String> = Vec::new();
     let min_safety_factor = if !run.completed {
-        warnings.push(
+        withheld.push(
             "Safety factor withheld: the drop test stopped at the increment cap before reaching the requested duration, so later impacts or peak \
 stresses may not have been captured"
                 .into(),
@@ -2046,13 +2369,16 @@ stresses may not have been captured"
     } else if !floor_contact_detected {
         None
     } else if layout.is_multi() && !uncontacted_bodies.is_empty() {
-        warnings.push("Assembly safety factor withheld: not every body contacted the floor during the simulated interval".into());
+        withheld.push("Assembly safety factor withheld: not every body contacted the floor during the simulated interval".into());
         None
     } else if layout.is_multi() {
-        crate::complete_safety_factor(body_summaries.iter().map(|b| (b.id.as_str(), b.max_von_mises_pa, b.min_safety_factor)), &mut warnings)
+        crate::complete_safety_factor(body_summaries.iter().map(|b| (b.id.as_str(), b.max_von_mises_pa, b.min_safety_factor)), &mut withheld)
     } else {
         crate::body_safety_factor(job.material.yield_pa, peak_von_mises_pa)
     };
+
+    said.warn(Doubt::Run, withheld);
+    let (warnings, notes) = said.lists();
 
     let dofs = run.dof_count;
     let summary = WireResultSummary {
@@ -2079,6 +2405,7 @@ stresses may not have been captured"
         mesh_elapsed_ms,
         solve_elapsed_ms,
         warnings,
+        notes,
         surface_field_file: Some("surface_field.bin".into()),
         surface_max_von_mises_pa,
         stress_is_nodal_averaged: true,
@@ -2365,7 +2692,7 @@ mod tests {
         // The frames alone step over the impact: their peak is ringing after it.
         let frames_only = d.history.iter().filter(|p| p.max_von_mises_pa < d.peak_von_mises_pa).map(|p| p.max_von_mises_pa).fold(0.0, f64::max);
         assert!(frames_only < 0.9 * step_vm, "frames alone {frames_only} vs {step_vm}");
-        assert!(out.summary.warnings.iter().any(|w| w.contains("longer than the impact")), "{:?}", out.summary.warnings);
+        assert!(out.summary.notes.iter().any(|w| w.contains("longer than the impact")), "{:?}", out.summary.notes);
         // The floor force against the full run's per-step force averaged over the same window (the one-step spike as the floor stops the first node layer
         // carries the same momentum m v wherever it falls in a step, so the means agree).
         let times: Vec<f64> = force.iter().map(|f| f.0).collect();
@@ -2843,20 +3170,247 @@ mod tests {
         let up = [0.0, 0.0, 1.0];
         let elastic = WireMaterial { yield_pa: None, ..crate::steel() };
         let cube = build_box_geometry_mm(20.0, 20.0, 20.0);
-        let of = |s: Strike| contact_mesh_warning("", &s, None, (1e-3, 0.0));
+        let seen = |size: f64, duration_s: f64, force_s: f64, stress_s: f64| Seen { size, half_width: 1e-4, duration_s, force_s, stress_s };
+        let of = |s: Strike| contact_mesh_warning("", &s, None, seen(1e-3, 1e-3, 0.0, 0.0));
         assert_eq!(of(strike(&cube, &elastic, 1.0, up)), None);
         assert!(of(strike(&cube, &elastic, 1.0, [0.6, 0.0, 0.8])).is_some_and(|w| w.contains("no finite limit")));
         assert!(of(Strike::Freeform([0.0; 3])).is_some_and(|w| w.contains("Refine Face")));
+        // A ball known only by its facets is told so until they are small beside the patch, 1.1 mm wide.
+        let facets = |rings: u32| {
+            let mut ball = sphere(0.009, rings);
+            ball.faces.iter_mut().for_each(|f| f.analytic = None);
+            facet_warning("", drop_contact::facets_near(&ball, [0.0, 0.0, -0.009], 5.5e-4), 5.5e-4)
+        };
+        assert!(facets(24).is_some_and(|w| w.contains("1.175 mm across") && w.contains("29 times smaller")), "{:?}", facets(24));
+        assert!(facets(72).is_some() && facets(108).is_none(), "{:?}", facets(108));
         // Lines too long for any run say so, and do not ask for a shorter one.
         let ball = strike(&sphere(0.01, 24), &elastic, 1.0, up);
         let refinement = Refinement { region: None, size: 1e-3, unresolved: Some(Unresolved::Length) };
-        let w = contact_mesh_warning("", &ball, Some(&refinement), (0.1, 1e-4)).expect("not resolved");
+        let w = contact_mesh_warning("", &ball, Some(&refinement), seen(1e-3, 0.1, 1e-4, 1e-4)).expect("not resolved");
         assert!(w.contains("not reliable") && w.contains("however short the run") && !w.contains("horten the"), "{w}");
         // Nor does an impact that would be cut off.
         let late = Refinement { unresolved: Some(Unresolved::Duration(0.5)), ..refinement };
-        let of = |needed_s: f64| contact_mesh_warning("", &ball, Some(&late), (0.1, needed_s)).expect("not resolved");
-        assert!(of(0.01).contains("Shorten the simulated duration to about 50.0 ms"));
-        assert!(!of(0.06).contains("horten the") && of(f64::INFINITY).contains("Refine Face"));
+        let of =
+            |force_s: f64, stress_s: f64| contact_mesh_warning("", &ball, Some(&late), seen(1e-3, 0.1, force_s, stress_s)).expect("not resolved");
+        assert!(of(0.01, 0.02).contains("Shorten the simulated duration to about 50.0 ms"));
+        assert!(!of(0.06, 0.06).contains("horten the") && of(f64::INFINITY, f64::INFINITY).contains("Refine Face"));
+        // A run that has room for the peak of the force only is no replacement for this one.
+        let w = of(0.01, 0.06);
+        assert!(!w.contains("horten the") && w.contains("60.000 ms into the run") && w.contains("first 50.0 ms in a study of its own"), "{w}");
+        // The mesh the run has decides, whatever was planned for it: once the face is refined as told,
+        // the doubt is gone.
+        let told = 1e-3 * number_after(&w, "add a mesh of about");
+        for size in [told, 1.4 * told] {
+            assert_eq!(contact_mesh_warning("", &ball, Some(&late), seen(size, 0.1, 0.01, 0.06)), None);
+        }
+        assert!(contact_mesh_warning("", &ball, None, seen(1.8 * told, 0.1, 0.01, 0.06)).is_some());
+    }
+
+    /// A run reports, and learns that it was stopped, by the clock.
+    #[test]
+    fn a_run_listens_by_the_clock() {
+        let (start, mut pulse) = (time::Instant::now(), Pulse::default());
+        let due: Vec<u64> = (0..20u64).map(|k| 50 * k).filter(|ms| pulse.due(start + time::Duration::from_millis(*ms))).collect();
+        assert_eq!(due, [0, 200, 400, 600, 800]);
+    }
+
+    /// The gravest doubt comes first, and equal ones keep their order.
+    #[test]
+    fn the_gravest_warning_comes_first() {
+        let mut said = Remarks::default();
+        for (doubt, text) in [(Doubt::Setup, "a"), (Doubt::Stress, "b"), (Doubt::Force, "c"), (Doubt::Stress, "d"), (Doubt::Run, "e")] {
+            said.warn(doubt, [text.to_owned()]);
+        }
+        said.notes.push("f".into());
+        assert_eq!(said.lists(), (["e", "c", "b", "d", "a"].map(String::from).to_vec(), vec!["f".to_owned()]));
+    }
+
+    /// The default steel, with a yield strength above the stress of the drops here.
+    fn hard_steel() -> WireMaterial {
+        WireMaterial { yield_pa: Some(500e6), ..crate::steel() }
+    }
+
+    /// An ordinary part whose results are sound has no warning: what goes with every result is a note.
+    /// The cube has all the defaults of a new study but the duration, 0.1 ms and not 2 ms; its mesh
+    /// does not depend on it, and it touches the floor for 10 µs only. Steel that would yield gives
+    /// the one warning that says so.
+    #[test]
+    fn a_plain_cube_has_no_warning() {
+        let solve = |material: WireMaterial, quadratic: bool| {
+            let mut job = impact(build_box_geometry_mm(25.0, 25.0, 25.0), material, 0.005, 0.0, 1e-4);
+            (job.mesh.target_size_m, job.mesh.quadratic) = (None, quadratic);
+            if let WireAnalysisType::DropTest { drop_height_m, initial_velocity_m_s, velocity_mode, .. } = &mut job.analysis {
+                (*drop_height_m, *initial_velocity_m_s, *velocity_mode) = (1.0, [0.0; 3], Some(WireDropVelocityMode::AddToDropHeight));
+            }
+            FieldCraftBackend.solve(&job, &mut no_progress()).expect("the cube solves").summary
+        };
+        let hard = solve(hard_steel(), true);
+        println!("{:#?}", hard.notes);
+        assert_eq!(hard.warnings, Vec::<String>::new());
+        for says in ["averaged over", "left the floor at", "used quadratic elements"] {
+            assert!(hard.notes.iter().any(|n| n.contains(says)), "{says}: {:?}", hard.notes);
+        }
+        let soft = solve(WireMaterial { yield_pa: Some(100e6), ..crate::steel() }, true);
+        assert!(soft.warnings.len() == 1 && soft.warnings[0].contains("above its yield strength"), "{:?}", soft.warnings);
+        // Linear elements give other numbers than older versions as well.
+        let linear = solve(hard_steel(), false);
+        assert!(linear.notes.iter().any(|n| n.contains("used linear elements") && n.contains("Earlier versions")), "{:?}", linear.notes);
+        assert!(!linear.notes.iter().any(|n| n.contains("used quadratic elements")), "{:?}", linear.notes);
+    }
+
+    /// A spike of stress that alone passes the yield strength questions the result; a lower one, which
+    /// every flat landing has, does not.
+    #[test]
+    fn a_spike_is_a_warning_only_above_yield() {
+        let of = |spike: f64| spike_remark("", 1e-6, (spike, 300e6), &hard_steel()).map(|(doubt, text)| (doubt, text.contains("yield strength")));
+        assert_eq!([of(320e6), of(450e6), of(550e6)], [None, Some((false, false)), Some((true, true))]);
+    }
+
+    /// Four feet that land together each get their mesh, and the floor force no longer follows the
+    /// mesh of the part: it stays within the 7% that the documentation gives for flat faces.
+    #[test]
+    fn four_feet_land_with_one_force_on_every_mesh() {
+        let feet = [(2.0, 2.0), (32.0, 2.0), (2.0, 22.0), (32.0, 22.0)].map(|(x, y)| [x, y, 0.0, x + 6.0, y + 6.0, 3.0]);
+        let table = crate::drop_contact::tests::blocks(&[&[[0.0, 0.0, 3.0, 40.0, 30.0, 8.0]], feet.as_slice()].concat());
+        let of = |mesh_m: f64| {
+            let job = impact(table.clone(), hard_steel(), mesh_m, 2.0, 1.5e-5);
+            let places = sizes_at_contacts(&job);
+            assert!(places.len() == 4 && places.iter().all(|(s, r, h)| matches!(s, Strike::Face(_)) && r.is_some() && *h < 1.7e-3), "{places:?}");
+            FieldCraftBackend.solve(&job, &mut no_progress()).expect("the table solves").summary
+        };
+        let (coarse, fine) = (of(0.005), of(0.002));
+        let force = |s: &WireResultSummary| s.drop_test.as_ref().unwrap().peak_contact_force_n;
+        println!("{} {}: {} {}, {:?}", coarse.element_count, fine.element_count, force(&coarse), force(&fine), coarse.warnings);
+        assert!((force(&coarse) / force(&fine) - 1.0).abs() < 0.07, "{} against {}", force(&coarse), force(&fine));
+        assert!(!coarse.warnings.iter().any(|w| w.contains("lands")), "{:?}", coarse.warnings);
+    }
+
+    /// A block on one small pad: the pad is four elements wide whatever the mesh of the part, and the
+    /// force is sound. The stress peaks at the sharp inner corner between the two, and that is said.
+    #[test]
+    fn a_small_pad_has_a_sound_force_and_a_doubted_stress() {
+        let part = crate::drop_contact::tests::blocks(&[[0.0, 0.0, 3.0, 24.0, 24.0, 15.0], [9.0, 9.0, 0.0, 15.0, 15.0, 3.0]]);
+        let of = |mesh_m: f64| {
+            let job = impact(part.clone(), hard_steel(), mesh_m, 2.0, 4e-5);
+            let [(Strike::Face(flat), _, size)] = &sizes_at_contacts(&job)[..] else { panic!("one flat") };
+            assert!(*size < 1.15 * flat.width / PAD_ELEMENTS, "{size}");
+            FieldCraftBackend.solve(&job, &mut no_progress()).expect("the block solves").summary
+        };
+        let (coarse, fine) = (of(0.005), of(0.0014));
+        let force = |s: &WireResultSummary| s.drop_test.as_ref().unwrap().peak_contact_force_n;
+        println!("{} {}: {} {}", coarse.element_count, fine.element_count, force(&coarse), force(&fine));
+        assert!((force(&coarse) / force(&fine) - 1.0).abs() < 0.07, "{} against {}", force(&coarse), force(&fine));
+        for s in [coarse, fine] {
+            assert!(s.warnings.iter().any(|w| w.contains("sharp inner corner")), "{:?}", s.warnings);
+            assert!(!s.warnings.iter().any(|w| w.contains("lands on a flat")), "{:?}", s.warnings);
+        }
+    }
+
+    /// An arm on a post: as the post lands the arm bends on, and the highest stress is in the sharp inner
+    /// corner between them, which is said. The post without the arm has no such corner.
+    #[test]
+    fn a_peak_in_an_inner_corner_is_doubted() {
+        let post = [0.0, 0.0, 0.0, 8.0, 10.0, 10.0];
+        let of = |boxes: &[[f64; 6]]| {
+            let job = impact(crate::drop_contact::tests::blocks(boxes), hard_steel(), 0.0025, 2.5, 6e-5);
+            let summary = FieldCraftBackend.solve(&job, &mut no_progress()).expect("the part solves").summary;
+            println!("{:?}", summary.warnings);
+            summary.warnings.iter().any(|w| w.contains("peak stress is at a sharp inner corner"))
+        };
+        assert!(of(&[post, [0.0, 0.0, 10.0, 40.0, 10.0, 14.0]]) && !of(&[post]));
+    }
+
+    /// A plate that lands a hair off level. The references come from a separate finite-difference
+    /// solution of the plate over a floor that starts as far below each column as the tilt puts it: 53.8,
+    /// 45.0 and 4.86 kN. The force is right, or a warning says that it depends on so small an angle. A
+    /// tilt of 1e-5 was enough to lose the finer mesh and every word about it.
+    #[test]
+    fn a_plate_a_hair_off_level_is_right_or_told() {
+        for (tilt, reference) in [(1e-5f64, 53.8e3), (1e-4, 45.0e3), (1e-3, 4.86e3)] {
+            let mut job = impact(build_box_geometry_mm(20.0, 20.0, 2.0), hard_steel(), 0.004, 3.0, 8e-6);
+            if let WireAnalysisType::DropTest { floor_normal, initial_velocity_m_s, .. } = &mut job.analysis {
+                let (sin, cos) = tilt.sin_cos();
+                (*floor_normal, *initial_velocity_m_s) = ([sin, 0.0, cos], [-3.0 * sin, 0.0, -3.0 * cos]);
+            }
+            let [(Strike::Face(_), Some(_), size)] = &sizes_at_contacts(&job)[..] else { panic!("a flat landing") };
+            assert!(*size < 1.15e-3, "{size}");
+            let summary = FieldCraftBackend.solve(&job, &mut no_progress()).expect("the plate solves").summary;
+            let force = summary.drop_test.as_ref().unwrap().peak_contact_force_n;
+            let told = summary.warnings.iter().find(|w| w.contains("off level"));
+            println!("{tilt}: {force:.0} N against {reference} N, {told:?}");
+            assert!((force / reference - 1.0).abs() < 0.05 || told.is_some(), "{force} against {reference}: {:?}", summary.warnings);
+            assert!(tilt < 1e-4 || told.is_some_and(|w| w.contains("exactly level")), "{:?}", summary.warnings);
+        }
+    }
+
+    /// A run that ends before the slender arm of a part has swung out and back says that a higher stress
+    /// may come. These all missed the highest one, by a quarter to two fifths, and the stress of each had
+    /// fallen well below its peak as it ended.
+    #[test]
+    fn a_run_that_ends_before_the_part_has_swung_back_is_told() {
+        let part = crate::drop_contact::tests::blocks(&[[0.0, 0.0, 0.0, 20.0, 10.0, 20.0], [20.0, 0.0, 10.0, 60.0, 10.0, 11.5]]);
+        let of = |duration_s: f64| {
+            let job = impact(part.clone(), hard_steel(), 0.004, 2.0, duration_s);
+            let summary = FieldCraftBackend.solve(&job, &mut no_progress()).expect("the part solves").summary;
+            let told = summary.warnings.iter().find(|w| w.contains("may come later than the simulated time")).cloned();
+            println!("{duration_s}: {:.4e} Pa, {told:?}", summary.max_von_mises_pa);
+            (summary.max_von_mises_pa, told)
+        };
+        let (highest, told) = of(1e-3);
+        assert_eq!(told, None);
+        for duration_s in [8e-5, 1.6e-4, 2.2e-4] {
+            let (peak, told) = of(duration_s);
+            assert!(peak < 0.8 * highest && told.is_some_and(|w| w.contains("to at least")), "{duration_s}: {peak} of {highest}");
+        }
+    }
+
+    /// The mesh sizes around the places where `job` lands, with the refinement each was given.
+    fn sizes_at_contacts(job: &WireJob) -> Vec<(Strike, Option<Refinement>, f64)> {
+        let prepared = crate::prepare_model(job, &mut no_progress()).expect("prepared");
+        let range = prepared.layout.elem_ranges.first().cloned().unwrap_or(0..prepared.qmesh.elements.len());
+        let places = landings(job, &Assembly::new(job), &DropSettings::of(&job.analysis).unwrap()).remove(0);
+        let size = |strike: &Strike| match strike {
+            Strike::Face(flat) => element_size_on(&prepared.qmesh, &range, flat),
+            Strike::Rounded(p) | Strike::Corner(p) | Strike::Edge(p) => element_size_at(&prepared.qmesh, &range, p.half_width, |q| p.distance(q)),
+            Strike::Freeform(_) => element_size_at(&prepared.qmesh, &range, 0.0, |q| strike.distance(q)),
+        };
+        places.into_iter().map(|(strike, refinement)| (strike.clone(), refinement, size(&strike).expect("elements there"))).collect()
+    }
+
+    /// The elements at a contact have the size asked for, or less, up to the factor the warnings
+    /// allow: a contact whose mesh was planned well enough is not doubted.
+    #[test]
+    fn the_mesh_at_a_contact_is_the_one_asked_for() {
+        use crate::drop_contact::tests::{roller, sphere};
+        let side = Some(fx_sim_wire::WireAnalyticSurface::Cylinder { origin_m: [0.0; 3], axis: [0.0, 1.0, 0.0], radius_m: 0.006 });
+        let elastic = WireMaterial { yield_pa: None, ..crate::steel() };
+        let of = |geometry, mesh_m, speed, duration_s, n: [f64; 3]| {
+            let mut job = impact(geometry, elastic.clone(), mesh_m, speed, duration_s);
+            if let WireAnalysisType::DropTest { floor_normal, initial_velocity_m_s, .. } = &mut job.analysis {
+                (*floor_normal, *initial_velocity_m_s) = (n, n.map(|c| -c * speed));
+            }
+            sizes_at_contacts(&job)
+        };
+        let up = [0.0, 0.0, 1.0];
+        for (what, places) in [
+            ("ball", of(sphere(0.01, 24), 0.003, 1.0, 5e-5, up)),
+            ("ball, longer", of(sphere(0.01, 24), 0.003, 1.0, 2e-4, up)),
+            ("ball, longer still", of(sphere(0.01, 24), 0.003, 1.0, 3e-4, up)),
+            ("small ball", of(sphere(0.004, 24), 0.0015, 3.0, 4e-5, up)),
+            ("large ball", of(sphere(0.05, 32), 0.01, 4.43, 5e-4, up)),
+            ("roller", of(roller(0.006, 0.012, 48, false, side), 0.004, 1.5, 1.5e-5, up)),
+            ("roller, longer", of(roller(0.006, 0.012, 48, true, side), 0.004, 1.5, 1.5e-4, up)),
+            ("corner", of(build_box_geometry_mm(20.0, 20.0, 20.0), 0.004, 3.0, 6e-5, [0.6, 0.48, 0.64])),
+            ("plate", of(build_box_geometry_mm(30.0, 20.0, 2.0), 0.004, 3.0, 5e-6, up)),
+        ] {
+            for (strike, refinement, size) in places {
+                let r = refinement.expect("refined");
+                println!("{what}: asked for {:.4} mm, got {:.4} mm, {:.3}", 1e3 * r.size, 1e3 * size, size / r.size);
+                assert!(size < MESHED * r.size, "{what}: {size} {r:?}");
+                let seen = Seen { size, half_width: 0.0, duration_s: 1e-3, force_s: 0.0, stress_s: 0.0 };
+                assert_eq!(contact_mesh_warning("", &strike, Some(&r), seen).filter(|w| w.contains("not reliable")), None, "{what}");
+            }
+        }
     }
 
     /// The first number after `text` in `message`.
@@ -2882,15 +3436,18 @@ mod tests {
         ] {
             let told = |duration_s: f64| {
                 let (strike, refinement) = lands(&geometry, duration_s);
+                // The part's own mesh where the run cannot afford one that resolves the contact.
+                let size = refinement.as_ref().filter(|r| r.region.is_some()).map_or(0.003, |r| r.size);
+                let seen = Seen { size, half_width: 0.0, duration_s, force_s: 0.0, stress_s: 0.0 };
                 match &strike {
                     Strike::Face(flat) => {
                         let shorten = refinement.and_then(|r| r.unresolved).map(|why| {
                             let Unresolved::Duration(share) = why else { panic!("{why:?}") };
                             share * duration_s
                         });
-                        shorten.and_then(|d| flat_warning("", flat, (0.003, true), None, Some(d)))
+                        shorten.and_then(|d| flat_warning("", flat, true, None, Some(d), seen))
                     }
-                    _ => contact_mesh_warning("", &strike, refinement.as_ref(), (duration_s, 0.0)),
+                    _ => contact_mesh_warning("", &strike, refinement.as_ref(), seen),
                 }
             };
             let w = told(duration_s).expect("too long to resolve");
@@ -2913,9 +3470,19 @@ mod tests {
             let shorter = 1e-3 * number_after(&refused.message, "to below about");
             assert!(allowed_increments(run(elements, shorter), 2_000_000).is_ok(), "{refused:?}");
         }
-        for (s, text) in [(0.07139e-3, "0.0713"), (2.6999, "2690"), (1e-3, "1.00"), (0.123456e-3, "0.123")] {
+        for (s, text) in [
+            (0.07139e-3, "0.0713"),
+            (2.6999, "2690"),
+            (1e-3, "1.00"),
+            (0.123456e-3, "0.123"),
+            (0.0, "0"),
+            (-1.0, "0"),
+            (f64::INFINITY, "0"),
+            (f64::NAN, "0"),
+            (3.33e-12, "0.00000000333"),
+        ] {
             let t = no_longer_ms(s);
-            assert!(1e-3 * t.parse::<f64>().unwrap() <= s * (1.0 + 1e-9), "{t}");
+            assert!(t == "0" || 1e-3 * t.parse::<f64>().unwrap() <= s * (1.0 + 1e-9), "{t}");
             assert_eq!(t, text);
         }
     }
@@ -2946,16 +3513,20 @@ mod tests {
         assert!(refinement.region.is_none() && refinement.unresolved.is_some());
         let prepared = crate::prepare_model(&job, &mut no_progress()).expect("prepared");
         let range = prepared.layout.elem_ranges[0].clone();
-        let h = element_size_on(&prepared.qmesh, &range, flat, [0.0, 0.0, 1.0]).expect("elements on the floor");
+        let h = element_size_on(&prepared.qmesh, &range, flat).expect("elements on the floor");
         let wave = || Some(PlaneWave { force_n: 1222e3, given_n: 1027e3 });
-        let w = flat_warning("", flat, (h, true), wave(), Some(1.5e-4)).expect("one element through the wall");
+        let seen = |size: f64| Seen { size, half_width: 0.0, duration_s: 2e-3, force_s: 1e-5, stress_s: 1e-5 };
+        let w = flat_warning("", flat, true, wave(), Some(1.5e-4), seen(h)).expect("one element through the wall");
         println!("{h} {w}");
-        for says in ["2.000 mm thick", "reads low", "1027 kN", "1222 kN", "19% higher", "0.150 ms", "1.00 mm"] {
+        for says in ["2.000 mm thick", "reads low", "1027 kN", "1222 kN", "19% higher", "0.150 ms"] {
             assert!(w.contains(says), "{says}: {w}");
         }
-        assert_eq!(flat_warning("", flat, (0.001, true), wave(), None), None);
+        // Where no shorter run helps, the size does.
+        let w = flat_warning("", flat, true, wave(), None, seen(h)).expect("one element through the wall");
+        assert!(w.contains("1.00 mm on that face") && !w.contains("horten"), "{w}");
+        assert_eq!(flat_warning("", flat, true, wave(), None, seen(0.001)), None);
         // Linear elements need three through the wall and are not refined.
-        let w = flat_warning("", flat, (0.001, false), wave(), None).expect("two linear elements through the wall");
+        let w = flat_warning("", flat, false, wave(), None, seen(0.001)).expect("two linear elements through the wall");
         assert!(w.contains("3 are needed") && w.contains("quadratic elements"), "{w}");
         let mut linear = job.clone();
         linear.mesh.quadratic = false;
